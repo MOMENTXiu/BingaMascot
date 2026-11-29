@@ -27,7 +27,7 @@ export interface ReaDebug {
   setPose: (patch: Partial<Pose> | null) => void;
   engine: PoseEngine;
   renderer: Renderer;
-  selectBreed: (breed: "black" | "siamese" | "huangzongzi") => void;
+  selectBreed: (breed: "black" | "siamese" | "huangzongzi", animate?: boolean) => void;
   debugHandover: (from: "black" | "siamese" | "huangzongzi", to: "black" | "siamese" | "huangzongzi", t: number) => void;
   clearHandover: () => void;
 }
@@ -109,8 +109,8 @@ export class PetApp {
       },
       engine: this.engine,
       renderer: this.renderer,
-      selectBreed: (breed) => {
-        selectCatBreed(breed, true);
+      selectBreed: (breed, animate) => {
+        selectCatBreed(breed, animate ?? false); // 调试默认免交接,避免覆盖验收场景
         this.settings = { ...this.settings, breed };
       },
       debugHandover: (from, to, t) => debugHandoverFrame(from, to, t),
@@ -315,6 +315,17 @@ export class PetApp {
     const pulses = this.provider.drainPulses();
     const now = Date.now();
 
+    // 演示光标(浏览器预览):画布逻辑坐标 → 世界坐标(换算与 native applyFrame 一致),每帧喂引擎
+    const rawCursor = this.provider.cursor();
+    let demoCursorWorld: { x: number; y: number } | null = null;
+    if (rawCursor) {
+      const canvasRect = this.canvas.getBoundingClientRect();
+      const dpr = this.canvas.width / CANVAS_WIDTH;
+      const cx = (rawCursor.x - canvasRect.left) * dpr;
+      const cy = (rawCursor.y - canvasRect.top) * dpr;
+      demoCursorWorld = { x: (cx - ANCHOR_X) / WORLD_K(this.settings.scale) + 230, y: (cy - ANCHOR_Y) / WORLD_K(this.settings.scale) + 405 };
+    }
+
     // 音效:每个新脉冲一次(≤200ms 新鲜度;隐私/暂停静音)
     for (const p of pulses) {
       if (now - p.atMs > 200) continue;
@@ -323,19 +334,21 @@ export class PetApp {
       this.sound.play(channel, this.settings);
     }
 
-    // 演示输入(浏览器/mock)→ 注入引擎
-    if (pulses.length > 0) {
-      this.engine.receive({
+    // 演示输入(仅预览/mock):脉冲按需,光标仅有真实采样时携带(省略=不擦追踪状态)。
+    // 原生模式下禁用 —— Rust pet-input 帧是光标与脉冲的唯一写者,避免双写互擦。
+    if (!ipc.isNative && (pulses.length > 0 || demoCursorWorld)) {
+      const frame: Parameters<PoseEngine["receive"]>[0] = {
         seq: 0, // 演示输入不受 seq 门控
         keys: new Set(this.provider.heldKeys()),
         buttons: new Set(this.provider.heldButtons()),
-        cursor: { x: -10000, y: -10000 },
         pulses,
         privacy: this.framePrivacy,
         systemPrivacy: this.frameSystemPrivacy,
         typingActive: this.frameTypingActive,
         paused: this.framePaused,
-      });
+      };
+      if (demoCursorWorld) frame.cursor = demoCursorWorld;
+      this.engine.receive(frame);
     }
 
     const dt = Math.min((t - this.lastTick) / 1000, 0.06);

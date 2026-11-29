@@ -13,6 +13,8 @@ export interface InputProvider {
   heldButtons(): Set<string>;
   /** 排空脉冲队列 */
   drainPulses(): Pulse[];
+  /** 最近光标(画布逻辑坐标);null = 无效/未移动 */
+  cursor(): { x: number; y: number } | null;
   /** 演示触发(浏览器/开发用) */
   demo?(kind: string): void;
 }
@@ -40,6 +42,7 @@ export class BrowserInputProvider implements InputProvider {
   private buf = new PulseBuffer();
   private keys = new Set<string>();
   private buttons = new Set<string>();
+  private cursorPos: { x: number; y: number } | null = null; // 画布逻辑坐标
   private handlers: Array<[EventTarget, string, EventListener]> = [];
 
   async start(): Promise<void> {
@@ -66,6 +69,12 @@ export class BrowserInputProvider implements InputProvider {
       const code = ["MouseLeft", "MouseMiddle", "MouseRight"][e.button];
       if (code) this.buttons.delete(code);
     }) as EventListener);
+    on(window, "pointermove", ((e: PointerEvent) => {
+      this.cursorPos = { x: e.clientX, y: e.clientY };
+    }) as EventListener);
+    on(window, "pointerout", ((e: PointerEvent) => {
+      if (!e.relatedTarget) this.cursorPos = null; // 离开页面:停止追踪,防旧值钉死
+    }) as EventListener);
     on(window, "wheel", ((e: WheelEvent) => {
       this.buf.push(e.deltaY < 0 ? "WheelUp" : "WheelDown");
     }) as EventListener);
@@ -80,6 +89,7 @@ export class BrowserInputProvider implements InputProvider {
     this.handlers = [];
     this.keys.clear();
     this.buttons.clear();
+    this.cursorPos = null;
   }
 
   heldKeys(): Set<string> {
@@ -92,6 +102,10 @@ export class BrowserInputProvider implements InputProvider {
 
   drainPulses(): Pulse[] {
     return this.buf.drain();
+  }
+
+  cursor(): { x: number; y: number } | null {
+    return this.cursorPos;
   }
 }
 
@@ -122,6 +136,10 @@ export class MockInputProvider implements InputProvider {
 
   drainPulses(): Pulse[] {
     return this.buf.drain();
+  }
+
+  cursor(): { x: number; y: number } | null {
+    return null; // mock 无光标
   }
 
   private tap(code: string, hold = 120, delay = 0): void {

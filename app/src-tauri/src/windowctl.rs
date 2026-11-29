@@ -93,8 +93,9 @@ pub fn apply_settings(app: &AppHandle, s: &Settings) {
     let _ = app.emit("pet-settings", s);
 }
 
-/// 穿透 watcher:clickThrough 开启时,按光标位置与命中区域动态切换交互
-/// 33ms 轮询(对齐逆向 hitRegions 推送节奏);未开启时空转。
+/// 穿透 watcher:命中区域白名单**常驻生效**(33ms 轮询,对齐逆向推送节奏)。
+/// - clickThrough=false(标准模式):区域外一律穿透 —— 透明边框 = 猫/键盘/鼠标设备实际范围;
+/// - clickThrough=true(完全穿透):仅"恢复"按钮可交互,其余(含猫身)全部穿透。
 pub fn spawn_clickthrough_watcher(app: AppHandle) {
     std::thread::spawn(move || {
         let mut last_interactive: Option<bool> = None;
@@ -108,13 +109,6 @@ pub fn spawn_clickthrough_watcher(app: AppHandle) {
                 let guard = state.settings.lock().unwrap();
                 guard.click_through
             };
-            if !click_through {
-                if last_interactive.is_some() {
-                    let _ = win.set_ignore_cursor_events(false);
-                    last_interactive = None;
-                }
-                continue;
-            }
             let cursor = match win.cursor_position() {
                 Ok(p) => p,
                 Err(_) => continue,
@@ -128,14 +122,20 @@ pub fn spawn_clickthrough_watcher(app: AppHandle) {
             let rel_x = (cursor.x - f64::from(win_pos.x)) / scale;
             let rel_y = (cursor.y - f64::from(win_pos.y)) / scale;
 
-            // 画布坐标即窗口逻辑坐标(画布铺满窗口)
+            // 画布坐标即窗口逻辑坐标(画布铺满窗口;前端已按用户缩放换算)
             let regions = app
                 .state::<HitRegionsState>()
                 .regions
                 .lock()
                 .unwrap()
                 .clone();
-            let interactive = regions.iter().any(|r| hit_test(r, rel_x, rel_y));
+            let interactive = if click_through {
+                // 完全穿透:仅恢复按钮
+                regions.iter().any(|r| r.recovery && hit_test(r, rel_x, rel_y))
+            } else {
+                // 标准模式:白名单区域(猫+30px 边距 / 键盘 / 鼠标设备 / 恢复按钮)
+                regions.iter().any(|r| hit_test(r, rel_x, rel_y))
+            };
 
             if last_interactive != Some(interactive) {
                 // 区域内 → 可交互(false = 不忽略光标事件)

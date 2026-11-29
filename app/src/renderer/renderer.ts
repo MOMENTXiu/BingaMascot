@@ -2,7 +2,7 @@
 
 import type { HitRegion } from "../types/protocol";
 import { defaultPose, type Pose } from "../animation/pose";
-import { ANCHOR_X, ANCHOR_Y, CANVAS_HEIGHT, CANVAS_WIDTH, GLOBAL_SCALE, KEYBOARD_RECT, MOUSE_BOUNDS, projectKeyPoint } from "../scene/layout";
+import { ANCHOR_X, ANCHOR_Y, CANVAS_HEIGHT, CANVAS_WIDTH, GLOBAL_SCALE, KEYBOARD_RECT, projectKeyPoint } from "../scene/layout";
 import {
   characterHitRegions,
   drawCharacterBack,
@@ -55,20 +55,45 @@ export class Renderer {
     this.canvas.style.height = `${CANVAS_HEIGHT}px`;
   }
 
-  /** 命中区域集合(逻辑坐标)—— 由原生层换算屏幕坐标后生效 */
+  /** 命中区域集合(窗口逻辑坐标)—— 由原生层换算屏幕坐标后生效。
+   *  场景坐标(角色/键盘/鼠标设备)先经用户缩放换算到窗口逻辑;
+   *  恢复按钮本就是窗口逻辑坐标,不转换。 */
   hitRegions(): HitRegion[] {
     const regions: HitRegion[] = [];
-    // 角色(与 characterHitRegions 同源:优先使用最近一帧实时姿态)
-    regions.push(...characterHitRegions(this.lastPose ?? defaultPose()));
-    // 键盘板整块(简化为一个矩形,覆盖透视投影范围)
+    const k = this.options.scale * GLOBAL_SCALE;
+    const toWindow = <T extends { x: number; y: number; width: number; height: number }>(r: T) => ({
+      ...r,
+      x: ANCHOR_X + (r.x - ANCHOR_X) * k,
+      y: ANCHOR_Y + (r.y - ANCHOR_Y) * k,
+      width: r.width * k,
+      height: r.height * k,
+    });
+    // 角色(与 characterHitRegions 同源:优先使用最近一帧实时姿态)—— 边框 = 猫实际范围 + 30px
+    const MARGIN = 30; // 窗口逻辑 px(用户规格)
+    regions.push(
+      ...characterHitRegions(this.lastPose ?? defaultPose())
+        .map(toWindow)
+        .map((r) => ({
+          ...r,
+          x: r.x - MARGIN,
+          y: r.y - MARGIN,
+          width: r.width + 2 * MARGIN,
+          height: r.height + 2 * MARGIN,
+        })),
+    );
+    // 键盘板整块(场景坐标,覆盖透视投影范围)
     const tl = projectKeyPoint(KEYBOARD_RECT.x, KEYBOARD_RECT.y, 0);
     const br = projectKeyPoint(KEYBOARD_RECT.x + KEYBOARD_RECT.width, KEYBOARD_RECT.y + KEYBOARD_RECT.height, 0);
-    regions.push({ x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y, kind: "rect" });
-    // 恢复按钮(穿透模式)
+    regions.push(
+      toWindow({ x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y, kind: "rect" }),
+    );
+    // 虚拟鼠标设备(原版 On 同款 40×41)
+    const mouse = this.lastPose?.mouse ?? { x: 96, y: 344 };
+    regions.push(toWindow({ x: mouse.x - 20, y: mouse.y - 16, width: 40, height: 41, kind: "ellipse" }));
+    // 恢复按钮(穿透模式,已是窗口逻辑)
     if (this.recoveryRect) {
       regions.push({ ...this.recoveryRect, kind: "rect", recovery: true });
     }
-    void MOUSE_BOUNDS;
     return regions;
   }
 

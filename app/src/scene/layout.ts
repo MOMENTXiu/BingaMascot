@@ -113,6 +113,19 @@ export function keyCapCenterProjection(code: string): { x: number; y: number; si
   return { x: p.x, y: p.y, side: cap.side };
 }
 
+/** 键盘平面逆投影(逆向 Wn,index:35):世界点 → 消透视的键盘平面坐标。
+ *  与 projectKeyPoint 互逆(Q/Wn),供鼠标设备"钉"在键板同一平面。 */
+export function mousePlanePoint(p: { x: number; y: number }): { x: number; y: number } {
+  const e = p.y - VANISH_Y;
+  const n =
+    KEYBOARD_RECT.y + (e * (SCENE_WIDTH + KEYBOARD_RECT.height)) / (SCENE_WIDTH * PERSP_COMPRESS + e);
+  const cx = KEYBOARD_RECT.x + KEYBOARD_RECT.width / 2;
+  return {
+    x: cx + (p.x - cx) * ((SCENE_WIDTH + KEYBOARD_RECT.y + KEYBOARD_RECT.height - n) / SCENE_WIDTH),
+    y: n,
+  };
+}
+
 /** 气泡生命周期 ms(逆向 Ne:滚轮 800,其余 1150) */
 export function bubbleLifetimeMs(code: string): number {
   return code.startsWith("Wheel") ? 800 : 1150;

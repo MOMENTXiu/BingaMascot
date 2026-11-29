@@ -24,7 +24,8 @@ export interface FrameInput {
   seq: number;
   keys: Set<string>;
   buttons: Set<string>;
-  cursor: { x: number; y: number }; // 逻辑画布坐标(已换算)或哨兵
+  /** 光标(世界坐标)。省略 = 不触碰光标状态(脉冲注入不擦除追踪);哨兵 {-10000,-10000} = 显式失效 */
+  cursor?: { x: number; y: number };
   pulses: { id: number; code: string; atMs: number }[];
   privacy: boolean;
   systemPrivacy: boolean;
@@ -114,7 +115,7 @@ export class PoseEngine {
     }
     this.pose.pressed = new Set(f.keys);
     this.pose.buttons = new Set(f.buttons);
-    this.sampleMouse(f.cursor, now);
+    if (f.cursor !== undefined) this.sampleMouse(f.cursor, now);
     for (const p of f.pulses) {
       if (p.id <= this.lastPulseId) continue;
       this.lastPulseId = p.id;
@@ -152,6 +153,8 @@ export class PoseEngine {
     const dx = cursor.x - prev.x;
     const dy = cursor.y - prev.y;
     if (!dx && !dy) return;
+    // 光标移动即唤醒(用户要求:休眠中拖动鼠标唤醒;原版仅按键/脉冲唤醒,此处为有意偏离)
+    this.lastActionMs = now;
     // 16% 增量跟随,钳制在 K 盒(逆向 sampleMouse)
     this.mouseTarget.x = clamp(this.mouseTarget.x + dx * 0.16, MOUSE_BOUNDS.left, MOUSE_BOUNDS.right);
     this.mouseTarget.y = clamp(this.mouseTarget.y + dy * 0.16, MOUSE_BOUNDS.top, MOUSE_BOUNDS.bottom);
@@ -258,6 +261,8 @@ export class PoseEngine {
     const ready = nowMs < this.readyUntil || p.anonymousTyping;
 
     // 姿态求解(updatePosture 逆向)
+    const sx = this.mouseSample?.x ?? 230; // 原版 updatePosture 的光标样本(null 时回 230/172)
+    const sy = this.mouseSample?.y ?? 172;
     if (this.settings.reducedMotion || p.paused) {
       p.keyboardReady = 0;
       p.trunk = { x: 0, y: 0 };
@@ -277,15 +282,16 @@ export class PoseEngine {
       const lookWeight = this.mouseSample && !p.sleeping ? 1 - 0.82 * kr * (1 - mr) : 0;
       const dirX = clamp(2 * (p.mouse.x - MOUSE_BOUNDS.left) / (MOUSE_BOUNDS.right - MOUSE_BOUNDS.left) - 1, -1, 1);
       const dirY = clamp(2 * (p.mouse.y - MOUSE_BOUNDS.top) / (MOUSE_BOUNDS.bottom - MOUSE_BOUNDS.top) - 1, -1, 1);
-      const headYawTarget = 0.44 * lookWeight * (Math.tanh((this.mouseSample?.x ?? 230 - p.headLean.x - 231) / 165) * (1 - mr * 0.32) + dirX * mr * 0.32);
-      const headPitchTarget = 0.23 * lookWeight * (Math.tanh((this.mouseSample?.y ?? 172) / 165) * (1 - mr * 0.32) + dirY * mr * 0.32);
+      // 原版 index:678-682:头 yaw/pitch = 0.44/0.23 × 注视系数 × tanh(光标相对头位(231/126)/165)
+      const headYawTarget = 0.44 * lookWeight * (Math.tanh((sx - 231 - p.headLean.x) / 165) * (1 - mr * 0.32) + dirX * mr * 0.32);
+      const headPitchTarget = 0.23 * lookWeight * (Math.tanh((sy - 126 - p.headLean.y) / 165) * (1 - mr * 0.32) + dirY * mr * 0.32);
       p.headYaw = expLerp(p.headYaw, headYawTarget, 8, dt);
       p.headPitch = expLerp(p.headPitch, headPitchTarget, 8, dt);
     }
-    // 注视
+    // 注视(原版 index:686-690:gaze = tanh(光标相对 (230,172)/170)·幅度)
     const gazeInfluence = p.keyboardReady * (1 - p.mouseReach) * 0.85;
-    const gazeX = Math.tanh((this.mouseSample?.x ?? 230) - 230 / 170) * 7 * (1 - gazeInfluence) + 6 * this.keyDirection * gazeInfluence;
-    const gazeY = Math.tanh(((this.mouseSample?.y ?? 172) - 172) / 170) * 5 * (1 - gazeInfluence) + 5 * gazeInfluence;
+    const gazeX = Math.tanh((sx - 230) / 170) * 7 * (1 - gazeInfluence) + 6 * this.keyDirection * gazeInfluence;
+    const gazeY = Math.tanh((sy - 172) / 170) * 5 * (1 - gazeInfluence) + 5 * gazeInfluence;
     p.gaze.x = expLerp(p.gaze.x, gazeX, 13, dt);
     p.gaze.y = expLerp(p.gaze.y, gazeY, 13, dt);
     p.turn = expLerp(p.turn, p.gaze.x * 0.7, 6, dt);

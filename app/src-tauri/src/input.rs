@@ -64,13 +64,20 @@ pub struct Permissions {
     pub message: String,
 }
 
+#[derive(Serialize, Clone, Copy)]
+pub struct CursorPos {
+    pub x: f64,
+    pub y: f64,
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct InputFrame {
     pub seq: u64,
     pub keys: Vec<String>,
     pub buttons: Vec<String>,
-    pub cursor: [f64; 2],
+    /// 协议契约:对象 {x,y}(前端 PetInputFrame.cursor);不要改为数组
+    pub cursor: CursorPos,
     pub pulses: Vec<PulseEvent>,
     pub privacy: bool,
     pub system_privacy: bool,
@@ -406,12 +413,11 @@ pub struct InputService {
 }
 
 impl InputService {
-    /// 开启全局同步:安装钩子并启动帧发射线程
-    pub fn start(app: &AppHandle) -> Result<(), String> {
+    /// 开启全局同步:安装钩子(发射线程由 start_emitter 常驻)
+    pub fn start(_app: &AppHandle) -> Result<(), String> {
         if RUNNING.load(Ordering::Acquire) {
             return Ok(());
         }
-        let handle = app.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("input-hooks".into())
@@ -429,13 +435,24 @@ impl InputService {
         }
         // 记录钩子线程 id(用于停机投递 WM_QUIT)
         // PostThreadMessageW 需要线程 id;用专用线程封装
+        // emitter 线程为常驻(见 start_emitter):此处仅置 RUNNING,发射线程自动切到全量模式
+        log::info!("全局输入同步已开启");
+        Ok(())
+    }
+
+    /// 常驻帧发射线程(应用启动即开):光标轮询不依赖授权;
+    /// 授权开启时由 RUNNING 门控补发键鼠态与脉冲(仍全部内存态、零上传)。
+    pub fn start_emitter(app: &AppHandle) {
+        if EMITTER_THREAD.lock().unwrap().is_some() {
+            return;
+        }
+        let handle = app.clone();
         let emitter = std::thread::Builder::new()
             .name("input-emit".into())
             .spawn(move || emitter_loop(handle))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+            .expect("启动帧发射线程失败");
         EMITTER_THREAD.lock().unwrap().replace(emitter);
-        log::info!("全局输入同步已开启");
-        Ok(())
     }
 
     /// 停止:卸载钩子、结束发射线程、清空全部内存态
@@ -460,17 +477,13 @@ impl InputService {
         if let Ok(mut g) = SHARED.lock() {
             g.clear();
         }
-        if let Ok(mut t) = EMITTER_THREAD.lock() {
-            if let Some(h) = t.take() {
-                let _ = h.join();
-            }
-        }
+        // 发射线程常驻,不 join —— 停止授权后自动切换为仅光标模式
         // 发送最后一帧(全空)让前端复位
         let frame = InputFrame {
             seq: FRAME_SEQ.fetch_add(1, Ordering::Relaxed),
             keys: vec![],
             buttons: vec![],
-            cursor: [-10000.0, -10000.0],
+            cursor: CursorPos { x: -10000.0, y: -10000.0 },
             pulses: vec![],
             privacy: PRIVACY_MODE.load(Ordering::Relaxed),
             system_privacy: false,
@@ -506,9 +519,7 @@ fn emitter_loop(app: AppHandle) {
     let mut privacy_check_counter: u32 = 0;
     let mut last_privacy = false;
     loop {
-        if !RUNNING.load(Ordering::Acquire) {
-            break;
-        }
+        // 常驻:授权与否只影响帧内容(键鼠态),光标轮询始终运行
         std::thread::sleep(std::time::Duration::from_millis(CURSOR_TICK_MS));
         let paused = PAUSED.load(Ordering::Relaxed);
         let privacy = PRIVACY_MODE.load(Ordering::Relaxed);
@@ -544,12 +555,13 @@ fn emitter_loop(app: AppHandle) {
         };
 
         let frame;
+        let running = RUNNING.load(Ordering::Acquire);
         {
             let mut g = match SHARED.lock() {
                 Ok(g) => g,
                 Err(_) => continue,
             };
-            if g.system_privacy != sys_privacy {
+            if running && g.system_privacy != sys_privacy {
                 // 密码框状态翻转:立即清空键盘态
                 g.keys.clear();
                 g.pulses.clear();
@@ -557,18 +569,20 @@ fn emitter_loop(app: AppHandle) {
             g.system_privacy = sys_privacy;
 
             let now = now_ms();
-            let typing_active = privacy
+            let typing_active = running
+                && privacy
                 && !paused
                 && g.last_keydown_ms > 0
                 && now.saturating_sub(g.last_keydown_ms) < TYPING_ACTIVE_MS;
 
-            let pulses = std::mem::take(&mut g.pulses);
+            let pulses = if running { std::mem::take(&mut g.pulses) } else { vec![] };
 
-            // 变更签名:无变化且无脉冲时不发帧
+            // 变更签名:无变化且无脉冲时不发帧(运行标志参与签名,授权切换即时发帧)
             let sig = format!(
-                "{}|{}|{}|{}|{}|{}|{}",
-                g.keys.len(),
-                g.buttons.len(),
+                "{}|{}|{}|{}|{}|{}|{}|{}",
+                running as u8,
+                if running { g.keys.len() } else { 0 },
+                if running { g.buttons.len() } else { 0 },
                 rel.x,
                 rel.y,
                 privacy as u8,
@@ -581,29 +595,35 @@ fn emitter_loop(app: AppHandle) {
             last_sig = sig;
             last_cursor = pt;
 
+            let (keys, buttons) = if running && !(privacy || paused) {
+                (
+                    g.keys.iter().cloned().collect(),
+                    g.buttons.iter().cloned().collect(),
+                )
+            } else {
+                (vec![], vec![])
+            };
+            let pulses = if running && !(privacy || paused) {
+                pulses
+            } else {
+                vec![]
+            };
+
             frame = InputFrame {
                 seq: FRAME_SEQ.fetch_add(1, Ordering::Relaxed),
-                keys: if privacy || paused {
-                    vec![]
-                } else {
-                    g.keys.iter().cloned().collect()
-                },
-                buttons: if privacy || paused {
-                    vec![]
-                } else {
-                    g.buttons.iter().cloned().collect()
-                },
-                cursor: [rel.x as f64, rel.y as f64],
-                pulses: if privacy || paused { vec![] } else { pulses },
+                keys,
+                buttons,
+                cursor: CursorPos { x: rel.x as f64, y: rel.y as f64 },
+                pulses,
                 privacy,
                 system_privacy: sys_privacy,
                 typing_active,
                 paused,
-                permissions: current_permissions(true),
+                permissions: current_permissions(running),
             };
             last_privacy = sys_privacy;
             // panel-status:设置窗口状态徽章(仅状态签名变化时发)
-            let status_sig = format!("{}|{}|{}|{}", privacy, paused, sys_privacy, typing_active);
+            let status_sig = format!("{}|{}|{}|{}|{}", running as u8, privacy, paused, sys_privacy, typing_active);
             if status_sig != last_status_sig {
                 last_status_sig = status_sig;
                 let _ = app.emit_to(

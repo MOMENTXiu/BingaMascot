@@ -55,6 +55,8 @@ pub fn run() {
             windowctl::ensure_visible(&handle);
             settings_window::create_hidden(&handle)?;
             windowctl::spawn_clickthrough_watcher(handle.clone());
+            // 常驻帧发射线程:光标轮询不依赖授权(仅内存态,零上传)
+            input::InputService::start_emitter(&handle);
             // 应用启动态:置顶/穿透/输入授权
             windowctl::apply_settings(&handle, &loaded);
             log::info!(
