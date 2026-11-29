@@ -1,0 +1,309 @@
+evidence_id: ev_54e3c426b7c6c9bc995fe72a5252232d370ae23f8abbc5ac3b3697d1c83ab104
+evidence_format: 2
+subject:
+  identity:
+    kind: file
+    sha256: b4f1ded7ed1baac2f718a3c7e9924378830b76ac0089d1cb90467f44edc172de
+    selection: null
+    format: directory
+    architecture: null
+  name: setup
+  local_path: "E:\\rea-clack\\work\\extracted\\setup"
+provider:
+  id: rea-artifact-graph
+  name: REA safe artifact graph provider
+  version: "1"
+analysis_profile: null
+predicate_type: rea.analysis
+operation: inspect_desktop_application
+parameters:
+  path: "E:\\rea-clack\\work\\extracted\\setup"
+  max_entries: 20000
+  max_probe_bytes: 8388608
+raw_result: null
+normalized_result:
+  root:
+    path: "E:\\rea-clack\\work\\extracted\\setup"
+    canonical_path: "E:\\rea-clack\\work\\extracted\\setup"
+    namespace_id: dsr_e005ca8789fdab66c4fbd4711ad4816544c4c29faf34ef81004d08f547f853f6
+    identity:
+      device: "3201255235"
+      inode: "562949954735918"
+    snapshot_sha256: b4f1ded7ed1baac2f718a3c7e9924378830b76ac0089d1cb90467f44edc172de
+    identity_scope: examined-metadata-and-read-ranges
+  files[11]:
+    - file_id: dsf_140e4732ef1ab4b325665fd18cae280e5a4527b06cfefb4319d9e60c65cc3c77
+      path: $PLUGINSDIR
+      local_path: "E:\\rea-clack\\work\\extracted\\setup\\$PLUGINSDIR"
+      kind: directory
+      bytes: null
+      identity: null
+      read_status: not-selected
+      ranges: []
+      facts: []
+      issues: []
+    - file_id: dsf_cac204a7091574d60b4df4620052959e26de30c44ca2fc4f9e151419e72e6e37
+      path: $PLUGINSDIR/NSISdl.dll
+      local_path: "E:\\rea-clack\\work\\extracted\\setup\\$PLUGINSDIR\\NSISdl.dll"
+      kind: file
+      bytes: 15360
+      identity:
+        device: "3201255235"
+        inode: "562949954736036"
+        size: "15360"
+        mode: "33206"
+        mtime_ns: "1795869941176351300"
+        ctime_ns: "1795870434346761700"
+      read_status: examined
+      ranges[4]{offset,bytes,sha256}:
+        0,64,720facc4408fc9406eb3c06f41676fe828405dc69d1b16dcf492f3aa6fea6287
+        216,24,99f0cd0c074fbdf61e9f6ee558a36b31811c15afd7233c1b01e5f6e5ad4182db
+        240,224,c883575cac8ba3757bd7cd779523ddc8db34623938a205792dcb5e0860ac40b0
+        15348,12,15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b
+      facts[1]:
+        - kind: native-image-header
+          offset: 216
+          value:
+            format: pe
+            machine: 332
+      issues: []
+    - file_id: dsf_aa443b60118d157a7f340f983b6416e1b5a4b06c9887e544516d637e9b68982c
+      path: $PLUGINSDIR/StartMenu.dll
+      local_path: "E:\\rea-clack\\work\\extracted\\setup\\$PLUGINSDIR\\StartMenu.dll"
+      kind: file
+      bytes: 7680
+      identity:
+        device: "3201255235"
+        inode: "562949954736035"
+        size: "7680"
+        mode: "33206"
+        mtime_ns: "1795869941176351300"
+        ctime_ns: "1795870434344439000"
+      read_status: examined
+      ranges[4]{offset,bytes,sha256}:
+        0,64,720facc4408fc9406eb3c06f41676fe828405dc69d1b16dcf492f3aa6fea6287
+        216,24,572ba7026a24c600733981214b0bc628b7cf230de2644f318a3dd0dd92ffd0cd
+        240,224,1877d59920076b6ecdf848d53e110f4ae0b08954598e8397b4853617504bddd7
+        7668,12,15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b
+      facts[1]:
+        - kind: native-image-header
+          offset: 216
+          value:
+            format: pe
+            machine: 332
+      issues: []
+    - file_id: dsf_9ae1a1a5ca9308c2be3016cc3cfb14e311cda7ddf4a356b9e51049acbd7fb47b
+      path: $PLUGINSDIR/System.dll
+      local_path: "E:\\rea-clack\\work\\extracted\\setup\\$PLUGINSDIR\\System.dll"
+      kind: file
+      bytes: 12288
+      identity:
+        device: "3201255235"
+        inode: "562949954736031"
+        size: "12288"
+        mode: "33206"
+        mtime_ns: "1795869941176351300"
+        ctime_ns: "1795870434328221300"
+      read_status: examined
+      ranges[4]{offset,bytes,sha256}:
+        0,64,dfe6287b88af30e3af5189004e350a90ed0fc3ed3becc70529bbddefe7cf6565
+        208,24,99f0cd0c074fbdf61e9f6ee558a36b31811c15afd7233c1b01e5f6e5ad4182db
+        232,224,f47be2a7b697aca0dc887fc6477a576e5093f690c33dbb9ae5a9c0d192f5e9f3
+        12276,12,15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b
+      facts[1]:
+        - kind: native-image-header
+          offset: 208
+          value:
+            format: pe
+            machine: 332
+      issues: []
+    - file_id: dsf_8a42d81539eaa7a10c970cb20ef58fc81ec25766d1643d36df9af02fc7fc9737
+      path: $PLUGINSDIR/modern-wizard.bmp
+      local_path: "E:\\rea-clack\\work\\extracted\\setup\\$PLUGINSDIR\\modern-wizard.bmp"
+      kind: file
+      bytes: 26494
+      identity:
+        device: "3201255235"
+        inode: "562949954736032"
+        size: "26494"
+        mode: "33206"
+        mtime_ns: "1790523110000000000"
+        ctime_ns: "1795870434339442800"
+      read_status: not-selected
+      ranges: []
+      facts: []
+      issues: []
+    - file_id: dsf_cfb2d2a38d175c8e9db1359ccf2a2782745629384e6f4427c089cf50e65266dc
+      path: $PLUGINSDIR/nsDialogs.dll
+      local_path: "E:\\rea-clack\\work\\extracted\\setup\\$PLUGINSDIR\\nsDialogs.dll"
+      kind: file
+      bytes: 9728
+      identity:
+        device: "3201255235"
+        inode: "562949954736033"
+        size: "9728"
+        mode: "33206"
+        mtime_ns: "1795869941176351300"
+        ctime_ns: "1795870434340954200"
+      read_status: examined
+      ranges[4]{offset,bytes,sha256}:
+        0,64,fd3776120ab20aff6fa92d84e17cbc1f00227b71dd5e21d2a5805ab63ddc3fb0
+        200,24,572ba7026a24c600733981214b0bc628b7cf230de2644f318a3dd0dd92ffd0cd
+        224,224,fc7a2c0df10b0756064dd7890c2036d35128180e2fd9e00b93e6096ad82f185c
+        9716,12,15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b
+      facts[1]:
+        - kind: native-image-header
+          offset: 200
+          value:
+            format: pe
+            machine: 332
+      issues: []
+    - file_id: dsf_9cc1c9e562a19f0235db5515298732d5b1d51d55e9226084262fd0a581d45a74
+      path: $PLUGINSDIR/nsExec.dll
+      local_path: "E:\\rea-clack\\work\\extracted\\setup\\$PLUGINSDIR\\nsExec.dll"
+      kind: file
+      bytes: 7168
+      identity:
+        device: "3201255235"
+        inode: "562949954736037"
+        size: "7168"
+        mode: "33206"
+        mtime_ns: "1795869941176351300"
+        ctime_ns: "1795870434348245500"
+      read_status: examined
+      ranges[4]{offset,bytes,sha256}:
+        0,64,dfe6287b88af30e3af5189004e350a90ed0fc3ed3becc70529bbddefe7cf6565
+        208,24,99f0cd0c074fbdf61e9f6ee558a36b31811c15afd7233c1b01e5f6e5ad4182db
+        232,224,c4073d34802cdb42769f2d47472a431dde2ddf20648d083ad3e3a63df187fd83
+        7156,12,15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b
+      facts[1]:
+        - kind: native-image-header
+          offset: 208
+          value:
+            format: pe
+            machine: 332
+      issues: []
+    - file_id: dsf_32bf73aadd8b12aacec2119a72da01716ac24929c281cb736ebc362e115f3a68
+      path: $PLUGINSDIR/nsis_tauri_utils.dll
+      local_path: "E:\\rea-clack\\work\\extracted\\setup\\$PLUGINSDIR\\nsis_tauri_utils.dll"
+      kind: file
+      bytes: 34304
+      identity:
+        device: "3201255235"
+        inode: "562949954736034"
+        size: "34304"
+        mode: "33206"
+        mtime_ns: "1795869941176351300"
+        ctime_ns: "1795870434342986100"
+      read_status: examined
+      ranges[4]{offset,bytes,sha256}:
+        0,64,fd3776120ab20aff6fa92d84e17cbc1f00227b71dd5e21d2a5805ab63ddc3fb0
+        200,24,ff60d3acf53a734100c13fedaae7edda0ccf81ab1354979dc94fb90e6c6a33b8
+        224,224,d88f0363c753cfb609b600086d0c1a6b3472bcfb0a60e93ba18e9a35847cfb24
+        34292,12,15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b
+      facts[1]:
+        - kind: native-image-header
+          offset: 200
+          value:
+            format: pe
+            machine: 332
+      issues: []
+    - file_id: dsf_6452426f09f4030eea65484480fd379e227f4c60fe92efc1c7eb5a7b571362ef
+      path: WebView2Loader.dll
+      local_path: "E:\\rea-clack\\work\\extracted\\setup\\WebView2Loader.dll"
+      kind: file
+      bytes: 160880
+      identity:
+        device: "3201255235"
+        inode: "562949954736039"
+        size: "160880"
+        mode: "33206"
+        mtime_ns: "1153704088000000000"
+        ctime_ns: "1795870434423341700"
+      read_status: examined
+      ranges[4]{offset,bytes,sha256}:
+        0,64,cd57ab7306922201ab9851fa2e8e76b39d4b4ef8a73cca938dcac0e52518eaef
+        120,24,f1f31afd446850d4c566dd60d925a0bfab3a337ee8d7c05214fc2b5421cf7938
+        144,240,06fe3d8cead0b71c1b02d4dc1603f0c9b56a763b07df27cd92e75afa867fe65b
+        160868,12,075e671e570e2b751de7b6bc9a66a6453ef74852e9402e3b86228627e3902ac7
+      facts[1]:
+        - kind: native-image-header
+          offset: 120
+          value:
+            format: pe
+            machine: 34404
+      issues: []
+    - file_id: dsf_f5f6ed8f43c68bbae66cd31f61600a7c1f477ccd495f0e7192999a1102d3977c
+      path: clack-clack.exe
+      local_path: "E:\\rea-clack\\work\\extracted\\setup\\clack-clack.exe"
+      kind: file
+      bytes: 5597184
+      identity:
+        device: "3201255235"
+        inode: "562949954736038"
+        size: "5597184"
+        mode: "33206"
+        mtime_ns: "1795854994000000000"
+        ctime_ns: "1795870434418984200"
+      read_status: examined
+      ranges[4]{offset,bytes,sha256}:
+        0,64,c46a3fc444808f3b86a7e757e5202d16f8ea9bf1c6aff2cabc593e7d0f2c9ad2
+        128,24,ce9e79f64f9d7bd5bb7bba670e16e69fba35c31cabaab09b60880f6638b9bfe6
+        152,240,d50ae0b3357193bfec64a8dcb77ae5736ed0d6ad6d6ddc798d20cbb7e4f61816
+        5597172,12,15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b
+      facts[1]:
+        - kind: native-image-header
+          offset: 128
+          value:
+            format: pe
+            machine: 34404
+      issues: []
+    - file_id: dsf_cfb7c934e652d0d5dac69e8e31c0b4a2675f7454709ba1edba37634362645ba0
+      path: uninstall.exe
+      local_path: "E:\\rea-clack\\work\\extracted\\setup\\uninstall.exe"
+      kind: file
+      bytes: 87675
+      identity:
+        device: "3201255235"
+        inode: "562949954736040"
+        size: "87675"
+        mode: "33206"
+        mtime_ns: "1795869941176351300"
+        ctime_ns: "1795870434426361400"
+      read_status: examined
+      ranges[4]{offset,bytes,sha256}:
+        0,64,720facc4408fc9406eb3c06f41676fe828405dc69d1b16dcf492f3aa6fea6287
+        216,24,86b64a299ac197ec04a1f23c45d395ea7e6691b50b34cb8ac7365f93effb7473
+        240,224,7b292ba3fe087bd07f2ea4c5a7cc60141a69a6706b197a01ffef8095b57381c7
+        87663,12,e86bb63a7d4005e90674fe1e194f47f4e1c8ca082de59ee4e39d5885418bbdcc
+      facts[1]:
+        - kind: native-image-header
+          offset: 216
+          value:
+            format: pe
+            machine: 332
+      issues: []
+  omissions: []
+  candidates: []
+  components: []
+  next_probes: []
+  coverage:
+    status: complete-within-scan
+    entries_examined: 11
+    files_probed: 9
+    bytes_read: 2948
+    symlinks_not_followed: 0
+    special_entries_omitted: 0
+    limits:
+      max_entries: 20000
+      max_probe_bytes: 8388608
+  limitations[6]: "Runtime candidates and component markers do not establish loaded code, execution, or build correspondence.","The directory SHA-256 commits only to retained paths, omission kinds, available filesystem metadata and read-range digests, not to every file's contents. Unread bytes are unknown.",Special-entry payloads are not read. Their paths and kinds are retained; other special-entry metadata is unavailable in this report.,Child symlinks are not followed. Executable section-embedded PCKs without a trailer and encrypted contents remain unexamined.,"This is a sequence of stable entry observations, not an atomic snapshot of the entire directory.",Unity reference decoding stops after a witness in each Data/Managed directory; other assemblies' references are unexamined. Header facts remain per-file.
+confidence: observed
+authority: shipped-artifact
+environment: null
+limitations[6]: "Runtime candidates and component markers do not establish loaded code, execution, or build correspondence.","The directory SHA-256 commits only to retained paths, omission kinds, available filesystem metadata and read-range digests, not to every file's contents. Unread bytes are unknown.",Special-entry payloads are not read. Their paths and kinds are retained; other special-entry metadata is unavailable in this report.,Child symlinks are not followed. Executable section-embedded PCKs without a trailer and encrypted contents remain unexamined.,"This is a sequence of stable entry observations, not an atomic snapshot of the entire directory.",Unity reference decoding stops after a witness in each Data/Managed directory; other assemblies' references are unexamined. Header facts remain per-file.
+relationship_coverage: null
+locations[1]{kind,path}:
+  artifact-path,"E:\\rea-clack\\work\\extracted\\setup"
+evidence_links: []
+caller_input_path: "E:\\rea-clack\\work\\extracted\\setup"

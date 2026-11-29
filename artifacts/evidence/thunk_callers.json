@@ -1,0 +1,46 @@
+{
+ "CreateMutexW": [
+  "0x14002c684"
+ ],
+ "Shell_NotifyIconW": [
+  "0x14013d16c",
+  "0x140182e1c",
+  "0x1401842f3",
+  "0x14018431e",
+  "0x140186744",
+  "0x14035ca5b",
+  "0x14035d040"
+ ],
+ "RegisterRawInputDevices": [
+  "0x140302805"
+ ],
+ "GetCursorPos": [
+  "0x140208860",
+  "0x14030153d",
+  "0x140308480",
+  "0x14032d7fc",
+  "0x14035ccd0",
+  "0x14035d0cb"
+ ],
+ "GetRawInputData": [
+  "0x1401a7d98"
+ ],
+ "SetWindowLongPtrW": [
+  "0x14002c785",
+  "0x14002d5ba",
+  "0x1401a7e85",
+  "0x1401acc1c",
+  "0x1401ad1f5",
+  "0x14032872c",
+  "0x140329a88",
+  "0x140345942",
+  "0x14035c82f"
+ ],
+ "SendInput": [
+  "0x1401fb18b",
+  "0x1403088bf"
+ ],
+ "GetAsyncKeyState": [
+  "0x14032875a"
+ ]
+}

@@ -1,0 +1,46 @@
+{
+ "update_settings": {
+  "strVA": "0x1403f5ef5",
+  "ptrRefs": []
+ },
+ "reset_window_bounds": {
+  "strVA": "0x1403f5eca",
+  "ptrRefs": []
+ },
+ "latest.json": {
+  "strVA": "0x1403f6646",
+  "ptrRefs": []
+ },
+ "内置公钥无效": {
+  "strVA": "0x1403f692b",
+  "ptrRefs": []
+ },
+ "更新信息未通过签名校验": {
+  "strVA": "0x1403f6973",
+  "ptrRefs": []
+ },
+ "下载文件校验失败": {
+  "strVA": "0x1403f6883",
+  "ptrRefs": []
+ },
+ "settings.json": {
+  "strVA": "0x1403f62c8",
+  "ptrRefs": []
+ },
+ "gitee.com/chingyim/clack-clack/raw": {
+  "strVA": "0x1403f661c",
+  "ptrRefs": []
+ },
+ "隐藏桌宠": {
+  "strVA": "0x1403f6b0f",
+  "ptrRefs": []
+ },
+ "quit_app": {
+  "strVA": "0x14019b0c9",
+  "ptrRefs": []
+ },
+ "begin_drag": {
+  "strVA": "0x1403f5ec0",
+  "ptrRefs": []
+ }
+}

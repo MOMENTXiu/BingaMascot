@@ -1,0 +1,26 @@
+{
+ "CreateMutexW": [
+  "0x1403a6678"
+ ],
+ "Shell_NotifyIconW": [
+  "0x1403a64f0"
+ ],
+ "RegisterRawInputDevices": [
+  "0x1403a60a8"
+ ],
+ "GetCursorPos": [
+  "0x1403a6258"
+ ],
+ "GetRawInputData": [
+  "0x1403a61e0"
+ ],
+ "SetWindowLongPtrW": [
+  "0x1403a6000"
+ ],
+ "SendInput": [
+  "0x1403a6070"
+ ],
+ "GetAsyncKeyState": [
+  "0x1403a6280"
+ ]
+}

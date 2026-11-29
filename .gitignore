@@ -1,0 +1,16 @@
+# 本仓库只收录分析成果(文档 + 轻量产物),以下为本地工作区,不入库
+
+# 上游克隆(各自是独立 git 仓库)
+Clack-Clack/
+REA/
+
+# 本地工具链与重型产物
+work/
+node_modules/
+*.zip
+*.exe
+*.snapshot
+
+# 系统杂物
+Desktop.ini
+Thumbs.db

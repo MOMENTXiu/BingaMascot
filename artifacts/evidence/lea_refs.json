@@ -1,0 +1,44 @@
+{
+ "pet_action": [
+  "0x14002f166"
+ ],
+ "download_update": [
+  "0x1400edbed"
+ ],
+ "wheel_up": [
+  "0x1401249a8"
+ ],
+ "pet_input": [
+  "0x140128dd7"
+ ],
+ "pet_settings": [
+  "0x1401967da"
+ ],
+ "begin_drag": [
+  "0x140199c97"
+ ],
+ "get_state": [
+  "0x14019a690"
+ ],
+ "get_settings_state": [
+  "0x14019ae02"
+ ],
+ "set_hit_regions": [
+  "0x14019b098"
+ ],
+ "切换暂停": [
+  "0x1401a284f"
+ ],
+ "切换隐私模式": [
+  "0x1401a28ce"
+ ],
+ "切换完全穿透": [
+  "0x1401a294d"
+ ],
+ "重置桌宠位置": [
+  "0x1401a29c9"
+ ],
+ "退出 Clack Clack": [
+  "0x1401a2a9f"
+ ]
+}
