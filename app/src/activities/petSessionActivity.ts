@@ -88,6 +88,8 @@ export class PetSessionActivity {
   private settings: Settings = { ...DEFAULT_SETTINGS };
   private latestSettingsRev = 0;
   private receivedActionDuringStart = false;
+  private hasLiveFrame = false;
+  private lastInputRevision = 0;
   private debugPose: Pose | null = null;
   private attachedDebugRef: ReaDebug | null = null;
   private raf = 0;
@@ -114,6 +116,7 @@ export class PetSessionActivity {
   private prevMove: { x: number; y: number; at: number } | null = null;
   private dragging = false;
   private nativeDragSawMove = false;
+  private nativeDragFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private nativeDragSettleTimer: ReturnType<typeof setTimeout> | null = null;
   private lastClickAt = 0;
 
@@ -223,6 +226,7 @@ export class PetSessionActivity {
       const now = performance.now();
       if (this.dragging) {
         this.nativeDragSawMove = true;
+        this.clearNativeDragFallback();
         this.scheduleNativeDragSettle();
       }
       if (lastX !== null && lastY !== null) {
@@ -231,6 +235,7 @@ export class PetSessionActivity {
         const vy = (pos.y - lastY) / dt / 900;
         if (Math.hypot(pos.x - lastX, pos.y - lastY) > 1.5) {
           this.nativeDragSawMove = true;
+          this.clearNativeDragFallback();
           bingo.beginDrag();
           bingo.updateDragVelocity(vx, vy);
           this.scheduleNativeDragSettle();
@@ -360,6 +365,7 @@ export class PetSessionActivity {
         if (usingBingo) bingo.beginDrag();
         if (this.gateway.isNative) {
           this.downPos = null;
+          this.scheduleNativeDragFallback();
           void this.dragPort.beginDrag().catch((err) => {
             console.warn("begin_drag 失败", err);
             if (!this.disposed && !this.nativeDragSawMove) {
@@ -430,15 +436,33 @@ export class PetSessionActivity {
     this.dragging = false;
   }
 
+  private clearNativeDragFallback(): void {
+    if (this.nativeDragFallbackTimer !== null) {
+      globalThis.clearTimeout(this.nativeDragFallbackTimer);
+      this.nativeDragFallbackTimer = null;
+    }
+  }
+
+  private scheduleNativeDragFallback(): void {
+    this.clearNativeDragFallback();
+    this.nativeDragFallbackTimer = globalThis.setTimeout(() => {
+      this.nativeDragFallbackTimer = null;
+      if (!this.nativeDragSawMove && this.dragging) {
+        this.finishNativeDrag();
+      }
+    }, 400);
+  }
+
   private scheduleNativeDragSettle(): void {
     if (this.nativeDragSettleTimer !== null) globalThis.clearTimeout(this.nativeDragSettleTimer);
     this.nativeDragSettleTimer = globalThis.setTimeout(() => {
       this.nativeDragSettleTimer = null;
       this.finishNativeDrag();
-    }, 160);
+    }, 180);
   }
 
   private finishNativeDrag(): void {
+    this.clearNativeDragFallback();
     if (this.nativeDragSettleTimer !== null) {
       globalThis.clearTimeout(this.nativeDragSettleTimer);
       this.nativeDragSettleTimer = null;
@@ -518,9 +542,19 @@ export class PetSessionActivity {
   }
 
   applyFrame(f: PetInputFrame): void {
-    if (f.seq !== 0) {
+    const rev = typeof f.revision === "number" ? f.revision : null;
+    if (f.seq > 0) {
       if (f.seq <= this.lastSeq) return;
       this.lastSeq = f.seq;
+      this.hasLiveFrame = true;
+      if (rev !== null && rev > this.lastInputRevision) {
+        this.lastInputRevision = rev;
+      }
+    } else {
+      // seq === 0 为启动快照，若已有实时帧到达或 revision 落后则忽略，避免覆盖实时状态
+      if (this.hasLiveFrame) return;
+      if (rev !== null && rev < this.lastInputRevision) return;
+      if (rev !== null) this.lastInputRevision = rev;
     }
     const k = WORLD_K(this.settings.scale);
     const cursorWorld =
@@ -701,6 +735,7 @@ export class PetSessionActivity {
     if (typeof cancelAnimationFrame === "function" && this.raf) {
       cancelAnimationFrame(this.raf);
     }
+    this.clearNativeDragFallback();
     if (this.nativeDragSettleTimer !== null) {
       globalThis.clearTimeout(this.nativeDragSettleTimer);
       this.nativeDragSettleTimer = null;

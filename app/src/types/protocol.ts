@@ -40,6 +40,8 @@ export interface Permissions {
   supported: boolean;
   listenerRunning: boolean;
   message: string;
+  canRequestPermission?: boolean;
+  canOpenPrivacySettings?: boolean;
 }
 
 /** 单次按下沿事件 */

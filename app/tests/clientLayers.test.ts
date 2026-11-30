@@ -17,7 +17,7 @@ import type {
 } from "../src/ports";
 import type { PanelStatus, PartialSettings, PetInputFrame, Settings } from "../src/types/protocol";
 import { APP_VERSION } from "../src/types/protocol";
-import { DEFAULT_SETTINGS, mergeSettings } from "../src/types/settings";
+import { DEFAULT_SETTINGS, mergeSettings, sanitizeSettingsPatch } from "../src/types/settings";
 
 function mockMeshRenderer(): BingoMeshRenderer {
   return {
@@ -547,7 +547,7 @@ describe("SettingsView 隐私操作按钮、原生 Toast 与报错透传", () =>
     tabIndex: number;
     dataset: Record<string, string>;
     classList: { toggle: (name: string, force?: boolean) => void };
-    addEventListener: (ev: string, fn: (e?: unknown) => void) => void;
+    addEventListener: (ev: string, fn: (e?: unknown) => void, opts?: { signal?: AbortSignal }) => void;
     removeEventListener: (ev: string, fn: (e?: unknown) => void) => void;
     setAttribute: (k: string, v: string) => void;
     removeAttribute: (k: string) => void;
@@ -571,10 +571,19 @@ describe("SettingsView 隐私操作按钮、原生 Toast 与报错透传", () =>
       classList: {
         toggle: () => {},
       },
-      addEventListener: (ev, fn) => {
+      addEventListener: (ev, fn, opts) => {
+        if (opts?.signal?.aborted) return;
         const list = handlers.get(ev) ?? [];
         list.push(fn);
         handlers.set(ev, list);
+        opts?.signal?.addEventListener(
+          "abort",
+          () => {
+            const cur = handlers.get(ev);
+            if (cur) handlers.set(ev, cur.filter((item) => item !== fn));
+          },
+          { once: true },
+        );
       },
       removeEventListener: (ev, fn) => {
         const list = handlers.get(ev);
@@ -626,14 +635,20 @@ describe("SettingsView 隐私操作按钮、原生 Toast 与报错透传", () =>
     ]) {
       byId.set(id, createStubElement(id));
     }
+    const pageAnimBtn = createStubElement("page-anim-btn");
+    pageAnimBtn.dataset = { page: "animation" };
     const root = createStubElement("app");
     root.querySelector = (sel: string) => (sel.startsWith("#") ? (byId.get(sel.slice(1)) ?? null) : null);
-    root.querySelectorAll = () => [];
+    root.querySelectorAll = (sel: string) => (sel === "[data-page]" ? [pageAnimBtn] : []);
     return {
       root: root as unknown as HTMLElement,
       click: (id: string) => byId.get(id)?.click(),
+      clickNavAnim: () => pageAnimBtn.click(),
       toastEl: byId.get("toast")!,
       badgeEl: byId.get("perm-badge")!,
+      reqBtn: byId.get("btn-req-perm")!,
+      openBtn: byId.get("btn-open-privacy")!,
+      restartBtn: byId.get("btn-restart-app")!,
     };
   }
 
@@ -695,7 +710,7 @@ describe("SettingsView 隐私操作按钮、原生 Toast 与报错透传", () =>
 
     host.click("btn-restart-app");
     await vi.waitFor(() => expect(gateway.restartApp).toHaveBeenCalledTimes(1));
-    await vi.waitFor(() => expect(host.toastEl.textContent).toBe("正在重启应用…"));
+    await vi.waitFor(() => expect(host.toastEl.textContent).toBe("已安排重启应用，请稍候…"));
 
     view.dispose();
     activity.dispose();
@@ -795,27 +810,198 @@ describe("SettingsView 隐私操作按钮、原生 Toast 与报错透传", () =>
     activity.dispose();
   });
 
-  it("BUG-03: closeWindow 失败时捕获异常并提示；SettingsView.dispose 移除根 keydown 监听", async () => {
+  it("BUG-03 & BUG-08: Escape 监听挂在 window（失焦仍可用），且 dispose() 后全部子控件与 window 监听均失效", async () => {
+    const winHandlers = new Map<string, Array<(e: unknown) => void>>();
+    const origWin = (globalThis as unknown as { window?: unknown }).window;
+    (globalThis as unknown as { window: unknown }).window = {
+      addEventListener: (ev: string, fn: (e: unknown) => void, opts?: { signal?: AbortSignal }) => {
+        const list = winHandlers.get(ev) ?? [];
+        list.push(fn);
+        winHandlers.set(ev, list);
+        opts?.signal?.addEventListener(
+          "abort",
+          () => {
+            const cur = winHandlers.get(ev);
+            if (cur) winHandlers.set(ev, cur.filter((item) => item !== fn));
+          },
+          { once: true },
+        );
+      },
+    };
+
+    try {
+      const gateway = createNativeGateway({
+        closeWindow: vi.fn(async () => {
+          throw "permission denied";
+        }),
+      });
+      const activity = new SettingsActivity(gateway);
+      const toasts: string[] = [];
+      activity.subscribe({ onToast: (m) => toasts.push(m) });
+
+      const host = createSettingsViewHost();
+      const view = new SettingsView(host.root, activity);
+      const showPageSpy = vi.spyOn(view, "showPage");
+
+      // 失焦后直接触发 window keydown Escape 仍可调用 closeWindow 并透传错误
+      for (const fn of winHandlers.get("keydown") ?? []) fn({ key: "Escape" });
+      await vi.waitFor(() => expect(gateway.closeWindow).toHaveBeenCalledTimes(1));
+      expect(toasts).toEqual(["permission denied"]);
+
+      // dispose 后点击导航按钮、点击操作按钮以及再按 Escape 均无响应
+      view.dispose();
+      host.clickNavAnim();
+      host.click("btn-open-privacy");
+      for (const fn of winHandlers.get("keydown") ?? []) fn({ key: "Escape" });
+      expect(showPageSpy).not.toHaveBeenCalled();
+      expect(gateway.openPrivacySettings).not.toHaveBeenCalled();
+      expect(gateway.closeWindow).toHaveBeenCalledTimes(1);
+
+      activity.dispose();
+    } finally {
+      (globalThis as unknown as { window?: unknown }).window = origWin;
+    }
+  });
+
+  it("BUG-06(Toast): 高版本 panel-status 先到时，晚到的低版本 requestInputPermission 不得吐出旧版提示", async () => {
+    let statusCb: ((st: PanelStatus) => void) | null = null;
+    let resolveReq!: (st: PanelStatus) => void;
     const gateway = createNativeGateway({
-      closeWindow: vi.fn(async () => {
-        throw "permission denied";
+      onStatus: vi.fn(async (cb) => {
+        statusCb = cb;
+        return () => {
+          statusCb = null;
+        };
       }),
+      requestInputPermission: vi.fn(
+        () =>
+          new Promise<PanelStatus>((r) => {
+            resolveReq = r;
+          }),
+      ),
     });
+
+    const activity = new SettingsActivity(gateway);
+    const toasts: string[] = [];
+    activity.subscribe({ onToast: (m) => toasts.push(m) });
+    await activity.load();
+
+    const reqPromise = activity.requestInputPermission();
+    // 高版本事件 rev=5 率先报告运行中
+    statusCb!({
+      permissions: { inputMonitoring: true, accessibility: true, supported: true, listenerRunning: true, message: "" },
+      systemPrivacy: false,
+      paused: false,
+      typingActive: false,
+      revision: 5,
+    });
+    // 低版本响应 rev=4 晚到
+    resolveReq({
+      permissions: { inputMonitoring: false, accessibility: false, supported: true, listenerRunning: false, message: "old" },
+      systemPrivacy: false,
+      paused: false,
+      typingActive: false,
+      revision: 4,
+    });
+    await reqPromise;
+
+    expect(activity.getStatus()?.permissions.listenerRunning).toBe(true);
+    expect(toasts).toEqual(["输入监控权限已生效"]);
+    activity.dispose();
+  });
+
+  it("BUG-22: sanitizeSettingsPatch 过滤非法字段且不回填旧值；clamp 语义与 Rust 对齐", () => {
+    expect(sanitizeSettingsPatch({ keyboardVolume: 50.5, paused: true })).toEqual({ paused: true });
+    expect(
+      sanitizeSettingsPatch({
+        breed: "invalid-breed",
+        keyboardVolume: 150,
+        mouseVolume: -10,
+        scale: 2.0,
+        unknownKey: 123,
+      }),
+    ).toEqual({
+      keyboardVolume: 100,
+      mouseVolume: 0,
+      scale: 1.4,
+    });
+  });
+
+  it("R2-03: restartApp 原生受理后保持锁定防重，失败后恢复可重试", async () => {
+    const gateway = createNativeGateway();
     const activity = new SettingsActivity(gateway);
     const toasts: string[] = [];
     activity.subscribe({ onToast: (m) => toasts.push(m) });
 
-    const host = createSettingsViewHost();
-    const removeSpy = vi.fn();
-    (host.root as unknown as { removeEventListener: (ev: string, fn: unknown) => void }).removeEventListener =
-      removeSpy;
-    const view = new SettingsView(host.root, activity);
+    await activity.restartApp();
+    await activity.restartApp();
+    expect(gateway.restartApp).toHaveBeenCalledTimes(1);
+    expect(toasts).toEqual(["已安排重启应用，请稍候…"]);
+    activity.dispose();
 
-    await activity.closeWindow();
-    expect(toasts).toEqual(["permission denied"]);
+    // 若首次失败，允许再次点击重试
+    let failOnce = true;
+    const retryGateway = createNativeGateway({
+      restartApp: vi.fn(async () => {
+        if (failOnce) {
+          failOnce = false;
+          throw "重启失败";
+        }
+      }),
+    });
+    const retryAct = new SettingsActivity(retryGateway);
+    await retryAct.restartApp();
+    await retryAct.restartApp();
+    expect(retryGateway.restartApp).toHaveBeenCalledTimes(2);
+    retryAct.dispose();
+  });
+
+  it("R2-04: Windows 钩子失败仅展示重启按钮而不展示 macOS 授权按钮，且 openPrivacySettings 不伪报", async () => {
+    const winFailStatus: PanelStatus = {
+      permissions: {
+        inputMonitoring: false,
+        accessibility: false,
+        supported: true,
+        listenerRunning: false,
+        message: "Windows 底层钩子启动失败",
+        canRequestPermission: false,
+        canOpenPrivacySettings: false,
+      },
+      systemPrivacy: false,
+      paused: false,
+      typingActive: false,
+      revision: 2,
+    };
+
+    const vm = derivePrivacyBannerPresentation({ ...DEFAULT_SETTINGS, inputSyncEnabled: true }, winFailStatus);
+    expect(vm.showActions).toBe(true);
+    expect(vm.showRequestPermissionButton).toBe(false);
+    expect(vm.showOpenPrivacyButton).toBe(false);
+    expect(vm.showRestartButton).toBe(true);
+    expect(vm.badgeText).toBe("监听未启动");
+
+    const gateway = createNativeGateway({
+      getSettingsState: vi.fn(async () => ({
+        settings: { ...DEFAULT_SETTINGS, inputSyncEnabled: true },
+        input: emptyInput(winFailStatus),
+      })),
+    });
+    const activity = new SettingsActivity(gateway);
+    const toasts: string[] = [];
+    activity.subscribe({ onToast: (m) => toasts.push(m) });
+    const host = createSettingsViewHost();
+    const view = new SettingsView(host.root, activity);
+    await activity.load();
+
+    expect(host.reqBtn.hidden).toBe(true);
+    expect(host.openBtn.hidden).toBe(true);
+    expect(host.restartBtn.hidden).toBe(false);
+
+    await activity.openPrivacySettings();
+    expect(gateway.openPrivacySettings).not.toHaveBeenCalled();
+    expect(toasts).toEqual(["当前系统不支持打开输入监控设置，请检查系统权限或尝试重启应用"]);
 
     view.dispose();
-    expect(removeSpy).toHaveBeenCalledWith("keydown", expect.any(Function));
     activity.dispose();
   });
 
@@ -1113,15 +1299,127 @@ describe("PetSessionActivity 并发、拖拽、命中区与高 DPI 回归", () =
     h.activity.handlePointerEnd({ clientX: 220, clientY: 210, now: 140 });
     expect(h.stage.getBingoController().getState()).toBe("landing");
 
-    // 仅一次 onWindowMoved 且未收到 pointerup：160ms 自动收口退出 dragging
+    // 仅一次 onWindowMoved 且未收到 pointerup：180ms 自动收口退出 dragging
     h.activity.handlePointerDown({ clientX: 200, clientY: 200, button: 0, ctrlKey: false, now: 300 });
     h.activity.handlePointerMove({ clientX: 220, clientY: 210, button: 0, ctrlKey: false, now: 316 });
     expect(h.stage.getBingoController().getState()).toBe("dragging");
     h.fireMoved({ x: 105, y: 105 });
-    await vi.advanceTimersByTimeAsync(170);
+    await vi.advanceTimersByTimeAsync(190);
+    expect(h.stage.getBingoController().getState()).toBe("landing");
+
+    // BUG-11: beginDrag 成功但 0 次 onWindowMoved 且无 pointerup/blur：400ms 兜底自动退出 dragging
+    h.stage.getBingoController().setState("idle");
+    h.activity.handlePointerDown({ clientX: 200, clientY: 200, button: 0, ctrlKey: false, now: 600 });
+    h.activity.handlePointerMove({ clientX: 220, clientY: 210, button: 0, ctrlKey: false, now: 616 });
+    expect(h.stage.getBingoController().getState()).toBe("dragging");
+    await vi.advanceTimersByTimeAsync(410);
     expect(h.stage.getBingoController().getState()).toBe("landing");
 
     h.activity.dispose();
+  });
+
+  it("R2-01: 晚到的 seq=0 启动快照不得覆盖已到达的实时 pet-input (如 systemPrivacy=true)", async () => {
+    let onInputCb: ((f: PetInputFrame) => void) | null = null;
+    let resolveState!: (v: { settings: Settings; input: PetInputFrame; version: string; visible?: boolean }) => void;
+    const h = createSessionHarness({ isNative: true });
+    h.gateway.onInput = vi.fn(async (cb) => {
+      onInputCb = cb;
+      return () => {
+        onInputCb = null;
+      };
+    });
+    h.gateway.getState = vi.fn(
+      () =>
+        new Promise<{ settings: Settings; input: PetInputFrame; version: string; visible?: boolean }>((r) => {
+          resolveState = r;
+        }),
+    );
+
+    const starting = h.activity.start();
+    await vi.waitFor(() => expect(h.gateway.getState).toHaveBeenCalledTimes(1));
+
+    // 实时帧 seq=2, revision=3, systemPrivacy=true 先到
+    onInputCb!(emptyInput({ seq: 2, revision: 3, systemPrivacy: true }));
+    expect(h.engine.pose.privacy).toBe(true);
+
+    // 迟到的 seq=0, revision=2, systemPrivacy=false 快照返回
+    resolveState({
+      settings: { ...DEFAULT_SETTINGS, revision: 2 },
+      input: emptyInput({ seq: 0, revision: 2, systemPrivacy: false }),
+      version: APP_VERSION,
+      visible: true,
+    });
+    await starting;
+
+    expect(h.engine.pose.privacy).toBe(true);
+    h.activity.dispose();
+  });
+
+  it("BUG-13 & BUG-18: pointercancel 清键、blur 清光标失效，且演示输入与实体按键隔离不提前清键", async () => {
+    vi.useFakeTimers();
+    const listeners = new Map<string, Array<(e: unknown) => void>>();
+    const fakeWin = {
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        const list = listeners.get(ev) ?? [];
+        list.push(fn);
+        listeners.set(ev, list);
+      },
+      removeEventListener: () => {},
+    };
+    const origWin = (globalThis as unknown as { window?: unknown }).window;
+    (globalThis as unknown as { window: unknown }).window = fakeWin;
+
+    try {
+      const provider = new BrowserInputProvider();
+      const h = createSessionHarness({ isNative: false });
+      const activity = new PetSessionActivity({
+        gateway: h.gateway,
+        dragPort: h.dragPort,
+        inputProvider: provider,
+        sound: { play: () => true, stopAll: () => {}, dispose: () => {} },
+        renderer: h.renderer,
+        engine: h.engine,
+        characterStage: h.stage,
+      });
+      await activity.start();
+
+      // 1) pointerdown -> pointercancel 清除鼠标左键残留
+      for (const fn of listeners.get("pointerdown") ?? []) fn({ button: 0 });
+      activity.stepFrame(100, false);
+      expect(h.engine.pose.buttons.has("MouseLeft")).toBe(true);
+
+      for (const fn of listeners.get("pointercancel") ?? []) fn({ button: 0 });
+      activity.stepFrame(116, false);
+      expect(h.engine.pose.buttons.size).toBe(0);
+
+      // 2) pointermove -> blur 清除光标并投递失效坐标
+      const receiveSpy = vi.spyOn(h.engine, "receive");
+      for (const fn of listeners.get("pointermove") ?? []) fn({ clientX: 250, clientY: 250 });
+      activity.stepFrame(132, false);
+      expect(provider.cursor()).toEqual({ x: 250, y: 250 });
+
+      for (const fn of listeners.get("blur") ?? []) fn({});
+      expect(provider.cursor()).toBeNull();
+      activity.stepFrame(148, false);
+      const lastCall = receiveSpy.mock.calls[receiveSpy.mock.calls.length - 1]![0];
+      expect(lastCall.cursor).toEqual({ x: -10000, y: -10000 });
+
+      // 3) BUG-18: 连续两次长按演示不提前清除第二次 ShiftLeft；实体 ShiftLeft 也不被演示结束清掉
+      provider.demo("hold");
+      await vi.advanceTimersByTimeAsync(2000);
+      provider.demo("hold"); // 重启演示
+      await vi.advanceTimersByTimeAsync(2100); // 原第一次的 4000ms 到期点：不应清除第二次的 ShiftLeft
+      expect(provider.heldKeys().has("ShiftLeft")).toBe(true);
+
+      // 同时按住实体 ShiftLeft，等第二次演示 4000ms 结束仍保留实体 ShiftLeft
+      for (const fn of listeners.get("keydown") ?? []) fn({ code: "ShiftLeft", target: null, preventDefault: () => {} });
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(provider.heldKeys().has("ShiftLeft")).toBe(true);
+
+      activity.dispose();
+    } finally {
+      (globalThis as unknown as { window?: unknown }).window = origWin;
+    }
   });
 
   it("BUG-13 & BUG-18: BrowserInputProvider 支持演示序列并在松键/失焦后投递空帧清空 pressed", async () => {
@@ -1166,8 +1464,13 @@ describe("PetSessionActivity 并发、拖拽、命中区与高 DPI 回归", () =
       await vi.advanceTimersByTimeAsync(20);
       activity.stepFrame(136, false);
       expect(h.engine.pose.pressed.has("KeyH")).toBe(true);
+      provider.stop();
 
-      // 3) window.blur 清空按住状态并投递空帧
+      // 3) 物理按键 + window.blur 清空按住状态并投递空帧
+      await provider.start();
+      for (const fn of listeners.get("keydown") ?? []) fn({ code: "KeyA", target: null, preventDefault: () => {} });
+      activity.stepFrame(144, false);
+      expect(h.engine.pose.pressed.has("KeyA")).toBe(true);
       for (const fn of listeners.get("blur") ?? []) fn({});
       activity.stepFrame(152, false);
       expect(h.engine.pose.pressed.size).toBe(0);
