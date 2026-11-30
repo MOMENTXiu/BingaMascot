@@ -3233,4 +3233,174 @@ describe("Codex 审查回归测试", () => {
       cleanup();
     }
   });
+
+  it("Round 12 回归: 跨 ID 配额并发竞态下命名空间级锁与增量预探测保护原持久包不被移除（独立重载保留原包）", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    const prevBroadcast = (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+    const prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+    try {
+      const catBase = await buildBuiltinReapetBundle("black");
+      delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+
+      const lsKey = "round12-cross-id-quota-race";
+      const activeLocks = new Set<string>();
+      const observedLockNames: string[] = [];
+      const lockTailMap = new Map<string, Promise<void>>();
+
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: {
+          locks: {
+            request(name: string, fn: () => unknown) {
+              observedLockNames.push(name);
+              const prev = lockTailMap.get(name) ?? Promise.resolve();
+              const next = prev.then(async () => {
+                expect(activeLocks.has(name)).toBe(false);
+                activeLocks.add(name);
+                try {
+                  return await fn();
+                } finally {
+                  activeLocks.delete(name);
+                }
+              });
+              lockTailMap.set(
+                name,
+                next.then(
+                  () => undefined,
+                  () => undefined,
+                ),
+              );
+              return next;
+            },
+          },
+        },
+      });
+
+      const lsBacking = new Map<string, string>();
+      const totalChars = () =>
+        Array.from(lsBacking.entries()).reduce((acc, [k, v]) => acc + k.length + v.length, 0);
+      let quotaLimit = Number.POSITIVE_INFINITY;
+      const removedKeys: string[] = [];
+
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          get length() {
+            return lsBacking.size;
+          },
+          key: (idx: number) => Array.from(lsBacking.keys())[idx] ?? null,
+          getItem: (k: string) => lsBacking.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            const prevLen = lsBacking.has(k) ? k.length + lsBacking.get(k)!.length : 0;
+            const nextTotal = totalChars() - prevLen + k.length + v.length;
+            if (nextTotal > quotaLimit) {
+              throw new Error("QuotaExceededError: localStorage full");
+            }
+            lsBacking.set(k, v);
+          },
+          removeItem: (k: string) => {
+            if (lsBacking.delete(k)) {
+              removedKeys.push(k);
+            }
+          },
+        },
+      });
+
+      vi.resetModules();
+      const { PreviewPetPackAdapter: Mod } = await import("../src/adapters/previewPetPackAdapter");
+      const adapter = new Mod("/assets/pets", lsKey);
+
+      await adapter.importPack({
+        ...catBase,
+        manifest: {
+          ...catBase.manifest,
+          id: "durable_cat",
+          name: "Original Durable Cat",
+          subtitle: "v".repeat(300),
+        },
+      });
+      const durableKey = Array.from(lsBacking.keys()).find((k) =>
+        k.startsWith(`${lsKey}:op:durable_cat:`),
+      );
+      expect(durableKey).toBeTruthy();
+
+      const smallOtherPack = {
+        ...catBase,
+        manifest: { ...catBase.manifest, id: "other_cat", name: "Small Other Cat", subtitle: "s" },
+      };
+      // 先测出 smallOtherPack 实际持久化字节长度再移除，保证配额精确够容纳 smallOtherPack 但远小于 +4000 替换包
+      const beforeMeasureChars = totalChars();
+      await adapter.importPack(smallOtherPack);
+      const otherEntryKey = Array.from(lsBacking.keys()).find((k) =>
+        k.startsWith(`${lsKey}:op:other_cat:`),
+      );
+      expect(otherEntryKey).toBeTruthy();
+      const otherEntryChars = totalChars() - beforeMeasureChars;
+      await adapter.deletePack("other_cat");
+      for (const k of Array.from(lsBacking.keys())) {
+        if (k.startsWith(`${lsKey}:op:other_cat:`)) {
+          lsBacking.delete(k);
+        }
+      }
+
+      const oversizedDurable = {
+        ...catBase,
+        manifest: {
+          ...catBase.manifest,
+          id: "durable_cat",
+          name: "Oversized Durable Replacement",
+          subtitle: "x".repeat(4000),
+        },
+      };
+      quotaLimit = totalChars() + otherEntryChars + 128;
+      removedKeys.length = 0;
+
+      // 并发发起 durable_cat 超限替换 与 other_cat 新包写入
+      const [durableResult, otherResult] = await Promise.allSettled([
+        adapter.importPack(oversizedDurable),
+        adapter.importPack(smallOtherPack),
+      ]);
+
+      expect(durableResult.status).toBe("rejected");
+      expect(otherResult.status).toBe("fulfilled");
+      // 均使用命名空间级同一锁串行化，而非按 ID 拆分锁
+      expect(observedLockNames.every((n) => n === `rea-clack-ls:${lsKey}`)).toBe(true);
+      // 增量预探测拦截在删除原包之前，durable_cat 原键从未被移除
+      expect(removedKeys).not.toContain(durableKey);
+      expect(lsBacking.has(durableKey!)).toBe(true);
+
+      expect((await adapter.readPack("durable_cat")).manifest.name).toBe("Original Durable Cat");
+      adapter.dispose();
+
+      // 独立重载验证 durable_cat 原持久版本与 other_cat 均完好存在
+      vi.resetModules();
+      const { PreviewPetPackAdapter: FreshMod } = await import("../src/adapters/previewPetPackAdapter");
+      const reloaded = new FreshMod("/assets/pets", lsKey);
+      expect((await reloaded.listPacks()).map((p) => ({ id: p.id, name: p.name }))).toEqual([
+        { id: "durable_cat", name: "Original Durable Cat" },
+        { id: "other_cat", name: "Small Other Cat" },
+      ]);
+      expect((await reloaded.readPack("durable_cat")).manifest.name).toBe("Original Durable Cat");
+      reloaded.dispose();
+    } finally {
+      if (prevNavigatorDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavigatorDesc);
+      } else {
+        delete (globalThis as unknown as { navigator?: unknown }).navigator;
+      }
+      if (prevLocalStorageDesc) {
+        Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
+      } else {
+        delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+      }
+      if (prevBroadcast === undefined) {
+        delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      } else {
+        (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = prevBroadcast;
+      }
+      cleanup();
+    }
+  });
 });
