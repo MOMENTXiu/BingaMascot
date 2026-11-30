@@ -2,6 +2,7 @@
 // 参数基线来自 ANIMATION_ENGINE.md §4(逆向实测值);角色无关,仅求解 Pose。
 
 import { defaultPose, type Pose, type Vec2 } from "./pose";
+import type { PointingDevice } from "../types/protocol";
 import {
   keyCapCenterProjection,
   bubbleLifetimeMs,
@@ -26,6 +27,7 @@ export interface FrameInput {
   buttons: Set<string>;
   /** 光标(世界坐标)。省略 = 不触碰光标状态(脉冲注入不擦除追踪);哨兵 {-10000,-10000} = 显式失效 */
   cursor?: { x: number; y: number };
+  pointingDevice?: PointingDevice;
   pulses: { id: number; code: string; atMs: number }[];
   privacy: boolean;
   systemPrivacy: boolean;
@@ -61,9 +63,9 @@ function smoothstep(t: number): number {
   return t * t * (3 - 2 * t);
 }
 
-const GRIP_HOLD_MS = 450;
+const GRIP_HOLD_MS = 2200;
 const READY_HOLD_MS = 440;
-const GRASP_MS = 0.12;
+const GRASP_MS = 0.075;
 const SLEEP_AFTER_MS = 25_000;
 const BLINK_SCHEDULE = [4.1, 5.7, 3.3];
 const BLINK_WINDOW = 0.29;
@@ -86,6 +88,10 @@ export class PoseEngine {
   private nextBlink = 2.4;
   private blinkIndex = 0;
   private latestPress = new Map<string, number>();
+  private smoothDx = 0;
+  private smoothDy = 0;
+  private lastWheelBubbleAt = 0;
+  private lastWheelBubbleCode = "";
 
   constructor(settings: EngineSettings) {
     this.settings = settings;
@@ -115,6 +121,7 @@ export class PoseEngine {
     }
     this.pose.pressed = new Set(f.keys);
     this.pose.buttons = new Set(f.buttons);
+    if (f.pointingDevice) this.pose.pointingDevice = f.pointingDevice;
     if (f.cursor !== undefined) this.sampleMouse(f.cursor, now);
     for (const p of f.pulses) {
       if (p.id <= this.lastPulseId) continue;
@@ -123,7 +130,15 @@ export class PoseEngine {
       this.pose.flashes.set(p.code, p.atMs);
       this.lastActionMs = now;
       if (this.settings.showKeyBubbles && now - p.atMs < 1000) {
-        const isMouseCode = p.code.startsWith("Mouse") || p.code.startsWith("Wheel");
+        const isWheel = p.code.startsWith("Wheel");
+        if (isWheel && p.code === this.lastWheelBubbleCode && now - this.lastWheelBubbleAt < 220) {
+          continue;
+        }
+        if (isWheel) {
+          this.lastWheelBubbleAt = now;
+          this.lastWheelBubbleCode = p.code;
+        }
+        const isMouseCode = p.code.startsWith("Mouse") || isWheel;
         const anchor = isMouseCode
           ? this.pose.mouse
           : (keyCapCenterProjection(p.code) ?? { x: 248, y: KEYBOARD_RECT.y });
@@ -148,16 +163,30 @@ export class PoseEngine {
       return;
     }
     const prev = this.mouseSample;
-    this.mouseSample = { x: cursor.x, y: cursor.y };
-    if (!prev) return;
+    if (!prev) {
+      this.mouseSample = { x: cursor.x, y: cursor.y };
+      return;
+    }
     const dx = cursor.x - prev.x;
     const dy = cursor.y - prev.y;
     if (!dx && !dy) return;
-    // 光标移动即唤醒(用户要求:休眠中拖动鼠标唤醒;原版仅按键/脉冲唤醒,此处为有意偏离)
-    this.lastActionMs = now;
-    // 16% 增量跟随,钳制在 K 盒(逆向 sampleMouse)
-    this.mouseTarget.x = clamp(this.mouseTarget.x + dx * 0.16, MOUSE_BOUNDS.left, MOUSE_BOUNDS.right);
-    this.mouseTarget.y = clamp(this.mouseTarget.y + dy * 0.16, MOUSE_BOUNDS.top, MOUSE_BOUNDS.bottom);
+    if (this.pose.pointingDevice === "trackpad") {
+      if (Math.hypot(dx, dy) < 2.2) return;
+      this.mouseSample = { x: cursor.x, y: cursor.y };
+      this.smoothDx = this.smoothDx * 0.45 + dx * 0.55;
+      this.smoothDy = this.smoothDy * 0.45 + dy * 0.55;
+      this.lastActionMs = now;
+      // 角色面向用户坐立（与 180° 旋转的虚拟键盘一致），故桌面位移取 (-dx, -dy)
+      this.mouseTarget.x = clamp(this.mouseTarget.x - this.smoothDx * 0.11, MOUSE_BOUNDS.left, MOUSE_BOUNDS.right);
+      this.mouseTarget.y = clamp(this.mouseTarget.y - this.smoothDy * 0.11, MOUSE_BOUNDS.top, MOUSE_BOUNDS.bottom);
+    } else {
+      this.mouseSample = { x: cursor.x, y: cursor.y };
+      // 光标移动即唤醒(用户要求:休眠中拖动鼠标唤醒;原版仅按键/脉冲唤醒,此处为有意偏离)
+      this.lastActionMs = now;
+      // 16% 增量跟随并按角色面向做 180° 桌面透视反转，钳制在 K 盒
+      this.mouseTarget.x = clamp(this.mouseTarget.x - dx * 0.16, MOUSE_BOUNDS.left, MOUSE_BOUNDS.right);
+      this.mouseTarget.y = clamp(this.mouseTarget.y - dy * 0.16, MOUSE_BOUNDS.top, MOUSE_BOUNDS.bottom);
+    }
     this.gripUntil = now + GRIP_HOLD_MS;
   }
 
@@ -182,6 +211,8 @@ export class PoseEngine {
     this.keyDirection = 0;
     if (!keepPoseBase) {
       this.mouseSample = null;
+      this.smoothDx = 0;
+      this.smoothDy = 0;
       this.gripUntil = 0;
       this.mouseTarget = { x: 96, y: 344 };
     }
@@ -242,14 +273,25 @@ export class PoseEngine {
       if ((!cur || at >= cur.at) && !p.pressed.has(code)) targets[k.side] = { x: k.x, y: k.y - 2, at };
     }
 
-    // 鼠标抓握判定
-    const mouseFlashRecent = ["MouseLeft", "MouseRight", "MouseMiddle", "WheelUp", "WheelDown"].some(
-      (c) => nowMs - (p.flashes.get(c) ?? -1e9) < 180,
+    // 鼠标抓握判定:任意键盘敲击立即解除抓握并迅速回弹至键盘
+    const anyTyping = !!(targets.left || targets.right || p.pressed.size > 0 || p.anonymousTyping);
+    if (anyTyping) {
+      this.gripUntil = 0;
+    }
+    const mouseFlashRecent = [...p.flashes].some(
+      ([code, at]) => (code.startsWith("Mouse") || code.startsWith("Wheel")) && nowMs - at < 180,
     );
-    const gripping = (p.buttons.size > 0 || mouseFlashRecent || nowMs < this.gripUntil) && !p.paused && !p.anonymousTyping;
-    p.mouseReach = expLerp(p.mouseReach, gripping ? 1 : 0, this.settings.reducedMotion ? 100 : 18, dt);
-    p.mouse.x += (this.mouseTarget.x - p.mouse.x) * (this.settings.reducedMotion ? 1 : 1 - Math.exp(-24 * dt));
-    p.mouse.y += (this.mouseTarget.y - p.mouse.y) * (this.settings.reducedMotion ? 1 : 1 - Math.exp(-24 * dt));
+    const gripping = !anyTyping && (p.buttons.size > 0 || mouseFlashRecent || nowMs < this.gripUntil)
+      && !p.paused && !p.privacy && !this.frameSystemPrivacy;
+    p.mouseReach = expLerp(
+      p.mouseReach,
+      gripping ? 1 : 0,
+      this.settings.reducedMotion ? 100 : (gripping ? 28 : 26),
+      dt,
+    );
+    const mouseFollowRate = p.pointingDevice === "trackpad" ? 12 : 24;
+    p.mouse.x += (this.mouseTarget.x - p.mouse.x) * (this.settings.reducedMotion ? 1 : 1 - Math.exp(-mouseFollowRate * dt));
+    p.mouse.y += (this.mouseTarget.y - p.mouse.y) * (this.settings.reducedMotion ? 1 : 1 - Math.exp(-mouseFollowRate * dt));
 
     // 键盘就绪与键向
     if (targets.left || targets.right) {
@@ -303,11 +345,9 @@ export class PoseEngine {
     this.updateIdleMotion(dt);
 
     // 爪子目标与物理
-    const recentLeft = targets.left;
-    const recentRight = targets.right;
-    const recent: typeof recentLeft = recentLeft && (!recentRight || recentLeft.at > recentRight.at) ? recentLeft : recentRight;
-    let leftTarget = recentLeft ? this.flashLift(recentLeft, nowMs) : this.pawRest("left");
-    let rightTarget = recent ? this.flashLift(recent, nowMs) : this.pawRest("right");
+    const { left, right } = targets;
+    let leftTarget = left ? this.flashLift(left, nowMs) : this.pawRest("left");
+    let rightTarget = right ? this.flashLift(right, nowMs) : this.pawRest("right");
     if (p.anonymousTyping) {
       const wave = this.settings.reducedMotion ? 0 : Math.sin(p.time * 14) * 3;
       leftTarget = { x: 201, y: 348 + wave };
@@ -319,12 +359,12 @@ export class PoseEngine {
     const frozen = this.settings.reducedMotion || p.paused;
     if (gripping) {
       this.moveToGrip(dt, p.left);
-      springStep(p.right, rightTarget, dt, frozen);
     } else {
+      const returningFromGrip = this.graspStart !== null;
       this.graspStart = null;
-      springStep(p.left, leftTarget, dt, frozen || !!recentLeft);
-      springStep(p.right, rightTarget, dt, frozen || !!recent);
+      springStep(p.left, leftTarget, dt, frozen || !!left || (anyTyping && returningFromGrip));
     }
+    springStep(p.right, rightTarget, dt, frozen || !!right);
 
     // 气泡生命周期
     p.bubbles = p.bubbles.filter((b) => nowMs - b.atMs < bubbleLifetimeMs(b.code));

@@ -17,6 +17,7 @@ export const VANISH_Y = 340; // Fe 灭点 y
 
 /** 鼠标爪活动盒 K(世界坐标) */
 export const MOUSE_BOUNDS = { left: 73, right: 106, top: 329, bottom: 361 } as const;
+export const TRACKPAD_RECT = { x: 58, y: 325, width: 59, height: 42 } as const;
 
 /** 双爪静止位 O(世界坐标) */
 export const PAW_REST = {
@@ -88,6 +89,8 @@ export function keyDisplayName(code: string): string {
     MouseMiddle: "中键",
     WheelUp: "↑ 滚动",
     WheelDown: "↓ 滚动",
+    WheelLeft: "← 滚动",
+    WheelRight: "→ 滚动",
   };
   if (mouse[code]) return mouse[code]!;
   const cap = keycapByCode(code);

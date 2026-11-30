@@ -586,7 +586,7 @@ function armControl(pose: Pose, side: "left" | "right"): { start: Pt; control: P
     (start[1] + paw[1]) / 2 + 9 + 27 * o,
   ];
   const r = Math.min(1, pose.mouseReach / 0.85) * Math.max(0, Math.min(1, (start[0] - paw[0] - 8) / 42));
-  if (side === "right" || r === 0) {
+  if (side === "right" || r === 0 || pose.pointingDevice === "trackpad") {
     return { start, control: i, paw, grip: 0 };
   }
   const a = start[0] - paw[0];

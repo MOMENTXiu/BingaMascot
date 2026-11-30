@@ -1,6 +1,8 @@
 // Pose 类型与默认姿态 —— 字段语义对齐 ANIMATION_ENGINE.md §4.1
 // CharacterRenderer 仅通过 Pose 接口消费动画数据,保证角色渲染器可独立替换。
 
+import type { PointingDevice } from "../types/protocol";
+
 export interface Vec2 {
   x: number;
   y: number;
@@ -26,6 +28,7 @@ export type PoseMode = "idle" | "typing" | "mouse" | "sleeping" | "paused" | "pr
 /** 姿态向量:动画引擎与渲染器之间的唯一数据契约 */
 export interface Pose {
   mouse: Vec2; // 虚拟鼠标位置(世界坐标)
+  pointingDevice: PointingDevice;
   mouseReach: number; // 0..1 抓握程度
   headYaw: number;
   headPitch: number;
@@ -59,6 +62,7 @@ export interface Pose {
 export function defaultPose(): Pose {
   return {
     mouse: { x: 96, y: 344 }, // 休息位(逆向 Qt)
+    pointingDevice: "mouse",
     mouseReach: 0,
     headYaw: 0,
     headPitch: 0,

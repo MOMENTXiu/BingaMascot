@@ -75,8 +75,16 @@ export class BrowserInputProvider implements InputProvider {
     on(window, "pointerout", ((e: PointerEvent) => {
       if (!e.relatedTarget) this.cursorPos = null; // 离开页面:停止追踪,防旧值钉死
     }) as EventListener);
+    let wheelAccumY = 0;
+    let lastWheelAt = 0;
     on(window, "wheel", ((e: WheelEvent) => {
-      this.buf.push(e.deltaY < 0 ? "WheelUp" : "WheelDown");
+      const now = performance.now();
+      if (now - lastWheelAt > 220) wheelAccumY = 0;
+      wheelAccumY += e.deltaY;
+      if (now - lastWheelAt < 220 || Math.abs(wheelAccumY) < 24) return;
+      this.buf.push(wheelAccumY < 0 ? "WheelUp" : "WheelDown");
+      wheelAccumY = 0;
+      lastWheelAt = now;
     }) as EventListener);
     on(window, "blur", (() => {
       this.keys.clear();

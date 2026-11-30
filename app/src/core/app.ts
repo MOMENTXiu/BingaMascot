@@ -11,24 +11,37 @@ import {
   configureCat,
   debugHandoverFrame,
   disposeCharacter,
+  getBingoController,
   getCatBreed,
+  initBingoCharacter,
+  isHandoverActive,
+  isUsingBingo,
   selectCatBreed,
+  updateBingoCharacter,
 } from "../renderer/character";
+import type { BingoAPI } from "../bingo/types";
 import { DEFAULT_SETTINGS } from "../settings/defaults";
 import { ANCHOR_X, ANCHOR_Y, CANVAS_HEIGHT, CANVAS_WIDTH, GLOBAL_SCALE, KEYBOARD_RECT, keyCapCenterProjection } from "../scene/layout";
-import type { PetInputFrame, Settings } from "../types/protocol";
+import type { Breed, PetInputFrame, Settings } from "../types/protocol";
 import { BrowserInputProvider, MockInputProvider, type InputProvider } from "../input/providers";
 import { SoundEngine } from "../services/sound";
 
 const WORLD_K = (scale: number): number => scale * GLOBAL_SCALE;
 
-/** 调试/验收钩子:注入冻结姿态、切换品种、冻结交接时间线 */
+declare global {
+  interface Window {
+    Bingo?: BingoAPI;
+  }
+}
+
+/** 调试/验收钩子:注入冻结姿态、切换品种、Bingo 控制器 */
 export interface ReaDebug {
   setPose: (patch: Partial<Pose> | null) => void;
   engine: PoseEngine;
   renderer: Renderer;
-  selectBreed: (breed: "black" | "siamese" | "huangzongzi", animate?: boolean) => void;
-  debugHandover: (from: "black" | "siamese" | "huangzongzi", to: "black" | "siamese" | "huangzongzi", t: number) => void;
+  bingo: ReturnType<typeof getBingoController>;
+  selectBreed: (breed: Breed, animate?: boolean) => void;
+  debugHandover: (from: Breed, to: Breed, t: number) => void;
   clearHandover: () => void;
 }
 
@@ -73,6 +86,7 @@ export class PetApp {
   }
 
   async start(): Promise<void> {
+    const assetsReady = initBingoCharacter();
     try {
       const state = await ipc.getState();
       this.settings = state.settings;
@@ -81,11 +95,16 @@ export class PetApp {
       console.error("get_state 失败,使用默认状态", err);
     }
     selectCatBreed(this.settings.breed, false); // 启动品种,不播交接
-    configureCat({ duelVoice: this.settings.duelVoice });
+    configureCat({
+      duelVoice: this.settings.duelVoice,
+      reducedMotion: this.settings.reducedMotion,
+      animationEnabled: this.settings.animationEnabled,
+    });
     this.engine.configure(this.toEngineSettings());
     this.syncRendererOptions();
 
     await this.provider.start();
+    this.setupBingoInteractions();
 
     if (ipc.isNative) {
       this.unlisteners.push(await ipc.onInput((f) => this.applyFrame(f)));
@@ -96,6 +115,7 @@ export class PetApp {
 
     window.addEventListener("resize", this.onResize);
     this.attachDebugHook();
+    await assetsReady;
     this.lastTick = performance.now();
     this.loop(this.lastTick);
   }
@@ -103,12 +123,15 @@ export class PetApp {
   private static debugPose: Pose | null = null;
 
   private attachDebugHook(): void {
+    const bingo = getBingoController();
+    window.Bingo = bingo;
     (window as unknown as { __reaDebug?: ReaDebug }).__reaDebug = {
       setPose: (patch) => {
         PetApp.debugPose = patch ? { ...defaultPose(), ...patch } : null;
       },
       engine: this.engine,
       renderer: this.renderer,
+      bingo,
       selectBreed: (breed, animate) => {
         selectCatBreed(breed, animate ?? false); // 调试默认免交接,避免覆盖验收场景
         this.settings = { ...this.settings, breed };
@@ -118,11 +141,18 @@ export class PetApp {
     };
   }
 
-  /** 演示:切换品种并播放交接(浏览器预览按钮) */
+  /** 切换角色(供预览控制栏与外部调用) */
+  selectBreed(breed: Breed, animate = true): void {
+    this.settings = { ...this.settings, breed };
+    selectCatBreed(breed, animate && !this.settings.reducedMotion && !this.settings.paused);
+  }
+
+  /** 演示:循环切换角色(Bingo → 黑猫 → 暹罗猫 → Bingo) */
   switchBreedDemo(): void {
-    const next = getCatBreed() === "black" ? "siamese" : "black";
-    this.settings = { ...this.settings, breed: next };
-    selectCatBreed(next, true);
+    const order: Breed[] = ["bingo", "black", "siamese"];
+    const cur = getCatBreed();
+    const next = order[(order.indexOf(cur) + 1) % order.length] ?? "bingo";
+    this.selectBreed(next, true);
   }
 
   private visible = true;
@@ -176,6 +206,7 @@ export class PetApp {
       keys: new Set(f.keys),
       buttons: new Set(f.buttons),
       cursor: cursorWorld,
+      pointingDevice: f.pointingDevice,
       pulses: f.pulses,
       privacy: f.privacy,
       systemPrivacy: f.systemPrivacy,
@@ -204,7 +235,11 @@ export class PetApp {
     this.engine.configure(this.toEngineSettings());
     this.syncRendererOptions();
     this.updateRecoveryButton();
-    configureCat({ duelVoice: s.duelVoice });
+    configureCat({
+      duelVoice: s.duelVoice,
+      reducedMotion: s.reducedMotion,
+      animationEnabled: s.animationEnabled,
+    });
     if (breedChanged) {
       // 交接条件对齐原版 It(index:2170):开关开 && 未减速 && 未暂停
       selectCatBreed(s.breed, s.handoverAnimation && !s.reducedMotion && !s.paused);
@@ -241,26 +276,172 @@ export class PetApp {
     }
   }
 
-  /** 原生交互:窗口拖动 + 命中区域节流上报 + 视口校准 */
+  private clientToWorld(clientX: number, clientY: number): { x: number; y: number } {
+    const rect = this.canvas.getBoundingClientRect();
+    const scaleX = CANVAS_WIDTH / (rect.width || CANVAS_WIDTH);
+    const scaleY = CANVAS_HEIGHT / (rect.height || CANVAS_HEIGHT);
+    const cx = (clientX - rect.left) * scaleX;
+    const cy = (clientY - rect.top) * scaleY;
+    const k = WORLD_K(this.settings.scale);
+    return {
+      x: (cx - ANCHOR_X) / k + 230,
+      y: (cy - ANCHOR_Y) / k + 405,
+    };
+  }
+
+  /** Bingo 悬停视线跟随、点击互动与拖拽惯性/落地回弹(浏览器预览 & 原生窗口双端适配) */
+  private setupBingoInteractions(): void {
+    const bingo = getBingoController();
+    let downPos: { x: number; y: number; at: number } | null = null;
+    let prevMove: { x: number; y: number; at: number } | null = null;
+    let dragging = false;
+    let lastClickAt = 0;
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0 || e.ctrlKey) return;
+      const world = this.clientToWorld(e.clientX, e.clientY);
+      if (isUsingBingo() && !bingo.isPointInCharacter(world.x, world.y) && !ipc.isNative) return;
+      if (!isUsingBingo() && !ipc.isNative) return;
+      downPos = { x: e.clientX, y: e.clientY, at: performance.now() };
+      prevMove = { x: e.clientX, y: e.clientY, at: performance.now() };
+      dragging = false;
+      if (!ipc.isNative) {
+        try {
+          this.canvas.setPointerCapture(e.pointerId);
+        } catch {
+          // 忽略合成测试指针捕获异常
+        }
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const now = performance.now();
+      const world = this.clientToWorld(e.clientX, e.clientY);
+
+      if (downPos && !dragging) {
+        const dist = Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y);
+        if (dist > 5) {
+          dragging = true;
+          if (isUsingBingo()) bingo.beginDrag();
+          if (ipc.isNative) {
+            downPos = null;
+            void ipc.beginDrag();
+          }
+        }
+      }
+
+      if (!isUsingBingo() || isHandoverActive()) return;
+
+      if (dragging && !ipc.isNative && downPos && prevMove) {
+        const dt = Math.max(0.008, (now - prevMove.at) / 1000);
+        const vx = ((e.clientX - prevMove.x) / dt) / 650;
+        const vy = ((e.clientY - prevMove.y) / dt) / 650;
+        const offsetX = Math.max(-24, Math.min(24, (e.clientX - downPos.x) * 0.25));
+        const offsetY = Math.max(-18, Math.min(18, (e.clientY - downPos.y) * 0.25));
+        bingo.updateDragVelocity(vx, vy, offsetX, offsetY);
+        prevMove = { x: e.clientX, y: e.clientY, at: now };
+        return;
+      }
+
+      const hovering = bingo.isPointInCharacter(world.x, world.y);
+      if (hovering) {
+        const normX = Math.max(-1, Math.min(1, (world.x - 230) / 120));
+        const normY = Math.max(-1, Math.min(1, (world.y - 255) / 100));
+        bingo.setHover(true, normX, normY);
+      } else {
+        bingo.setHover(false);
+      }
+    };
+
+    const finishPointer = (e: PointerEvent) => {
+      if (isUsingBingo()) {
+        if (dragging && !ipc.isNative) {
+          bingo.endDrag();
+        } else if (downPos && !dragging && !isHandoverActive()) {
+          const elapsed = performance.now() - downPos.at;
+          if (elapsed < 380) {
+            const world = this.clientToWorld(e.clientX, e.clientY);
+            const now = performance.now();
+            const isDouble = now - lastClickAt < 320;
+            lastClickAt = now;
+            bingo.handleClick(world.x, world.y, isDouble);
+          }
+        }
+      }
+      downPos = null;
+      prevMove = null;
+      dragging = false;
+      if (!ipc.isNative && this.canvas.hasPointerCapture?.(e.pointerId)) {
+        try {
+          this.canvas.releasePointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const onPointerLeave = () => {
+      if (!dragging) bingo.setHover(false);
+    };
+
+    this.canvas.addEventListener("pointerdown", onPointerDown);
+    this.canvas.addEventListener("pointermove", onPointerMove);
+    this.canvas.addEventListener("pointerleave", onPointerLeave);
+    window.addEventListener("pointerup", finishPointer);
+    window.addEventListener("pointercancel", finishPointer);
+    this.unlisteners.push(() => {
+      this.canvas.removeEventListener("pointerdown", onPointerDown);
+      this.canvas.removeEventListener("pointermove", onPointerMove);
+      this.canvas.removeEventListener("pointerleave", onPointerLeave);
+      window.removeEventListener("pointerup", finishPointer);
+      window.removeEventListener("pointercancel", finishPointer);
+    });
+  }
+
+  /** 原生交互:窗口拖动物理联动 + 命中区域节流上报 + 视口校准 */
   private setupNativeInteractions(): void {
-    this.canvas.addEventListener("pointerdown", (e) => {
-      if (e.button === 0 && !e.ctrlKey) {
-        this.dragStart = { x: e.clientX, y: e.clientY };
-      }
-    });
-    this.canvas.addEventListener("pointermove", (e) => {
-      if (!this.dragStart) return;
-      if (Math.hypot(e.clientX - this.dragStart.x, e.clientY - this.dragStart.y) > 5) {
-        this.dragStart = null;
-        void ipc.beginDrag();
-      }
-    });
-    window.addEventListener("pointerup", () => {
-      this.dragStart = null;
-    });
+    const bingo = getBingoController();
+    // 监听 Tauri 原生窗口拖动位移，驱动 Bingo Dragging 惯性与释放回弹
+    void import("@tauri-apps/api/window")
+      .then(async ({ getCurrentWindow }) => {
+        const win = getCurrentWindow();
+        let lastX: number | null = null;
+        let lastY: number | null = null;
+        let lastT = performance.now();
+        let settleTimer: number | null = null;
+        const unmove = await win.onMoved(({ payload }) => {
+          if (!isUsingBingo() || isHandoverActive()) return;
+          const now = performance.now();
+          if (lastX !== null && lastY !== null) {
+            const dt = Math.max(0.01, (now - lastT) / 1000);
+            const vx = ((payload.x - lastX) / dt) / 900;
+            const vy = ((payload.y - lastY) / dt) / 900;
+            if (Math.hypot(payload.x - lastX, payload.y - lastY) > 1.5) {
+              bingo.beginDrag();
+              bingo.updateDragVelocity(vx, vy);
+              if (settleTimer !== null) window.clearTimeout(settleTimer);
+              settleTimer = window.setTimeout(() => {
+                bingo.endDrag();
+                settleTimer = null;
+              }, 160);
+            }
+          }
+          lastX = payload.x;
+          lastY = payload.y;
+          lastT = now;
+        });
+        this.unlisteners.push(() => {
+          unmove();
+          if (settleTimer !== null) window.clearTimeout(settleTimer);
+        });
+      })
+      .catch(() => {
+        // 非桌面窗口环境忽略
+      });
+
     // 命中区域节流上报(逆向 wn():内容变化才发,33ms/200ms 节流)
-    setInterval(() => {
-      if (!ipc.isNative) return;
+    const hitTimer = window.setInterval(() => {
+      if (!ipc.isNative || this.disposed) return;
       const regions = this.renderer.hitRegions();
       const json = JSON.stringify(regions);
       if (json === this.lastHitRegionsJson || this.hitRegionsBusy) return;
@@ -273,6 +454,7 @@ export class PetApp {
           this.hitRegionsBusy = false;
         });
     }, 200);
+    this.unlisteners.push(() => window.clearInterval(hitTimer));
     // 视口校准(逆向 kn():偏差 >2px 重设物理尺寸,重试 2 次)
     this.checkBounds();
   }
@@ -298,7 +480,6 @@ export class PetApp {
     this.boundsCheckDone = true;
   }
 
-  private dragStart: { x: number; y: number } | null = null;
   private lastHitRegionsJson = "";
   private hitRegionsBusy = false;
 
@@ -355,8 +536,11 @@ export class PetApp {
     this.lastTick = t;
     const pose: Pose = this.engine.update(dt, now);
     const shown: Pose = PetApp.debugPose ?? pose; // 调试冻结姿态优先(仅影响渲染)
+    const handoverActive = isHandoverActive();
+    if (isUsingBingo() || handoverActive) updateBingoCharacter(dt, shown);
 
-    const active = pulses.length > 0 || pose.pressed.size > 0 || pose.bubbles.length > 0 || pose.active;
+    const bingoActive = isUsingBingo() && getBingoController().isActiveMotion();
+    const active = pulses.length > 0 || pose.pressed.size > 0 || pose.bubbles.length > 0 || pose.active || bingoActive || handoverActive;
     const minInterval = active ? 1000 / 60 : 1000 / 24;
     if (t - this.lastRender < minInterval - 1) return;
     this.lastRender = t;

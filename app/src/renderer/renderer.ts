@@ -2,16 +2,19 @@
 
 import type { HitRegion } from "../types/protocol";
 import { defaultPose, type Pose } from "../animation/pose";
-import { ANCHOR_X, ANCHOR_Y, CANVAS_HEIGHT, CANVAS_WIDTH, GLOBAL_SCALE, KEYBOARD_RECT, projectKeyPoint } from "../scene/layout";
+import { ANCHOR_X, ANCHOR_Y, CANVAS_HEIGHT, CANVAS_WIDTH, GLOBAL_SCALE, KEYBOARD_RECT, TRACKPAD_RECT, projectKeyPoint } from "../scene/layout";
 import {
   characterHitRegions,
   drawCharacterBack,
   drawCharacterFront,
+  getBingoController,
   isHandoverActive,
+  isUsingBingo,
   setCharacterScale,
 } from "./character";
 import { drawKeyboard } from "./keyboard";
 import { drawMouse } from "./mouse";
+import { drawTrackpad } from "./trackpad";
 import { drawShadow } from "./shadow";
 import { drawBubbles, drawSleep } from "./effects";
 
@@ -87,9 +90,12 @@ export class Renderer {
     regions.push(
       toWindow({ x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y, kind: "rect" }),
     );
-    // 虚拟鼠标设备(原版 On 同款 40×41)
-    const mouse = this.lastPose?.mouse ?? { x: 96, y: 344 };
-    regions.push(toWindow({ x: mouse.x - 20, y: mouse.y - 16, width: 40, height: 41, kind: "ellipse" }));
+    if (this.lastPose?.pointingDevice === "trackpad") {
+      regions.push(toWindow({ ...TRACKPAD_RECT, kind: "rect" }));
+    } else {
+      const mouse = this.lastPose?.mouse ?? defaultPose().mouse;
+      regions.push(toWindow({ x: mouse.x - 20, y: mouse.y - 16, width: 40, height: 41, kind: "ellipse" }));
+    }
     // 恢复按钮(穿透模式,已是窗口逻辑)
     if (this.recoveryRect) {
       regions.push({ ...this.recoveryRect, kind: "rect", recovery: true });
@@ -113,11 +119,17 @@ export class Renderer {
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
 
-    // 1. 阴影层(交接期间地面影由角色层按双猫位置绘制)
+    // 1. 阴影层(Bingo 就绪后由其自身 Shadow 网格随弹跳/缩放动态渲染;猫咪使用固定地面投影)
     setCharacterScale(this.options.scale);
     drawShadow(ctx, { x: 230, y: 382, rx: 140, ry: 7, alpha: 0.1 });
-    if (!isHandoverActive()) drawShadow(ctx, { x: 230, y: 330, rx: 75, ry: 6, alpha: 0.23 });
-    drawShadow(ctx, { x: pose.mouse.x - 4, y: pose.mouse.y + 20, rx: 19, ry: 4.3, alpha: 0.2 });
+    if (!isHandoverActive() && !(isUsingBingo() && getBingoController().isReady())) {
+      drawShadow(ctx, { x: 230, y: 330, rx: 75, ry: 6, alpha: 0.23 });
+    }
+    if (pose.pointingDevice === "trackpad") {
+      drawShadow(ctx, { x: TRACKPAD_RECT.x + TRACKPAD_RECT.width / 2, y: TRACKPAD_RECT.y + TRACKPAD_RECT.height, rx: 27, ry: 4, alpha: 0.2 });
+    } else {
+      drawShadow(ctx, { x: pose.mouse.x - 4, y: pose.mouse.y + 20, rx: 19, ry: 4.3, alpha: 0.2 });
+    }
 
     // 2. 角色背层(尾+身,键盘/鼠标之下)
     drawCharacterBack(ctx, pose);
@@ -128,8 +140,9 @@ export class Renderer {
       reducedMotion: this.options.reducedMotion,
     });
 
-    // 4. 虚拟鼠标
-    drawMouse(ctx, pose, now);
+    // 4. 指针设备
+    if (pose.pointingDevice === "trackpad") drawTrackpad(ctx, pose, now);
+    else drawMouse(ctx, pose, now);
 
     // 5. 角色前层(双臂+头,键盘/鼠标之上)
     drawCharacterFront(ctx, pose);

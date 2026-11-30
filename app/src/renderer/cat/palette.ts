@@ -18,6 +18,7 @@ export const CAT_BREEDS: Record<"black" | "siamese", CatPalette> = {
 };
 
 export const BREED_NAMES: Record<Breed, string> = {
+  bingo: "Bingo（冰狗）",
   black: "黑猫",
   siamese: "暹罗猫",
   huangzongzi: "黄粽子",
