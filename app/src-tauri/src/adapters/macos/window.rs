@@ -101,18 +101,32 @@ fn ensure_executable_file(path: &Path, label: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn extract_plist_bundle_executable(plist_xml: &str) -> Option<String> {
-    let key_idx = plist_xml.find("<key>CFBundleExecutable</key>")?;
-    let after_key = &plist_xml[key_idx + "<key>CFBundleExecutable</key>".len()..];
-    let start_tag = after_key.find("<string>")?;
-    let value_start = start_tag + "<string>".len();
-    let end_tag = after_key[value_start..].find("</string>")?;
-    let name = after_key[value_start..value_start + end_tag].trim();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name.to_string())
+fn resolve_bundle_executable_name(info_plist: &Path) -> Result<String, AppError> {
+    if !info_plist.is_file() {
+        return Err(AppError::Window(format!(
+            "应用包缺少 Info.plist: {}",
+            info_plist.display()
+        )));
     }
+    let out = Command::new("/usr/bin/plutil")
+        .args(["-extract", "CFBundleExecutable", "raw", "-o", "-"])
+        .arg(info_plist)
+        .output()
+        .map_err(|e| AppError::Window(format!("无法调用 plutil 解析 Info.plist: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(AppError::Window(format!(
+            "Info.plist 缺少有效的 CFBundleExecutable: {}",
+            stderr.trim()
+        )));
+    }
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return Err(AppError::Window(format!(
+            "Info.plist 中的 CFBundleExecutable 非法: {name}"
+        )));
+    }
+    Ok(name)
 }
 
 fn validate_app_bundle_executable(bundle_dir: &Path) -> Result<(), AppError> {
@@ -125,27 +139,9 @@ fn validate_app_bundle_executable(bundle_dir: &Path) -> Result<(), AppError> {
     }
 
     let info_plist = bundle_dir.join("Contents").join("Info.plist");
-    if let Ok(plist_text) = std::fs::read_to_string(&info_plist) {
-        if let Some(exec_name) = extract_plist_bundle_executable(&plist_text) {
-            let exec_path = macos_dir.join(exec_name);
-            return ensure_executable_file(&exec_path, "应用包主可执行文件");
-        }
-    }
-
-    // Info.plist 为二进制 plist 或无 XML 字段时，核实 Contents/MacOS 内至少存在一个可执行文件
-    let entries = std::fs::read_dir(&macos_dir)
-        .map_err(|e| AppError::Window(format!("无法读取 {}: {e}", macos_dir.display())))?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if ensure_executable_file(&p, "应用包可执行文件").is_ok() {
-            return Ok(());
-        }
-    }
-
-    Err(AppError::Window(format!(
-        "应用包内未找到可执行二进制: {}",
-        macos_dir.display()
-    )))
+    let exec_name = resolve_bundle_executable_name(&info_plist)?;
+    let exec_path = macos_dir.join(exec_name);
+    ensure_executable_file(&exec_path, "应用包主可执行文件")
 }
 
 fn validate_restart_prerequisites(
@@ -190,7 +186,7 @@ pub(crate) fn restart_app(app: &AppHandle) -> Result<(), AppError> {
     };
 
     // 确认旧 PID 退出后才短暂延时并拉起目标；等待超时直接 exit 1 不盲目撞锁，失败写 syslog
-    let script = r#"pid="$1"; mode="$2"; target="$3"; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 40 ]; do sleep 0.1; i=$((i+1)); done; if kill -0 "$pid" 2>/dev/null; then /usr/bin/logger -t rea-clack-pet "restart aborted: old pid $pid did not exit in time"; exit 1; fi; sleep 0.15; if [ "$mode" = "bundle" ]; then err=$(/usr/bin/open -n "$target" 2>&1 || /usr/bin/open "$target" 2>&1); rc=$?; else "$target" >/dev/null 2>&1 & rc=$?; err="binary spawn failed"; fi; if [ "$rc" -ne 0 ]; then /usr/bin/logger -t rea-clack-pet "restart launch failed ($rc): $err"; exit 1; fi"#;
+    let script = r#"pid="$1"; mode="$2"; target="$3"; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 40 ]; do sleep 0.1; i=$((i+1)); done; if kill -0 "$pid" 2>/dev/null; then /usr/bin/logger -t rea-clack-pet "restart aborted: old pid $pid did not exit in time"; exit 1; fi; sleep 0.15; if [ "$mode" = "bundle" ]; then err=$(/usr/bin/open -n "$target" 2>&1 || /usr/bin/open "$target" 2>&1); rc=$?; else "$target" >/dev/null 2>&1 & child=$!; sleep 0.2; if kill -0 "$child" 2>/dev/null; then rc=0; else wait "$child"; rc=$?; if [ "$rc" -eq 0 ]; then rc=1; err="binary exited immediately"; else err="binary exited early ($rc)"; fi; fi; fi; if [ "$rc" -ne 0 ]; then /usr/bin/logger -t rea-clack-pet "restart launch failed ($rc): $err"; exit 1; fi"#;
     if let Err(err) = Command::new(shell_path)
         .arg("-c")
         .arg(script)
@@ -297,6 +293,49 @@ mod tests {
             Path::new("/usr/bin/open")
         )
         .is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_app_bundle_executable_handles_binary_plist_without_decoy_fallback() {
+        let base =
+            std::env::temp_dir().join(format!("rea_binary_plist_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let app_dir = base.join("BinaryPlistPet.app");
+        let contents = app_dir.join("Contents");
+        let macos_dir = contents.join("MacOS");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+
+        let plist_path = contents.join("Info.plist");
+        std::fs::write(
+            &plist_path,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleExecutable</key><string>rea-clack-pet</string></dict></plist>"#,
+        )
+        .unwrap();
+        let convert = Command::new("/usr/bin/plutil")
+            .args(["-convert", "binary1"])
+            .arg(&plist_path)
+            .output()
+            .unwrap();
+        assert!(convert.status.success(), "plutil binary1 转换应成功");
+
+        // 放置同名以外的诱饵可执行文件 decoy，缺失主可执行文件 rea-clack-pet 时必须拒绝
+        let decoy = macos_dir.join("decoy");
+        std::fs::write(&decoy, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            validate_app_bundle_executable(&app_dir),
+            Err(AppError::Window(_))
+        ));
+
+        // 补齐 binary Info.plist 指定的真实主可执行文件后通过校验
+        let real_bin = macos_dir.join("rea-clack-pet");
+        std::fs::write(&real_bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_app_bundle_executable(&app_dir).is_ok());
 
         let _ = std::fs::remove_dir_all(&base);
     }

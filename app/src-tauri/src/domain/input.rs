@@ -211,7 +211,9 @@ pub(crate) fn evaluate_hook_permissions(
         (false, ..) => "全局输入同步已关闭",
         (true, true, ..) => "已暂停 · 休息中",
         (true, false, true, _) => "",
-        (true, false, false, true) => "监听未启动：输入钩子安装失败，请尝试以当前桌面权限重启应用",
+        (true, false, false, true) => {
+            "监听未启动：输入钩子安装失败或已被系统停用，请尝试切换输入同步或点击「重启应用」恢复"
+        }
         (true, false, false, false) => "正在连接输入监听",
     };
     Permissions {

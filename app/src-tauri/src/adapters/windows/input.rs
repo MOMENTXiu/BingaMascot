@@ -4,8 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -67,7 +66,17 @@ impl InputPermissionGateway for WindowsInputAdapter {
         snapshot_frame()
     }
 
-    fn request_input_monitoring(&self) {}
+    fn request_input_monitoring(&self) {
+        if !ENABLED.load(Ordering::Acquire) {
+            return;
+        }
+        let app = APP_HANDLE.lock().unwrap().clone();
+        if let Some(app) = app {
+            if let Err(e) = InputService::reinstall(&app) {
+                log::error!("请求重装全局输入钩子失败: {e}");
+            }
+        }
+    }
 
     fn open_privacy_settings(&self) -> Result<(), AppError> {
         Err(AppError::Permission(
@@ -81,7 +90,9 @@ pub(crate) fn start_emitter(
     settings: Arc<Mutex<Settings>>,
     on_status_change: HealthStatusCallback,
 ) {
+    *APP_HANDLE.lock().unwrap() = Some(app.clone());
     *HEALTH_DISPATCH.lock().unwrap() = Some((Arc::clone(&settings), Arc::clone(&on_status_change)));
+    let _ = ensure_health_dispatcher();
     InputService::start_emitter(app, settings, on_status_change);
 }
 
@@ -117,6 +128,12 @@ impl InputShared {
         self.pulses.clear();
         self.last_keydown_ms = 0;
     }
+
+    fn bump_state_gen(&mut self) -> u64 {
+        self.state_gen = self.state_gen.wrapping_add(1);
+        CURRENT_STATE_GEN.store(self.state_gen, Ordering::Release);
+        self.state_gen
+    }
 }
 
 struct HookSession {
@@ -125,21 +142,69 @@ struct HookSession {
     handle: JoinHandle<()>,
 }
 
+#[derive(Clone)]
+struct PublishedStatus {
+    status: PanelStatus,
+    hook_gen: u64,
+    state_gen: u64,
+}
+
+#[derive(Clone, Copy)]
+struct SampleGens {
+    hook_gen: u64,
+    state_gen: u64,
+    running: bool,
+    enabled: bool,
+}
+
+struct HealthDispatchMsg {
+    running: bool,
+    status: PanelStatus,
+}
+
 static HOOK_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 static HOOK_SESSION: Mutex<Option<HookSession>> = Mutex::new(None);
 static NEXT_HOOK_GEN: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_GEN: AtomicU64 = AtomicU64::new(0);
 static CANCELLED_GEN: AtomicU64 = AtomicU64::new(0);
 static RUNNING_GEN: AtomicU64 = AtomicU64::new(0);
+static CURRENT_STATE_GEN: AtomicU64 = AtomicU64::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static HOOK_FAILED: AtomicBool = AtomicBool::new(false);
 
 static SHARED: Mutex<InputShared> = Mutex::new(InputShared::new());
 static PULSE_SEQ: AtomicU64 = AtomicU64::new(1);
-static LAST_STATUS: Mutex<Option<PanelStatus>> = Mutex::new(None);
+static LAST_STATUS: Mutex<Option<PublishedStatus>> = Mutex::new(None);
+static APP_HANDLE: Mutex<Option<AppHandle>> = Mutex::new(None);
 static HEALTH_DISPATCH: Mutex<Option<(Arc<Mutex<Settings>>, HealthStatusCallback)>> =
     Mutex::new(None);
+static HEALTH_DISPATCH_TX: OnceLock<mpsc::Sender<HealthDispatchMsg>> = OnceLock::new();
+
+fn ensure_health_dispatcher() -> &'static mpsc::Sender<HealthDispatchMsg> {
+    HEALTH_DISPATCH_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<HealthDispatchMsg>();
+        let _ = std::thread::Builder::new()
+            .name("win-health-dispatch".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    let dispatch = HEALTH_DISPATCH.lock().unwrap().clone();
+                    if let Some((settings_store, cb)) = dispatch {
+                        let snap = settings_store.lock().unwrap().clone();
+                        cb(&snap, msg.running, &msg.status);
+                    }
+                }
+            });
+        tx
+    })
+}
+
+fn dispatch_health_status(running: bool, status: &PanelStatus) {
+    let _ = ensure_health_dispatcher().send(HealthDispatchMsg {
+        running,
+        status: status.clone(),
+    });
+}
 
 pub(crate) fn scan_to_code(scan: u32, extended: bool) -> Option<String> {
     windows_scan_to_code(scan, extended).map(str::to_owned)
@@ -185,31 +250,41 @@ unsafe extern "system" fn keyboard_proc(ncode: i32, wparam: WPARAM, lparam: LPAR
             let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
             if is_down || is_up {
                 if let Ok(mut g) = SHARED.lock() {
-                    if g.paused || g.system_privacy {
-                        // 暂停或系统密码保护期完全丢弃键盘事件
-                    } else if g.privacy_mode {
-                        if is_down {
-                            g.last_keydown_ms = now_ms();
-                        }
+                    if g.paused {
+                        // 暂停期完全丢弃键盘事件
                     } else {
-                        let code = if vk == 0x13 {
-                            Some("Pause".to_string())
-                        } else {
-                            scan_to_code(scan, extended)
-                        };
-                        if let Some(code) = code {
+                        let sys_privacy = check_system_privacy();
+                        if g.system_privacy != sys_privacy {
+                            g.clear();
+                            g.system_privacy = sys_privacy;
+                            g.bump_state_gen();
+                        }
+                        if sys_privacy {
+                            // 系统密码保护期完全丢弃键盘事件
+                        } else if g.privacy_mode {
                             if is_down {
-                                if !g.keys.contains(&code) {
-                                    g.pulses.push(PulseEvent {
-                                        id: PULSE_SEQ.fetch_add(1, Ordering::Relaxed),
-                                        code: code.clone(),
-                                        at_ms: now_ms(),
-                                    });
-                                }
-                                g.keys.insert(code);
                                 g.last_keydown_ms = now_ms();
+                            }
+                        } else {
+                            let code = if vk == 0x13 {
+                                Some("Pause".to_string())
                             } else {
-                                g.keys.remove(&code);
+                                scan_to_code(scan, extended)
+                            };
+                            if let Some(code) = code {
+                                if is_down {
+                                    if !g.keys.contains(&code) {
+                                        g.pulses.push(PulseEvent {
+                                            id: PULSE_SEQ.fetch_add(1, Ordering::Relaxed),
+                                            code: code.clone(),
+                                            at_ms: now_ms(),
+                                        });
+                                    }
+                                    g.keys.insert(code);
+                                    g.last_keydown_ms = now_ms();
+                                } else {
+                                    g.keys.remove(&code);
+                                }
                             }
                         }
                     }
@@ -267,26 +342,34 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
 
             if code.is_some() || (is_wheel && wheel_code.is_some()) {
                 if let Ok(mut g) = SHARED.lock() {
-                    if !g.paused && !g.privacy_mode && !g.system_privacy {
-                        if let Some(wcode) = wheel_code {
-                            g.pulses.push(PulseEvent {
-                                id: PULSE_SEQ.fetch_add(1, Ordering::Relaxed),
-                                code: wcode.into(),
-                                at_ms: now_ms(),
-                            });
+                    if !g.paused {
+                        let sys_privacy = check_system_privacy();
+                        if g.system_privacy != sys_privacy {
+                            g.clear();
+                            g.system_privacy = sys_privacy;
+                            g.bump_state_gen();
                         }
-                        if let Some(bcode) = code {
-                            if down {
-                                if !g.buttons.contains(bcode) {
-                                    g.pulses.push(PulseEvent {
-                                        id: PULSE_SEQ.fetch_add(1, Ordering::Relaxed),
-                                        code: bcode.into(),
-                                        at_ms: now_ms(),
-                                    });
+                        if !g.privacy_mode && !sys_privacy {
+                            if let Some(wcode) = wheel_code {
+                                g.pulses.push(PulseEvent {
+                                    id: PULSE_SEQ.fetch_add(1, Ordering::Relaxed),
+                                    code: wcode.into(),
+                                    at_ms: now_ms(),
+                                });
+                            }
+                            if let Some(bcode) = code {
+                                if down {
+                                    if !g.buttons.contains(bcode) {
+                                        g.pulses.push(PulseEvent {
+                                            id: PULSE_SEQ.fetch_add(1, Ordering::Relaxed),
+                                            code: bcode.into(),
+                                            at_ms: now_ms(),
+                                        });
+                                    }
+                                    g.buttons.insert(bcode.into());
+                                } else {
+                                    g.buttons.remove(bcode);
                                 }
-                                g.buttons.insert(bcode.into());
-                            } else {
-                                g.buttons.remove(bcode);
                             }
                         }
                     }
@@ -323,34 +406,42 @@ impl Drop for HookThreadCleanup {
             RUNNING.store(false, Ordering::Release);
         }
 
-        if let Ok(mut g) = SHARED.lock() {
+        let state_info = if let Ok(mut g) = SHARED.lock() {
             if ACTIVE_GEN.load(Ordering::Acquire) == self.gen_id {
                 g.clear();
             }
-        }
+            (g.paused, g.privacy_mode, g.system_privacy, g.state_gen)
+        } else {
+            (
+                false,
+                false,
+                false,
+                CURRENT_STATE_GEN.load(Ordering::Acquire),
+            )
+        };
 
         let is_current = ACTIVE_GEN.load(Ordering::Acquire) == self.gen_id;
         let is_cancelled = CANCELLED_GEN.load(Ordering::Acquire) >= self.gen_id;
         if is_current && !is_cancelled && ENABLED.load(Ordering::Acquire) {
             HOOK_FAILED.store(true, Ordering::Release);
-            let (paused, privacy) = SHARED
-                .lock()
-                .map(|g| (g.paused, g.privacy_mode))
-                .unwrap_or((false, false));
+            let (paused, privacy, system_privacy, state_gen) = state_info;
             let status = PanelStatus {
                 revision: 0,
                 permissions: evaluate_hook_permissions(true, false, paused, true),
                 privacy,
-                system_privacy: false,
+                system_privacy,
                 paused,
                 typing_active: false,
             };
-            let (published, changed) = publish_status(status);
+            let gens = SampleGens {
+                hook_gen: self.gen_id,
+                state_gen,
+                running: false,
+                enabled: true,
+            };
+            let (published, changed) = publish_status_for_gens(status, gens);
             if changed {
-                if let Some((settings_store, cb)) = HEALTH_DISPATCH.lock().unwrap().as_ref() {
-                    let snap = settings_store.lock().unwrap().clone();
-                    cb(&snap, false, &published);
-                }
+                dispatch_health_status(false, &published);
             }
         }
     }
@@ -428,17 +519,7 @@ unsafe fn hook_thread_main(gen_id: u64, tid_tx: mpsc::Sender<u32>, ready_tx: mps
 pub(crate) struct InputService;
 
 impl InputService {
-    pub fn start(_app: &AppHandle) -> Result<(), String> {
-        let _lifecycle = HOOK_LIFECYCLE_LOCK.lock().unwrap();
-        if let Some(session) = HOOK_SESSION.lock().unwrap().as_ref() {
-            if RUNNING.load(Ordering::Acquire)
-                && RUNNING_GEN.load(Ordering::Acquire) == session.gen_id
-            {
-                return Ok(());
-            }
-        }
-        Self::stop_session_locked();
-
+    fn start_session_locked() -> Result<(), String> {
         let gen_id = NEXT_HOOK_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         ACTIVE_GEN.store(gen_id, Ordering::Release);
 
@@ -478,10 +559,99 @@ impl InputService {
         Ok(())
     }
 
+    pub fn start(_app: &AppHandle) -> Result<(), String> {
+        let _lifecycle = HOOK_LIFECYCLE_LOCK.lock().unwrap();
+        if let Some(session) = HOOK_SESSION.lock().unwrap().as_ref() {
+            if RUNNING.load(Ordering::Acquire)
+                && RUNNING_GEN.load(Ordering::Acquire) == session.gen_id
+            {
+                return Ok(());
+            }
+        }
+        Self::stop_session_locked();
+        Self::start_session_locked()
+    }
+
+    pub(crate) fn reinstall(app: &AppHandle) -> Result<(), String> {
+        let res = {
+            let _lifecycle = HOOK_LIFECYCLE_LOCK.lock().unwrap();
+            Self::stop_session_locked();
+            Self::start_session_locked()
+        };
+
+        let (paused, privacy, system_privacy, state_gen) = {
+            let mut g = SHARED.lock().unwrap();
+            g.clear();
+            let sys_privacy = unsafe { check_system_privacy() };
+            if g.system_privacy != sys_privacy {
+                g.system_privacy = sys_privacy;
+                g.bump_state_gen();
+            }
+            (g.paused, g.privacy_mode, g.system_privacy, g.state_gen)
+        };
+        let enabled = ENABLED.load(Ordering::Acquire);
+        let hook_gen = ACTIVE_GEN.load(Ordering::Acquire);
+
+        match res {
+            Ok(()) => {
+                HOOK_FAILED.store(false, Ordering::Release);
+                let running = RUNNING.load(Ordering::Acquire);
+                let candidate = PanelStatus {
+                    revision: 0,
+                    permissions: evaluate_hook_permissions(enabled, running, paused, false),
+                    privacy,
+                    system_privacy,
+                    paused,
+                    typing_active: false,
+                };
+                let (published, changed) = publish_status_for_gens(
+                    candidate,
+                    SampleGens {
+                        hook_gen,
+                        state_gen,
+                        running,
+                        enabled,
+                    },
+                );
+                if changed {
+                    dispatch_health_status(running, &published);
+                }
+                emit_status_frame(app, &published);
+                Ok(())
+            }
+            Err(e) => {
+                HOOK_FAILED.store(true, Ordering::Release);
+                let running = RUNNING.load(Ordering::Acquire);
+                let candidate = PanelStatus {
+                    revision: 0,
+                    permissions: evaluate_hook_permissions(enabled, running, paused, true),
+                    privacy,
+                    system_privacy,
+                    paused,
+                    typing_active: false,
+                };
+                let (published, changed) = publish_status_for_gens(
+                    candidate,
+                    SampleGens {
+                        hook_gen,
+                        state_gen,
+                        running,
+                        enabled,
+                    },
+                );
+                if changed {
+                    dispatch_health_status(running, &published);
+                }
+                emit_status_frame(app, &published);
+                Err(e)
+            }
+        }
+    }
+
     pub fn start_emitter(
         app: &AppHandle,
         settings: Arc<Mutex<Settings>>,
-        on_status_change: HealthStatusCallback,
+        _on_status_change: HealthStatusCallback,
     ) {
         if EMITTER_THREAD.lock().unwrap().is_some() {
             return;
@@ -489,7 +659,7 @@ impl InputService {
         let handle = app.clone();
         let emitter = std::thread::Builder::new()
             .name("input-emit".into())
-            .spawn(move || emitter_loop(handle, settings, on_status_change))
+            .spawn(move || emitter_loop(handle, settings))
             .map_err(|e| e.to_string())
             .expect("启动帧发射线程失败");
         EMITTER_THREAD.lock().unwrap().replace(emitter);
@@ -510,50 +680,47 @@ impl InputService {
     }
 
     pub fn stop(app: &AppHandle) {
-        let _lifecycle = HOOK_LIFECYCLE_LOCK.lock().unwrap();
-        let had_session = HOOK_SESSION.lock().unwrap().is_some() || RUNNING.load(Ordering::Acquire);
-        Self::stop_session_locked();
+        let had_session = {
+            let _lifecycle = HOOK_LIFECYCLE_LOCK.lock().unwrap();
+            let had_session =
+                HOOK_SESSION.lock().unwrap().is_some() || RUNNING.load(Ordering::Acquire);
+            Self::stop_session_locked();
+            had_session
+        };
         if !had_session {
             return;
         }
 
-        let (paused, privacy) = {
+        let (paused, privacy, system_privacy, state_gen) = {
             let mut g = SHARED.lock().unwrap();
             g.clear();
-            (g.paused, g.privacy_mode)
+            (g.paused, g.privacy_mode, g.system_privacy, g.state_gen)
         };
         let enabled = ENABLED.load(Ordering::Acquire);
         let hook_failed = HOOK_FAILED.load(Ordering::Acquire);
+        let running = RUNNING.load(Ordering::Acquire);
+        let hook_gen = ACTIVE_GEN.load(Ordering::Acquire);
         let status_candidate = PanelStatus {
             revision: 0,
-            permissions: evaluate_hook_permissions(enabled, false, paused, hook_failed),
+            permissions: evaluate_hook_permissions(enabled, running, paused, hook_failed),
             privacy,
-            system_privacy: false,
+            system_privacy,
             paused,
             typing_active: false,
         };
-        let (published, changed) = publish_status(status_candidate);
+        let (published, changed) = publish_status_for_gens(
+            status_candidate,
+            SampleGens {
+                hook_gen,
+                state_gen,
+                running,
+                enabled,
+            },
+        );
         if changed {
-            if let Some((settings_store, cb)) = HEALTH_DISPATCH.lock().unwrap().as_ref() {
-                let snap = settings_store.lock().unwrap().clone();
-                cb(&snap, false, &published);
-            }
+            dispatch_health_status(running, &published);
         }
-        let frame = InputFrame {
-            seq: FRAME_SEQ.fetch_add(1, Ordering::Relaxed),
-            revision: published.revision,
-            keys: vec![],
-            buttons: vec![],
-            cursor: NO_CURSOR,
-            pointing_device: None,
-            pulses: vec![],
-            privacy,
-            system_privacy: false,
-            typing_active: false,
-            paused,
-            permissions: published.permissions,
-        };
-        let _ = app.emit("pet-input", &frame);
+        emit_status_frame(app, &published);
         log::info!("全局输入同步已停止");
     }
 }
@@ -561,38 +728,67 @@ impl InputService {
 static FRAME_SEQ: AtomicU64 = AtomicU64::new(1);
 static EMITTER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
-/// 唯一状态发布临界区：在 `LAST_STATUS` 锁内完成 diff、分配单调 `revision` 与登记。
-fn publish_status(mut candidate: PanelStatus) -> (PanelStatus, bool) {
+fn emit_status_frame(app: &AppHandle, status: &PanelStatus) {
+    let frame = InputFrame {
+        seq: FRAME_SEQ.fetch_add(1, Ordering::Relaxed),
+        revision: status.revision,
+        keys: vec![],
+        buttons: vec![],
+        cursor: NO_CURSOR,
+        pointing_device: None,
+        pulses: vec![],
+        privacy: status.privacy,
+        system_privacy: status.system_privacy,
+        typing_active: status.typing_active,
+        paused: status.paused,
+        permissions: status.permissions.clone(),
+    };
+    let _ = app.emit("pet-input", &frame);
+}
+
+/// 唯一状态发布临界区：校验代际一致性并丢弃过期采样，分配单调 `revision` 后登记到 `LAST_STATUS`。
+fn publish_status_for_gens(mut candidate: PanelStatus, gens: SampleGens) -> (PanelStatus, bool) {
     let mut last = LAST_STATUS.lock().unwrap();
+    if ACTIVE_GEN.load(Ordering::Acquire) != gens.hook_gen
+        || CURRENT_STATE_GEN.load(Ordering::Acquire) != gens.state_gen
+        || RUNNING.load(Ordering::Acquire) != gens.running
+        || ENABLED.load(Ordering::Acquire) != gens.enabled
+    {
+        let current = last
+            .as_ref()
+            .map(|entry| entry.status.clone())
+            .unwrap_or(candidate);
+        return (current, false);
+    }
+
     let changed = last
         .as_ref()
-        .map_or(true, |prev| !prev.same_state(&candidate));
+        .map_or(true, |prev| !prev.status.same_state(&candidate));
     if changed {
         candidate.revision = next_status_revision();
-        *last = Some(candidate.clone());
+        *last = Some(PublishedStatus {
+            status: candidate.clone(),
+            hook_gen: gens.hook_gen,
+            state_gen: gens.state_gen,
+        });
         (candidate, true)
     } else {
-        (last.as_ref().unwrap().clone(), false)
+        if let Some(entry) = last.as_mut() {
+            entry.hook_gen = gens.hook_gen;
+            entry.state_gen = gens.state_gen;
+        }
+        (last.as_ref().unwrap().status.clone(), false)
     }
 }
 
-fn emitter_loop(
-    app: AppHandle,
-    settings_store: Arc<Mutex<Settings>>,
-    on_status_change: HealthStatusCallback,
-) {
+fn emitter_loop(app: AppHandle, _settings_store: Arc<Mutex<Settings>>) {
     let mut last_cursor = POINT {
         x: i32::MAX,
         y: i32::MAX,
     };
     let mut previous_frame: Option<InputFrame> = None;
-    let mut privacy_check_counter: u32 = 0;
-    let mut last_privacy = false;
     loop {
         std::thread::sleep(Duration::from_millis(CURSOR_TICK_MS));
-        let settings_snapshot = settings_store.lock().unwrap().clone();
-        let enabled = ENABLED.load(Ordering::Acquire);
-        let hook_failed = HOOK_FAILED.load(Ordering::Acquire);
 
         let mut pt = POINT {
             x: i32::MAX,
@@ -615,23 +811,24 @@ fn emitter_loop(
                 }
             }
         }
-        privacy_check_counter = privacy_check_counter.wrapping_add(1);
-        let sys_privacy = if privacy_check_counter % 15 == 0 || !last_privacy {
-            unsafe { check_system_privacy() }
-        } else {
-            last_privacy
-        };
 
-        let running = RUNNING.load(Ordering::Acquire);
-        let (mut frame, status_candidate) = {
+        let (mut frame, status_candidate, gens) = {
             let mut g = match SHARED.lock() {
                 Ok(g) => g,
                 Err(_) => continue,
             };
+            let sys_privacy = unsafe { check_system_privacy() };
             if g.system_privacy != sys_privacy {
                 g.clear();
+                g.system_privacy = sys_privacy;
+                g.bump_state_gen();
             }
-            g.system_privacy = sys_privacy;
+
+            let hook_gen = ACTIVE_GEN.load(Ordering::Acquire);
+            let running = RUNNING.load(Ordering::Acquire);
+            let enabled = ENABLED.load(Ordering::Acquire);
+            let hook_failed = HOOK_FAILED.load(Ordering::Acquire);
+            let state_gen = g.state_gen;
             let paused = g.paused;
             let privacy = g.privacy_mode;
 
@@ -692,14 +889,19 @@ fn emitter_loop(
                 permissions,
             };
             last_cursor = pt;
-            last_privacy = sys_privacy;
-            (frame, status_candidate)
+            let gens = SampleGens {
+                hook_gen,
+                state_gen,
+                running,
+                enabled,
+            };
+            (frame, status_candidate, gens)
         };
 
-        let (published_status, status_changed) = publish_status(status_candidate);
+        let (published_status, status_changed) = publish_status_for_gens(status_candidate, gens);
         frame.revision = published_status.revision;
         if status_changed {
-            on_status_change(&settings_snapshot, running, &published_status);
+            dispatch_health_status(gens.running, &published_status);
         }
 
         if previous_frame
@@ -726,24 +928,36 @@ pub(crate) fn apply_enabled(app: &AppHandle, enabled: bool) -> Result<(), AppErr
             Err(e) => {
                 log::error!("开启输入同步失败: {e}");
                 HOOK_FAILED.store(true, Ordering::Release);
-                let (paused, privacy) = SHARED
+                let (paused, privacy, system_privacy, state_gen) = SHARED
                     .lock()
-                    .map(|g| (g.paused, g.privacy_mode))
-                    .unwrap_or((false, false));
+                    .map(|g| (g.paused, g.privacy_mode, g.system_privacy, g.state_gen))
+                    .unwrap_or((
+                        false,
+                        false,
+                        false,
+                        CURRENT_STATE_GEN.load(Ordering::Acquire),
+                    ));
+                let running = RUNNING.load(Ordering::Acquire);
+                let hook_gen = ACTIVE_GEN.load(Ordering::Acquire);
                 let status = PanelStatus {
                     revision: 0,
-                    permissions: evaluate_hook_permissions(true, false, paused, true),
+                    permissions: evaluate_hook_permissions(true, running, paused, true),
                     privacy,
-                    system_privacy: false,
+                    system_privacy,
                     paused,
                     typing_active: false,
                 };
-                let (published, changed) = publish_status(status);
+                let (published, changed) = publish_status_for_gens(
+                    status,
+                    SampleGens {
+                        hook_gen,
+                        state_gen,
+                        running,
+                        enabled: true,
+                    },
+                );
                 if changed {
-                    if let Some((settings_store, cb)) = HEALTH_DISPATCH.lock().unwrap().as_ref() {
-                        let snap = settings_store.lock().unwrap().clone();
-                        cb(&snap, false, &published);
-                    }
+                    dispatch_health_status(running, &published);
                 }
                 Err(AppError::Permission(e))
             }
@@ -756,41 +970,48 @@ pub(crate) fn apply_enabled(app: &AppHandle, enabled: bool) -> Result<(), AppErr
 }
 
 pub(crate) fn apply_flags(privacy: bool, paused: bool) {
-    let unprotecting = {
-        let mut g = SHARED.lock().unwrap();
-        let was_protected = g.privacy_mode || g.paused;
-        let now_protected = privacy || paused;
-        if g.privacy_mode != privacy || g.paused != paused || now_protected {
-            g.clear();
-        }
-        g.privacy_mode = privacy;
-        g.paused = paused;
-        g.state_gen = g.state_gen.wrapping_add(1);
-        was_protected && !now_protected
-    };
-
-    if unprotecting {
-        let sys_privacy = unsafe { check_system_privacy() };
-        let mut g = SHARED.lock().unwrap();
-        if g.system_privacy != sys_privacy || sys_privacy {
-            g.clear();
-        }
-        g.system_privacy = sys_privacy;
+    let mut g = SHARED.lock().unwrap();
+    let sys_privacy = unsafe { check_system_privacy() };
+    let now_protected = privacy || paused || sys_privacy;
+    if g.privacy_mode != privacy
+        || g.paused != paused
+        || g.system_privacy != sys_privacy
+        || now_protected
+    {
+        g.clear();
     }
+    g.privacy_mode = privacy;
+    g.paused = paused;
+    g.system_privacy = sys_privacy;
+    g.bump_state_gen();
 }
 
 pub(crate) fn snapshot_frame() -> InputFrame {
-    let sys_privacy = unsafe { check_system_privacy() };
-    let running = RUNNING.load(Ordering::Acquire);
-    let enabled = ENABLED.load(Ordering::Acquire);
-    let hook_failed = HOOK_FAILED.load(Ordering::Acquire);
-
-    let (raw_keys, raw_buttons, privacy, paused) = match SHARED.lock() {
+    let (
+        raw_keys,
+        raw_buttons,
+        shared_privacy,
+        shared_paused,
+        shared_sys_privacy,
+        state_gen,
+        hook_gen,
+        running,
+        enabled,
+        hook_failed,
+    ) = match SHARED.lock() {
         Ok(mut g) => {
-            if g.system_privacy != sys_privacy || sys_privacy {
+            let sys_privacy = unsafe { check_system_privacy() };
+            if g.system_privacy != sys_privacy {
+                g.clear();
+                g.system_privacy = sys_privacy;
+                g.bump_state_gen();
+            } else if sys_privacy {
                 g.clear();
             }
-            g.system_privacy = sys_privacy;
+            let hook_gen = ACTIVE_GEN.load(Ordering::Acquire);
+            let running = RUNNING.load(Ordering::Acquire);
+            let enabled = ENABLED.load(Ordering::Acquire);
+            let hook_failed = HOOK_FAILED.load(Ordering::Acquire);
             (
                 if running {
                     g.keys.iter().cloned().collect()
@@ -804,32 +1025,66 @@ pub(crate) fn snapshot_frame() -> InputFrame {
                 },
                 g.privacy_mode,
                 g.paused,
+                sys_privacy,
+                g.state_gen,
+                hook_gen,
+                running,
+                enabled,
+                hook_failed,
             )
         }
-        Err(_) => (vec![], vec![], false, false),
+        Err(_) => (
+            vec![],
+            vec![],
+            false,
+            false,
+            true,
+            CURRENT_STATE_GEN.load(Ordering::Acquire),
+            ACTIVE_GEN.load(Ordering::Acquire),
+            RUNNING.load(Ordering::Acquire),
+            ENABLED.load(Ordering::Acquire),
+            HOOK_FAILED.load(Ordering::Acquire),
+        ),
     };
 
-    // 只在同一 LAST_STATUS 临界区克隆当前权威状态与版本号，绝不修改 LAST_STATUS 也不吞 emitter 去重
-    let auth_status = LAST_STATUS
-        .lock()
-        .unwrap()
-        .clone()
-        .unwrap_or_else(|| PanelStatus {
-            revision: 0,
-            permissions: evaluate_hook_permissions(enabled, running, paused, hook_failed),
-            privacy,
-            system_privacy: sys_privacy,
-            paused,
-            typing_active: false,
-        });
+    // 同一 LAST_STATUS 临界区内读取权威快照（若尚未初始化则就地登记初始权威快照）
+    let (auth_status, initialized_now) = {
+        let mut last = LAST_STATUS.lock().unwrap();
+        if let Some(entry) = last.as_ref() {
+            (entry.status.clone(), false)
+        } else {
+            let initial = PanelStatus {
+                revision: next_status_revision(),
+                permissions: evaluate_hook_permissions(
+                    enabled,
+                    running,
+                    shared_paused,
+                    hook_failed,
+                ),
+                privacy: shared_privacy,
+                system_privacy: shared_sys_privacy,
+                paused: shared_paused,
+                typing_active: false,
+            };
+            *last = Some(PublishedStatus {
+                status: initial.clone(),
+                hook_gen,
+                state_gen,
+            });
+            (initial, true)
+        }
+    };
+    if initialized_now {
+        dispatch_health_status(running, &auth_status);
+    }
 
     let (keys, buttons, pulses) = filter_frame_for_privacy(
         raw_keys,
         raw_buttons,
         vec![],
-        privacy || auth_status.privacy,
-        sys_privacy || auth_status.system_privacy,
-        paused || auth_status.paused,
+        shared_privacy || auth_status.privacy,
+        shared_sys_privacy || auth_status.system_privacy,
+        shared_paused || auth_status.paused,
     );
     InputFrame {
         seq: 0,
@@ -839,10 +1094,10 @@ pub(crate) fn snapshot_frame() -> InputFrame {
         cursor: NO_CURSOR,
         pointing_device: None,
         pulses,
-        privacy,
-        system_privacy: sys_privacy,
+        privacy: auth_status.privacy,
+        system_privacy: auth_status.system_privacy,
         typing_active: auth_status.typing_active,
-        paused,
+        paused: auth_status.paused,
         permissions: auth_status.permissions,
     }
 }

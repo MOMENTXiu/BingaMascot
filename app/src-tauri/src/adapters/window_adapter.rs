@@ -95,6 +95,35 @@ pub(crate) fn compute_primary_center_physical_pos(
     ((mx + (mw - ww) / 2) as i32, (my + (mh - wh) / 2) as i32)
 }
 
+/// 纯函数（Windows 跨 DPI 物理像素居中）：先按当前缩放把窗口外框换算回逻辑尺寸，
+/// 再按目标显示器 `monitor_scale` 换算为目标物理宽高，消除跨屏迁移前的尺寸失真。
+#[allow(dead_code)]
+pub(crate) fn compute_primary_center_physical_from_logical(
+    monitor_pos_px: (i32, i32),
+    monitor_size_px: (u32, u32),
+    monitor_scale: f64,
+    window_outer_px: (u32, u32),
+    window_current_scale: f64,
+) -> (i32, i32) {
+    let target_scale = if monitor_scale > 0.0 && monitor_scale.is_finite() {
+        monitor_scale
+    } else {
+        1.0
+    };
+    let current_scale = if window_current_scale > 0.0 && window_current_scale.is_finite() {
+        window_current_scale
+    } else {
+        1.0
+    };
+    let expected_w = (f64::from(window_outer_px.0) / current_scale * target_scale)
+        .round()
+        .max(1.0) as u32;
+    let expected_h = (f64::from(window_outer_px.1) / current_scale * target_scale)
+        .round()
+        .max(1.0) as u32;
+    compute_primary_center_physical_pos(monitor_pos_px, monitor_size_px, (expected_w, expected_h))
+}
+
 pub(crate) fn apply_reset_position(app: &AppHandle) -> Result<(), AppError> {
     let win = app
         .get_webview_window("main")
@@ -210,5 +239,30 @@ mod tests {
         // Windows 200% DPI 副屏移回负坐标 100% DPI 主屏 (-1920, 0), 1920x1080
         let (px3, py3) = compute_primary_center_physical_pos((-1920, 0), (1920, 1080), (564, 480));
         assert_eq!((px3, py3), (-1920 + 678, 300));
+    }
+
+    #[test]
+    fn compute_primary_center_physical_from_logical_handles_cross_dpi_transitions() {
+        // 200% DPI 副屏窗口 (1128x960 px @ 2.0) 重置到 100% DPI 主屏 (0, 0) 1920x1080 @ 1.0
+        // 换算后预期目标物理尺寸 564x480 -> (678, 300)
+        let (px1, py1) = compute_primary_center_physical_from_logical(
+            (0, 0),
+            (1920, 1080),
+            1.0,
+            (1128, 960),
+            2.0,
+        );
+        assert_eq!((px1, py1), (678, 300));
+
+        // 100% DPI 副屏窗口 (564x480 px @ 1.0) 重置到 200% DPI 主屏 (1920, 0) 3840x2160 @ 2.0
+        // 换算后预期目标物理尺寸 1128x960 -> (1920 + 1356, 600)
+        let (px2, py2) = compute_primary_center_physical_from_logical(
+            (1920, 0),
+            (3840, 2160),
+            2.0,
+            (564, 480),
+            1.0,
+        );
+        assert_eq!((px2, py2), (1920 + 1356, 600));
     }
 }
