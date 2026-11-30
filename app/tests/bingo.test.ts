@@ -2,30 +2,22 @@ import { describe, expect, it } from "vitest";
 import rigJson from "../public/assets/bingo/bingo.rig.json";
 import atlasJson from "../public/assets/bingo/bingo_atlas.json";
 import animationsJson from "../public/assets/bingo/bingo.animations.json";
-import { defaultPose } from "../src/animation/pose";
-import { PoseEngine } from "../src/animation/engine";
-import { BingoController } from "../src/bingo/controller";
-import { BINGO_RENDER_MARGIN, type BingoMeshRenderer } from "../src/bingo/meshRenderer";
-import { ALL_PARAMETER_NAMES, createDefaultParameters } from "../src/bingo/parameters";
-import { BingoPhysics } from "../src/bingo/physics";
-import { computeBingoHitRegions, evaluateSkeletonAndMeshes, poseToPawIK, worldToAsset } from "../src/bingo/skeleton";
-import { BingoStateMachine } from "../src/bingo/stateMachine";
-import { computePushHandoverFrame } from "../src/renderer/bingoPushHandover";
-import {
-  characterHitRegions,
-  clearDebugHandover,
-  debugHandoverFrame,
-  getCatBreed,
-  isHandoverActive,
-  isUsingBingo,
-  selectCatBreed,
-} from "../src/renderer/character";
+import { defaultPose } from "../src/abilities/pose/pose";
+import { PoseEngine } from "../src/abilities/pose/engine";
+import { BingoController } from "../src/abilities/bingo/controller";
+import { BINGO_RENDER_MARGIN, type BingoMeshRenderer } from "../src/abilities/bingo/meshRenderer";
+import { ALL_PARAMETER_NAMES, createDefaultParameters } from "../src/abilities/bingo/parameters";
+import { BingoPhysics } from "../src/abilities/bingo/physics";
+import { computeBingoHitRegions, evaluateSkeletonAndMeshes, poseToPawIK, worldToAsset } from "../src/abilities/bingo/skeleton";
+import { BingoStateMachine } from "../src/abilities/bingo/stateMachine";
+import { computePushHandoverFrame } from "../src/abilities/character/bingoPushHandover";
+import { CharacterStage } from "../src/abilities/character/characterStage";
 import type {
   BingoAnimationsData,
   BingoAtlasData,
   BingoRigData,
   BingoStateName,
-} from "../src/bingo/types";
+} from "../src/abilities/bingo/types";
 
 const rig = rigJson as unknown as BingoRigData;
 const atlas = atlasJson as unknown as BingoAtlasData;
@@ -345,35 +337,37 @@ describe("Bingo 状态机与公开控制器 API", () => {
   });
 
   it("支持在 Bingo、黑猫与暹罗猫之间切换，Bingo↔猫激活推走抢座而双猫保留对峙交接", () => {
-    selectCatBreed("bingo", false, 0);
-    expect(isUsingBingo()).toBe(true);
-    expect(getCatBreed()).toBe("bingo");
-    expect(isHandoverActive()).toBe(false);
-    expect(characterHitRegions(defaultPose()).length).toBeGreaterThan(0);
+    const stage = new CharacterStage(new BingoController(mockRenderer()));
+    stage.selectBreed("bingo", false, 0);
+    expect(stage.isUsingBingo()).toBe(true);
+    expect(stage.getBreed()).toBe("bingo");
+    expect(stage.isHandoverActive()).toBe(false);
+    expect(stage.hitRegions(defaultPose()).length).toBeGreaterThan(0);
 
     // Bingo → 黑猫（animate=true）激活推走抢座交接
-    selectCatBreed("black", true, 1000);
-    expect(isUsingBingo()).toBe(false);
-    expect(getCatBreed()).toBe("black");
-    expect(isHandoverActive()).toBe(true);
-    expect(characterHitRegions(defaultPose()).length).toBeGreaterThan(0);
+    stage.selectBreed("black", true, 1000);
+    expect(stage.isUsingBingo()).toBe(false);
+    expect(stage.getBreed()).toBe("black");
+    expect(stage.isHandoverActive()).toBe(true);
+    expect(stage.hitRegions(defaultPose()).length).toBeGreaterThan(0);
 
     // 从黑猫切到暹罗猫依然正确激活双猫对峙交接
-    selectCatBreed("siamese", true, 2000);
-    expect(getCatBreed()).toBe("siamese");
-    expect(isHandoverActive()).toBe(true);
-    expect(characterHitRegions(defaultPose()).length).toBeGreaterThan(0);
+    stage.selectBreed("siamese", true, 2000);
+    expect(stage.getBreed()).toBe("siamese");
+    expect(stage.isHandoverActive()).toBe(true);
+    expect(stage.hitRegions(defaultPose()).length).toBeGreaterThan(0);
 
     // 暹罗猫 → Bingo（animate=true）激活伸爪推走交接
-    selectCatBreed("bingo", true, 3000);
-    expect(isUsingBingo()).toBe(true);
-    expect(isHandoverActive()).toBe(true);
-    expect(characterHitRegions(defaultPose()).length).toBeGreaterThan(0);
+    stage.selectBreed("bingo", true, 3000);
+    expect(stage.isUsingBingo()).toBe(true);
+    expect(stage.isHandoverActive()).toBe(true);
+    expect(stage.hitRegions(defaultPose()).length).toBeGreaterThan(0);
 
-    // 恢复默认状态避免污染后续测试
-    clearDebugHandover();
-    selectCatBreed("bingo", false, 4000);
-    expect(isHandoverActive()).toBe(false);
+    // 恢复默认状态并释放实例
+    stage.clearDebugHandover();
+    stage.selectBreed("bingo", false, 4000);
+    expect(stage.isHandoverActive()).toBe(false);
+    stage.dispose();
   });
 
   it("推走抢座动画精准刻画推搡抵抗、渐进挤压蓄压与狠劲一下弹飞", () => {
@@ -432,16 +426,18 @@ describe("Bingo 状态机与公开控制器 API", () => {
     expect(c2bSettle.bingo!.x).toBeGreaterThan(210);
 
     // 3) 冻结帧命中区域有效且清理干净
-    debugHandoverFrame("black", "bingo", 1500);
-    expect(isHandoverActive()).toBe(true);
-    const regions = characterHitRegions(defaultPose());
+    const stage = new CharacterStage(new BingoController(mockRenderer()));
+    stage.debugHandoverFrame("black", "bingo", 1500);
+    expect(stage.isHandoverActive()).toBe(true);
+    const regions = stage.hitRegions(defaultPose());
     expect(regions.length).toBeGreaterThan(0);
     for (const r of regions) {
       expect(r.width).toBeGreaterThan(0);
       expect(r.height).toBeGreaterThan(0);
     }
 
-    clearDebugHandover();
-    selectCatBreed("bingo", false, 5000);
+    stage.clearDebugHandover();
+    stage.selectBreed("bingo", false, 5000);
+    stage.dispose();
   });
 });

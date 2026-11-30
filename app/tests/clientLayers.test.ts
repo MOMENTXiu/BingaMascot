@@ -1,0 +1,393 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BingoController } from "../src/abilities/bingo/controller";
+import type { BingoMeshRenderer } from "../src/abilities/bingo/meshRenderer";
+import { CharacterStage } from "../src/abilities/character/characterStage";
+import { PoseEngine } from "../src/abilities/pose/engine";
+import type { Renderer } from "../src/abilities/scene/renderer";
+import { PetSessionActivity } from "../src/activities/petSessionActivity";
+import { SettingsActivity } from "../src/activities/settingsActivity";
+import type {
+  InputProviderPort,
+  PetGateway,
+  SettingsGateway,
+  SoundPort,
+  WindowDragPort,
+} from "../src/ports";
+import type { PanelStatus, PartialSettings, PetInputFrame, Settings } from "../src/types/protocol";
+import { APP_VERSION } from "../src/types/protocol";
+import { DEFAULT_SETTINGS, mergeSettings } from "../src/types/settings";
+
+function mockMeshRenderer(): BingoMeshRenderer {
+  return {
+    backend: "canvas2d",
+    setDebugWireframe: () => {},
+    getDebugWireframe: () => false,
+    setAtlasImage: () => {},
+    drawPass: () => {},
+    dispose: () => {},
+  } as unknown as BingoMeshRenderer;
+}
+
+function emptyInput(over: Partial<PetInputFrame> = {}): PetInputFrame {
+  return {
+    seq: 0,
+    keys: [],
+    buttons: [],
+    cursor: { x: -10000, y: -10000 },
+    pulses: [],
+    privacy: false,
+    systemPrivacy: false,
+    typingActive: false,
+    paused: false,
+    permissions: {
+      inputMonitoring: true,
+      accessibility: true,
+      supported: true,
+      listenerRunning: true,
+      message: "",
+    },
+    ...over,
+  };
+}
+
+describe("CharacterStage 独立实例生命周期", () => {
+  it("多个 CharacterStage 实例状态完全隔离，互不污染", () => {
+    const stageA = new CharacterStage(new BingoController(mockMeshRenderer()));
+    const stageB = new CharacterStage(new BingoController(mockMeshRenderer()));
+
+    stageA.selectBreed("black", true, 1000);
+    expect(stageA.getBreed()).toBe("black");
+    expect(stageA.isUsingBingo()).toBe(false);
+    expect(stageA.isHandoverActive()).toBe(true);
+
+    // stageB 保持默认 Bingo 且不受 stageA 交接影响
+    expect(stageB.getBreed()).toBe("bingo");
+    expect(stageB.isUsingBingo()).toBe(true);
+    expect(stageB.isHandoverActive()).toBe(false);
+
+    stageA.dispose();
+    expect(stageA.isDisposed()).toBe(true);
+    expect(stageA.isHandoverActive()).toBe(false);
+
+    // stageB 仍正常独立运行
+    stageB.selectBreed("siamese", false, 1500);
+    expect(stageB.getBreed()).toBe("siamese");
+    stageB.dispose();
+    expect(stageB.isDisposed()).toBe(true);
+  });
+});
+
+describe("SettingsActivity 任务流", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function createMockSettingsGateway(opts: { isNative?: boolean } = {}) {
+    let settings: Settings = { ...DEFAULT_SETTINGS };
+    const status: PanelStatus = {
+      permissions: {
+        inputMonitoring: false,
+        accessibility: false,
+        supported: true,
+        listenerRunning: false,
+        message: "",
+      },
+      systemPrivacy: false,
+      paused: false,
+      typingActive: false,
+    };
+    let settingsCb: ((s: Settings) => void) | null = null;
+    let statusCb: ((st: PanelStatus) => void) | null = null;
+
+    const gateway: SettingsGateway = {
+      isNative: opts.isNative ?? true,
+      getSettingsState: vi.fn(async () => ({ settings: { ...settings }, input: emptyInput(status) })),
+      updateSettings: vi.fn(async (patch: PartialSettings) => {
+        settings = mergeSettings(settings, patch);
+        return { ...settings };
+      }),
+      onSettings: vi.fn(async (cb) => {
+        settingsCb = cb;
+        return () => {
+          settingsCb = null;
+        };
+      }),
+      onStatus: vi.fn(async (cb) => {
+        statusCb = cb;
+        return () => {
+          statusCb = null;
+        };
+      }),
+      resetPosition: vi.fn(async () => {}),
+      requestInputPermission: vi.fn(async () =>
+        (opts.isNative ?? true)
+          ? {
+              ...status,
+              permissions: { ...status.permissions, inputMonitoring: true, listenerRunning: true },
+            }
+          : null,
+      ),
+      openPrivacySettings: vi.fn(async () => {}),
+      restartApp: vi.fn(async () => {}),
+      quitApp: vi.fn(async () => {}),
+      closeWindow: vi.fn(async () => {}),
+      dispose: vi.fn(() => {}),
+    };
+
+    return {
+      gateway,
+      emitExternalSettings: (s: Settings) => settingsCb?.(s),
+      emitExternalStatus: (st: PanelStatus) => statusCb?.(st),
+    };
+  }
+
+  it("加载初始设置与权限状态，并支持外部事件实时同步", async () => {
+    const { gateway, emitExternalStatus } = createMockSettingsGateway();
+    const activity = new SettingsActivity(gateway);
+    const seenStatuses: PanelStatus[] = [];
+    activity.subscribe({
+      onStatus: (st) => seenStatuses.push(st),
+    });
+
+    await activity.load();
+    expect(activity.getSettings().breed).toBe("bingo");
+    expect(seenStatuses.length).toBe(1);
+
+    const updated: PanelStatus = {
+      permissions: {
+        inputMonitoring: true,
+        accessibility: true,
+        supported: true,
+        listenerRunning: true,
+        message: "",
+      },
+      systemPrivacy: false,
+      paused: false,
+      typingActive: true,
+    };
+    emitExternalStatus(updated);
+    expect(activity.getStatus()?.permissions.listenerRunning).toBe(true);
+    expect(seenStatuses).toHaveLength(2);
+
+    activity.dispose();
+    expect(gateway.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("补丁并发按最新意图胜出，失败时回滚当前值并提示错误", async () => {
+    const { gateway } = createMockSettingsGateway();
+    let resolveFirst!: (s: Settings) => void;
+    let callCount = 0;
+    gateway.updateSettings = vi.fn(async (patch: PartialSettings) => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<Settings>((r) => {
+          resolveFirst = r;
+        });
+      }
+      if (callCount === 2) {
+        return { ...DEFAULT_SETTINGS, ...patch, breed: "siamese" as const };
+      }
+      throw "写入失败";
+    });
+
+    const activity = new SettingsActivity(gateway);
+    const toasts: string[] = [];
+    activity.subscribe({ onToast: (msg) => toasts.push(msg) });
+
+    // 先发起慢请求 1，再发起快请求 2
+    const p1 = activity.updatePatch({ breed: "black" });
+    const p2 = activity.updatePatch({ breed: "siamese" });
+    await p2;
+    resolveFirst({ ...DEFAULT_SETTINGS, breed: "black" });
+    await p1;
+
+    // 过期响应 1 不能覆盖最新结果 2
+    expect(activity.getSettings().breed).toBe("siamese");
+
+    // 未知/越界字段清洗并在第 3 次失败时回滚
+    await activity.updatePatch({ scale: 9, unknownKey: true });
+    expect(activity.getSettings().breed).toBe("siamese");
+    expect(toasts).toContain("写入失败");
+
+    activity.dispose();
+  });
+
+  it("防抖缩放 140ms 提交，resetScale 取消挂起定时器并立即重置", async () => {
+    vi.useFakeTimers();
+    const { gateway } = createMockSettingsGateway();
+    const activity = new SettingsActivity(gateway);
+
+    activity.scheduleScale(125);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(gateway.updateSettings).not.toHaveBeenCalled();
+
+    await activity.resetScale();
+    expect(gateway.updateSettings).toHaveBeenCalledTimes(1);
+    expect(gateway.updateSettings).toHaveBeenCalledWith({ scale: 1 });
+
+    // 原 140ms 定时器已被取消，不再重复发旧值 1.25
+    await vi.advanceTimersByTimeAsync(200);
+    expect(gateway.updateSettings).toHaveBeenCalledTimes(1);
+
+    activity.dispose();
+  });
+
+  it("预览模式下正确发出中文反馈提示且不退出桌面应用", async () => {
+    const { gateway } = createMockSettingsGateway({ isNative: false });
+    const activity = new SettingsActivity(gateway);
+    const toasts: string[] = [];
+    activity.subscribe({ onToast: (m) => toasts.push(m) });
+
+    await activity.resetPosition();
+    await activity.requestInputPermission();
+    await activity.openPrivacySettings();
+    await activity.restartApp();
+    await activity.quitApp();
+
+    expect(gateway.quitApp).not.toHaveBeenCalled();
+    expect(toasts).toEqual([
+      "桌宠位置已重置（预览模式）",
+      "已在系统层面触发输入监控授权（预览模式）",
+      "正在打开系统设置 → 输入监控（预览模式）",
+      "已触发重启应用（预览模式）",
+      "浏览器预览模式下无法退出桌面应用",
+    ]);
+
+    activity.dispose();
+  });
+});
+
+describe("PetSessionActivity 会话编排", () => {
+  it("按 seq 单调过滤帧、按 200ms 新鲜度与非滚轮规则播放音效、并在原生穿透切换时通知恢复按钮", async () => {
+    const played: Array<"keyboard" | "mouse"> = [];
+    const recoveryChanges: boolean[] = [];
+
+    const gateway: PetGateway = {
+      isNative: true,
+      getState: async () => ({ settings: { ...DEFAULT_SETTINGS, keyboardSound: true, mouseSound: true }, input: emptyInput(), version: APP_VERSION }),
+      updateSettings: async (p) => ({ ...DEFAULT_SETTINGS, ...p }),
+      onInput: async () => () => {},
+      onSettings: async () => () => {},
+      onAction: async () => () => {},
+      setHitRegions: async () => {},
+      resetWindowBounds: async () => "ok",
+      setTrayStatus: async () => {},
+      quitApp: async () => {},
+      dispose: vi.fn(),
+    };
+    const dragPort: WindowDragPort = {
+      beginDrag: async () => {},
+      onWindowMoved: async () => () => {},
+    };
+    const inputProvider: InputProviderPort = {
+      name: "mock",
+      start: async () => {},
+      stop: vi.fn(),
+      heldKeys: () => new Set(),
+      heldButtons: () => new Set(),
+      drainPulses: () => [],
+      cursor: () => null,
+    };
+    const sound: SoundPort = {
+      play: (ch) => {
+        played.push(ch);
+        return true;
+      },
+      stopAll: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const renderer = {
+      setOptions: vi.fn(),
+      setRecoveryRect: vi.fn(),
+      resize: vi.fn(),
+      hitRegions: () => [],
+      draw: vi.fn(),
+    } as unknown as Renderer;
+    const engine = new PoseEngine({
+      privacyMode: false,
+      paused: false,
+      reducedMotion: false,
+      scale: 1,
+      showKeyBubbles: true,
+      idleSleepEnabled: true,
+    });
+    const stage = new CharacterStage(new BingoController(mockMeshRenderer()));
+
+    const activity = new PetSessionActivity({
+      gateway,
+      dragPort,
+      inputProvider,
+      sound,
+      renderer,
+      engine,
+      characterStage: stage,
+      onRecoveryChange: (v) => recoveryChanges.push(v),
+    });
+
+    await activity.start();
+    const now = Date.now();
+    activity.applyFrame(
+      emptyInput({
+        seq: 10,
+        pulses: [
+          { id: 1, code: "KeyA", atMs: now },
+          { id: 2, code: "MouseLeft", atMs: now },
+          { id: 3, code: "WheelDown", atMs: now },
+          { id: 4, code: "KeyB", atMs: now - 500 },
+        ],
+      }),
+    );
+    // 旧 seq 被丢弃，不会重复触发音效
+    activity.applyFrame(
+      emptyInput({
+        seq: 9,
+        pulses: [{ id: 5, code: "KeyC", atMs: now }],
+      }),
+    );
+
+    expect(played).toEqual(["keyboard", "mouse"]);
+
+    activity.applySettings({ ...DEFAULT_SETTINGS, clickThrough: true });
+    activity.applySettings({ ...DEFAULT_SETTINGS, clickThrough: false });
+    expect(recoveryChanges).toEqual([true, false]);
+
+    activity.dispose();
+    expect(inputProvider.stop).toHaveBeenCalledTimes(1);
+    expect(sound.dispose).toHaveBeenCalledTimes(1);
+    expect(gateway.dispose).toHaveBeenCalledTimes(1);
+    expect(stage.isDisposed()).toBe(true);
+  });
+});
+
+describe("客户端四层与 Adapter 边界隔离", () => {
+  const rawSources = (
+    import.meta as unknown as {
+      glob: (pattern: string, opts: { query: string; import: string; eager: boolean }) => Record<string, string>;
+    }
+  ).glob("../src/**/*.ts", { query: "?raw", import: "default", eager: true });
+
+  function filesInLayer(layer: string): Array<[string, string]> {
+    const prefix = `../src/${layer}/`;
+    return Object.entries(rawSources).filter(([k]) => k.startsWith(prefix));
+  }
+
+  it("仅 adapters/ 允许导入 @tauri-apps/*，且非装配根严禁直连 adapters/", () => {
+    const layersToCheck = ["types", "ports", "abilities", "activities", "presentation"];
+    for (const layer of layersToCheck) {
+      const files = filesInLayer(layer);
+      expect(files.length).toBeGreaterThan(0);
+      for (const [file, text] of files) {
+        expect(text, `${file} 不应导入 @tauri-apps/*`).not.toMatch(/(?:from\s+["']|import\s*\(\s*["'])@tauri-apps\//);
+        expect(text, `${file} 不应导入 adapters/`).not.toMatch(/from\s+["'][^"']*\/adapters\//);
+      }
+    }
+  });
+
+  it("abilities/activities/presentation 不包含 navigator.platform OS 嗅探判断", () => {
+    for (const layer of ["abilities", "activities", "presentation"]) {
+      for (const [file, text] of filesInLayer(layer)) {
+        expect(text, `${file} 不应编写 navigator.platform`).not.toContain("navigator.platform");
+      }
+    }
+  });
+});
