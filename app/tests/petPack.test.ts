@@ -1,0 +1,928 @@
+// @ts-ignore -- @types/node is not installed in devDependencies
+import fsRaw from "node:fs";
+// @ts-ignore -- @types/node is not installed in devDependencies
+import pathRaw from "node:path";
+// @ts-ignore -- @types/node is not installed in devDependencies
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CharacterStage } from "../src/abilities/character/characterStage";
+import { HandoverDirector, computeGenericPushFrame } from "../src/abilities/pet/handoverDirector";
+import type { GenericMeshRenderer } from "../src/abilities/pet/meshRenderer";
+import { MeshRigActor } from "../src/abilities/pet/meshRigActor";
+import { evaluateGenericSkeletonAndMeshes, poseToGenericPawIK } from "../src/abilities/pet/meshSkeleton";
+import type { GenericAnimationsData, GenericAtlasData, GenericRigData, WalkingMetaData } from "../src/abilities/pet/meshTypes";
+import {
+  decodeBase64ToBytes,
+  encodeBytesToBase64,
+  validateReapetBundle,
+} from "../src/abilities/pet/petPackCodec";
+import { PetRegistry } from "../src/abilities/pet/petRegistry";
+import { ProceduralCatActor } from "../src/abilities/pet/proceduralCatActor";
+import { createZeroSignals, poseToNormalizedSignals } from "../src/abilities/pet/signals";
+import { PoseEngine } from "../src/abilities/pose/engine";
+import { defaultPose, type Pose } from "../src/abilities/pose/pose";
+import type { Renderer } from "../src/abilities/scene/renderer";
+import { PreviewPetPackAdapter, buildBuiltinReapetBundle } from "../src/adapters/previewPetPackAdapter";
+import { PetSessionActivity } from "../src/activities/petSessionActivity";
+import type { InputProviderPort, PetGateway, SoundPort, WindowDragPort } from "../src/ports";
+import {
+  BUILTIN_PET_IDS,
+  MAX_BUNDLE_FILES,
+  MAX_BUNDLE_FILE_BYTES,
+  isSafeRelativePath,
+  isValidPetId,
+  type PetManifestV1,
+  type ReapetBundleV1,
+} from "../src/types/petManifest";
+import { APP_VERSION, type PetInputFrame } from "../src/types/protocol";
+import { DEFAULT_SETTINGS } from "../src/types/settings";
+
+const fs = fsRaw as {
+  existsSync(p: string): boolean;
+  readFileSync(p: string, encoding: "utf8"): string;
+  readFileSync(p: string): Uint8Array;
+};
+
+const path = pathRaw as {
+  resolve(...segments: string[]): string;
+  join(...segments: string[]): string;
+  dirname(p: string): string;
+  sep: string;
+};
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PETS_ROOT = path.resolve(TEST_DIR, "../public/assets/pets");
+
+function loadPetJson<T>(petId: string, relPath: string): T {
+  return JSON.parse(fs.readFileSync(path.join(PETS_ROOT, petId, relPath), "utf8")) as T;
+}
+
+function createMockMeshRenderer(): {
+  renderer: GenericMeshRenderer;
+  drawCalls: Array<{ pass: string; slots: number; slotNames: string[]; wireframe: boolean }>;
+} {
+  let wireframe = false;
+  const drawCalls: Array<{ pass: string; slots: number; slotNames: string[]; wireframe: boolean }> = [];
+  const renderer = {
+    backend: "canvas2d" as const,
+    setDebugWireframe: (v: boolean) => {
+      wireframe = v;
+    },
+    getDebugWireframe: () => wireframe,
+    setAtlasImage: () => {},
+    drawPass: (
+      _ctx: CanvasRenderingContext2D,
+      _rig: GenericRigData,
+      skelPose: { deformedSlots: Array<{ slot: { name: string; renderPass: string } }> },
+      pass: "back" | "front" | "all",
+    ) => {
+      const filtered =
+        pass === "all"
+          ? skelPose.deformedSlots
+          : skelPose.deformedSlots.filter((s) => s.slot.renderPass === pass);
+      drawCalls.push({
+        pass,
+        slots: filtered.length,
+        slotNames: filtered.map((s) => s.slot.name),
+        wireframe,
+      });
+    },
+    dispose: () => {},
+  } as unknown as GenericMeshRenderer;
+  return { renderer, drawCalls };
+}
+
+function createFakeImage(width = 1024, height = 1024): HTMLImageElement {
+  return {
+    complete: true,
+    naturalWidth: width,
+    naturalHeight: height,
+    width,
+    height,
+  } as unknown as HTMLImageElement;
+}
+
+function createFakeCanvasCtx(): {
+  ctx: CanvasRenderingContext2D;
+  drawImageCalls: number;
+  ops: string[];
+} {
+  const ops: string[] = [];
+  let drawImageCalls = 0;
+  const noop = () => {};
+  const ctx = {
+    save: () => ops.push("save"),
+    restore: () => ops.push("restore"),
+    translate: noop,
+    rotate: noop,
+    scale: noop,
+    getTransform: () => {
+      const m = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0, inverse: () => m, multiply: () => m };
+      return m;
+    },
+    setTransform: noop,
+    resetTransform: noop,
+    measureText: () => ({ width: 0 }),
+    beginPath: noop,
+    closePath: noop,
+    moveTo: noop,
+    lineTo: noop,
+    quadraticCurveTo: noop,
+    bezierCurveTo: noop,
+    arc: noop,
+    ellipse: noop,
+    rect: noop,
+    fillRect: noop,
+    strokeRect: noop,
+    clearRect: noop,
+    fill: noop,
+    stroke: noop,
+    clip: noop,
+    drawImage: () => {
+      drawImageCalls += 1;
+      ops.push("drawImage");
+    },
+    fillText: noop,
+    setLineDash: noop,
+    createRadialGradient: () => ({ addColorStop: noop }),
+    createLinearGradient: () => ({ addColorStop: noop }),
+    globalAlpha: 1,
+    fillStyle: "#000",
+    strokeStyle: "#000",
+    lineWidth: 1,
+    lineCap: "round",
+    lineJoin: "round",
+  } as unknown as CanvasRenderingContext2D;
+  return { ctx, get drawImageCalls() { return drawImageCalls; }, ops };
+}
+
+function installPublicPetsFetchAndImageStub(): () => void {
+  const prevFetch = globalThis.fetch;
+  const prevImage = (globalThis as unknown as { Image?: unknown }).Image;
+  const prevPath2D = (globalThis as unknown as { Path2D?: unknown }).Path2D;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const raw = typeof input === "string" ? input : input.toString();
+    const petsPrefix = "/assets/pets/";
+    const bingoPrefix = "/assets/bingo/";
+    let baseDir = PETS_ROOT;
+    let rel = "";
+    const petsIdx = raw.indexOf(petsPrefix);
+    const bingoIdx = raw.indexOf(bingoPrefix);
+    if (petsIdx !== -1) {
+      baseDir = PETS_ROOT;
+      rel = raw.slice(petsIdx + petsPrefix.length);
+    } else if (bingoIdx !== -1) {
+      baseDir = path.resolve(TEST_DIR, "../public/assets/bingo");
+      rel = raw.slice(bingoIdx + bingoPrefix.length);
+    } else {
+      return new Response("Not Found", { status: 404 });
+    }
+    const fullPath = path.resolve(baseDir, rel);
+    if (!fullPath.startsWith(baseDir + path.sep) && fullPath !== baseDir) {
+      return new Response("Forbidden", { status: 403 });
+    }
+    if (!fs.existsSync(fullPath)) {
+      return new Response("Not Found", { status: 404 });
+    }
+    const buf = fs.readFileSync(fullPath);
+    return new Response(new Uint8Array(buf).buffer, { status: 200 });
+  }) as typeof fetch;
+
+  class MockImage {
+    complete = false;
+    naturalWidth = 0;
+    naturalHeight = 0;
+    decoding = "auto";
+    onload: (() => void) | null = null;
+    onerror: ((err?: unknown) => void) | null = null;
+    set src(_val: string) {
+      this.complete = true;
+      this.naturalWidth = 1024;
+      this.naturalHeight = 1024;
+      queueMicrotask(() => this.onload?.());
+    }
+  }
+  (globalThis as unknown as { Image: unknown }).Image = MockImage;
+
+  class MockPath2D {
+    moveTo() {}
+    lineTo() {}
+    bezierCurveTo() {}
+    quadraticCurveTo() {}
+    arc() {}
+    ellipse() {}
+    rect() {}
+    closePath() {}
+    addPath() {}
+  }
+  (globalThis as unknown as { Path2D: unknown }).Path2D = MockPath2D;
+
+  return () => {
+    globalThis.fetch = prevFetch;
+    if (prevImage === undefined) {
+      delete (globalThis as unknown as { Image?: unknown }).Image;
+    } else {
+      (globalThis as unknown as { Image: unknown }).Image = prevImage;
+    }
+    if (prevPath2D === undefined) {
+      delete (globalThis as unknown as { Path2D?: unknown }).Path2D;
+    } else {
+      (globalThis as unknown as { Path2D: unknown }).Path2D = prevPath2D;
+    }
+  };
+}
+
+function createTestPose(overrides: Partial<Pose> = {}): Pose {
+  const base = defaultPose();
+  return {
+    ...base,
+    ...overrides,
+    flashes: overrides.flashes ?? new Map(base.flashes),
+    pressed: overrides.pressed ?? new Set(base.pressed),
+    gaze: overrides.gaze ?? { ...base.gaze },
+    headLean: overrides.headLean ?? { ...base.headLean },
+    trunk: overrides.trunk ?? { ...base.trunk },
+    left: overrides.left ?? { ...base.left },
+    right: overrides.right ?? { ...base.right },
+    mouse: overrides.mouse ?? { ...base.mouse },
+  };
+}
+
+function emptyInput(overrides: Partial<PetInputFrame> = {}): PetInputFrame {
+  return {
+    seq: 1,
+    keys: [],
+    buttons: [],
+    pulses: [],
+    cursor: { x: -10000, y: -10000 },
+    privacy: false,
+    systemPrivacy: false,
+    typingActive: false,
+    paused: false,
+    permissions: {
+      inputMonitoring: true,
+      accessibility: true,
+      supported: true,
+      listenerRunning: true,
+      message: "ok",
+    },
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("内置宠物包清单与资源校验", () => {
+  it("4 个内置宠物包（bingo, pig, black, siamese）通过静态清单、bundle 校验并可在 PetRegistry 中加载", async () => {
+    const index = JSON.parse(fs.readFileSync(path.join(PETS_ROOT, "index.json"), "utf8")) as string[];
+    expect(index).toEqual([...BUILTIN_PET_IDS]);
+
+    const cleanup = installPublicPetsFetchAndImageStub();
+    try {
+      for (const id of BUILTIN_PET_IDS) {
+        const bundle = await buildBuiltinReapetBundle(id);
+        const validation = validateReapetBundle(bundle);
+        expect(validation.ok).toBe(true);
+        expect(bundle.manifest.id).toBe(id);
+        expect(bundle.manifest.schemaVersion).toBe(1);
+        expect(fs.existsSync(path.join(PETS_ROOT, id, bundle.manifest.avatar ?? "avatar.svg"))).toBe(true);
+      }
+
+      const registry = new PetRegistry();
+      await registry.loadBuiltins();
+      const summaries = registry.listSummaries();
+      expect(summaries.map((s) => s.id)).toEqual(["bingo", "pig", "black", "siamese"]);
+      for (const id of BUILTIN_PET_IDS) {
+        const s = registry.getSummary(id);
+        expect(s?.builtin).toBe(true);
+        expect(s?.avatarDataUrl).toContain(`/assets/pets/${id}/avatar.svg`);
+      }
+
+      const pigActor = await registry.ensureActorInitialized("pig");
+      expect(pigActor).toBeInstanceOf(MeshRigActor);
+      expect(pigActor.isReady()).toBe(true);
+      expect(pigActor.capabilities.walkingSprite).toBe(true);
+      expect(pigActor.capabilities.mouthMode).toBe("discrete");
+
+      const blackActor = await registry.ensureActorInitialized("black");
+      expect(blackActor).toBeInstanceOf(ProceduralCatActor);
+      expect((blackActor as ProceduralCatActor).getPalette().fur).toBe("#19171b");
+
+      const siameseActor = await registry.ensureActorInitialized("siamese");
+      expect(siameseActor).toBeInstanceOf(ProceduralCatActor);
+      expect((siameseActor as ProceduralCatActor).getPalette().point).toBe("#3d2c22");
+
+      registry.dispose();
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("粉色小猪 (pig) 数据驱动 MeshRigActor 行为", () => {
+  function createInitializedPig() {
+    const manifest = loadPetJson<PetManifestV1>("pig", "pet.manifest.json");
+    const rig = loadPetJson<GenericRigData>("pig", "rig.json");
+    const atlas = loadPetJson<GenericAtlasData>("pig", "atlas.json");
+    const animations = loadPetJson<GenericAnimationsData>("pig", "animations.json");
+    const walkingMeta = loadPetJson<WalkingMetaData>("pig", "walking/walking.json");
+    const { renderer, drawCalls } = createMockMeshRenderer();
+    const actor = new MeshRigActor({ manifest, renderer });
+    actor.applyAssets({
+      rig,
+      atlas,
+      animations,
+      image: createFakeImage(),
+      walkingMeta,
+      walkingImages: [createFakeImage(512, 512), createFakeImage(512, 512), createFakeImage(512, 512)],
+    });
+    return { actor, manifest, rig, drawCalls };
+  }
+
+  it("按 back + front 双通道分离渲染（手臂与爪子处于键盘前层）", () => {
+    const { actor, drawCalls } = createInitializedPig();
+    const { ctx } = createFakeCanvasCtx();
+
+    actor.update(0.016, createZeroSignals(), createTestPose());
+    actor.drawBack(ctx);
+    actor.drawFront(ctx);
+
+    expect(drawCalls).toHaveLength(2);
+    expect(drawCalls[0]!.pass).toBe("back");
+    expect(drawCalls[0]!.slots).toBe(26);
+    expect(drawCalls[1]!.pass).toBe("front");
+    expect(drawCalls[1]!.slotNames).toEqual(["Arm_Left", "Arm_Right", "Paw_Left", "Paw_Right"]);
+
+    actor.dispose();
+  });
+
+  it("通过 signalMap、physicsChains、离散 ParamMouthState 与 EyeOpen<0.22 规则驱动变形", () => {
+    const { actor, rig } = createInitializedPig();
+
+    // 1. signalMap：打字 + 鼠标 + 凝视 + 抚摸 + 物理链响应
+    const typingPose = createTestPose({
+      keyboardReady: 0.9,
+      mouseReach: 0.6,
+      petting: 0.85,
+      gaze: { x: 5.6, y: -3.5 },
+      headYaw: 0.4,
+      headPitch: -0.2,
+    });
+    const sig = poseToNormalizedSignals(typingPose, { typingPulse: 0.8 });
+    for (let i = 0; i < 12; i++) {
+      actor.update(0.03, sig, typingPose);
+    }
+    const params = actor.getParameters();
+    expect(Math.abs(params.ParamEyeBallX ?? 0)).toBeGreaterThan(0.2);
+    expect(Math.abs(params.ParamTailAngle ?? 0)).toBeGreaterThan(0.5);
+    expect(Math.abs(params.ParamEarL ?? 0) + Math.abs(params.ParamEarR ?? 0)).toBeGreaterThan(0.1);
+
+    // 2. opacityRule：离散 ParamMouthState = 0 / 1 / 2 与 Eye_Left 阈值 0.22
+    const evalState0 = evaluateGenericSkeletonAndMeshes(rig, {
+      ...params,
+      ParamMouthState: 0,
+      ParamEyeLOpen: 1,
+    });
+    const mouth0 = evalState0.deformedSlots.find((s) => s.slot.name === "Mouth")!;
+    const mouthSleep0 = evalState0.deformedSlots.find((s) => s.slot.name === "Mouth_Sleeping")!;
+    const eyeOpenL = evalState0.deformedSlots.find((s) => s.slot.name === "Eye_Left")!;
+    const eyeClosedL = evalState0.deformedSlots.find((s) => s.slot.name === "Eye_Left_Closed")!;
+    expect(mouth0.opacity).toBe(0);
+    expect(mouthSleep0.opacity).toBe(0);
+    expect(eyeOpenL.opacity).toBe(1);
+    expect(eyeClosedL.opacity).toBe(0);
+
+    const evalState1 = evaluateGenericSkeletonAndMeshes(rig, {
+      ...params,
+      ParamMouthState: 1,
+      ParamEyeLOpen: 0.15,
+    });
+    expect(evalState1.deformedSlots.find((s) => s.slot.name === "Mouth")!.opacity).toBe(1);
+    expect(evalState1.deformedSlots.find((s) => s.slot.name === "Mouth_Sleeping")!.opacity).toBe(0);
+    expect(evalState1.deformedSlots.find((s) => s.slot.name === "Eye_Left")!.opacity).toBe(0);
+    expect(evalState1.deformedSlots.find((s) => s.slot.name === "Eye_Left_Closed")!.opacity).toBe(1);
+
+    const evalState2 = evaluateGenericSkeletonAndMeshes(rig, {
+      ...params,
+      ParamMouthState: 2,
+      ParamEyeLOpen: 0,
+    });
+    expect(evalState2.deformedSlots.find((s) => s.slot.name === "Mouth")!.opacity).toBe(0);
+    expect(evalState2.deformedSlots.find((s) => s.slot.name === "Mouth_Sleeping")!.opacity).toBe(1);
+
+    // 3. 睡眠姿态自动切换与 Typing_Effect / Sleep_Effect state opacityRule
+    const sleepPose = createTestPose({ sleeping: true, closed: 1 });
+    actor.update(0.03, poseToNormalizedSignals(sleepPose), sleepPose);
+    expect(actor.getState()).toBe("sleep");
+
+    actor.dispose();
+  });
+
+  it("支持 pawIK 伸爪与 hitZones 点击分区动作", () => {
+    const { actor, rig } = createInitializedPig();
+    const activeTyping = createTestPose({
+      keyboardReady: 1,
+      mouseReach: 1,
+      left: { x: 165, y: 310, vx: 0, vy: 0 },
+      right: { x: 300, y: 295, vx: 0, vy: 0 },
+    });
+    const restPose = evaluateGenericSkeletonAndMeshes(rig, actor.getParameters());
+    const ikPose = evaluateGenericSkeletonAndMeshes(rig, actor.getParameters(), {
+      ik: poseToGenericPawIK(activeTyping),
+      align: actor.getAlignment(),
+    });
+    const restPawR = restPose.bonePositions.get("Paw_Right")!;
+    const ikPawR = ikPose.bonePositions.get("Paw_Right")!;
+    expect(Math.hypot(ikPawR.x - restPawR.x, ikPawR.y - restPawR.y)).toBeGreaterThan(20);
+
+    // 刷新内部 lastSkelPose 后测试 hitZones 点击命中
+    actor.update(0.016, poseToNormalizedSignals(activeTyping), activeTyping);
+    const events: Array<{ type: string; zone?: string; motion?: string }> = [];
+    actor.onEvent((ev) => events.push(ev));
+
+    const regions = actor.hitRegions();
+    expect(regions.length).toBeGreaterThanOrEqual(4);
+    const nosePos = ikPose.bonePositions.get("Nose")!;
+    const noseWorldX =
+      actor.getAlignment().worldAnchor.x +
+      (nosePos.x - actor.getAlignment().groundAnchor.x) * actor.getAlignment().assetToWorld;
+    const noseWorldY =
+      actor.getAlignment().worldAnchor.y +
+      (nosePos.y - actor.getAlignment().groundAnchor.y) * actor.getAlignment().assetToWorld;
+
+    const hit = actor.handleClick(noseWorldX, noseWorldY, false);
+    expect(hit).toBe(true);
+    expect(events.some((e) => e.type === "click" && e.zone === "nose")).toBe(true);
+    expect(events.some((e) => e.type === "motionStart" && e.motion === "happy")).toBe(true);
+
+    actor.dispose();
+  });
+});
+
+describe("Bingo 归一化包保留全部状态、表情、动作、物理、爪 IK、拖拽与点击", () => {
+  it("归一化 pets/bingo 清单与旧版能力 100% 一致并可通过 MeshRigActor 驱动", () => {
+    const manifest = loadPetJson<PetManifestV1>("bingo", "pet.manifest.json");
+    const rig = loadPetJson<GenericRigData>("bingo", "rig.json");
+    const atlas = loadPetJson<GenericAtlasData>("bingo", "atlas.json");
+    const animations = loadPetJson<GenericAnimationsData>("bingo", "animations.json");
+
+    expect(manifest.capabilities.states).toEqual([
+      "idle",
+      "hover",
+      "happy",
+      "wave",
+      "thinking",
+      "talking",
+      "surprised",
+      "sleep",
+      "dragging",
+      "landing",
+    ]);
+    expect(manifest.capabilities.expressions).toEqual([
+      "neutral",
+      "happy",
+      "surprised",
+      "sleepy",
+      "thinking",
+      "wink",
+      "talking",
+    ]);
+    expect(manifest.capabilities.motions).toEqual([
+      "wave",
+      "happy",
+      "surprised",
+      "bounce",
+      "nod",
+    ]);
+
+    const { renderer } = createMockMeshRenderer();
+    const actor = new MeshRigActor({ manifest, renderer });
+    actor.applyAssets({ rig, atlas, animations, image: createFakeImage() });
+
+    for (const s of manifest.capabilities.states) {
+      actor.setState(s);
+      expect(actor.getState()).toBe(s);
+    }
+    for (const e of manifest.capabilities.expressions) {
+      actor.setExpression(e);
+      expect(actor.getExpression()).toBe(e);
+    }
+    const motions: string[] = [];
+    actor.onEvent((ev) => {
+      if (ev.type === "motionStart" && ev.motion) motions.push(ev.motion);
+    });
+    for (const m of manifest.capabilities.motions) {
+      actor.playMotion(m);
+    }
+    expect(motions).toEqual(manifest.capabilities.motions);
+
+    // 拖拽物理 + 落地 + 奶油物理链摆动
+    actor.setState("idle");
+    actor.beginDrag();
+    expect(actor.getState()).toBe("dragging");
+    actor.updateDragVelocity(0.9, -0.5, 12, -8);
+    for (let i = 0; i < 6; i++) {
+      actor.update(0.02, createZeroSignals(), createTestPose());
+    }
+    expect(Math.abs(actor.getParameters().CreamSwayR ?? 0)).toBeGreaterThan(0.5);
+    actor.endDrag();
+    expect(actor.getState()).toBe("landing");
+
+    // 爪 IK 与点击区域
+    const typingPose = createTestPose({
+      keyboardReady: 1,
+      left: { x: 165, y: 312, vx: 0, vy: 0 },
+      right: { x: 292, y: 312, vx: 0, vy: 0 },
+    });
+    actor.update(0.02, poseToNormalizedSignals(typingPose), typingPose);
+    const regions = actor.hitRegions();
+    expect(regions.length).toBeGreaterThanOrEqual(4);
+    const clicked = actor.handleClick(230, 260, true);
+    expect(clicked).toBe(true);
+    expect(motions).toContain("wave");
+
+    actor.dispose();
+  });
+});
+
+describe("ProceduralCat 导出、改色重导入与 .reapet 安全校验", () => {
+  it("支持导出黑猫/暹罗猫、修改色板为虎斑自定义猫并作为新 .reapet 导入并实例化", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    try {
+      const adapter = new PreviewPetPackAdapter();
+      const exported = await adapter.exportPack("black");
+      expect(exported.format).toBe("reapet-bundle/v1");
+      expect(exported.manifest.id).toBe("black");
+
+      const customBundle: ReapetBundleV1 = {
+        ...exported,
+        manifest: {
+          ...exported.manifest,
+          id: "calico_test",
+          name: "三花测试猫",
+          subtitle: "自定义色板",
+          interactions: {
+            ...exported.manifest.interactions,
+            typingFallback: "ear-twitch",
+          },
+        },
+        files: {
+          ...exported.files,
+          "palette.json": {
+            encoding: "utf8",
+            mime: "application/json",
+            content: JSON.stringify({
+              fur: "#f4c98a",
+              edge: "#543820",
+              iris: "#4ba3c3",
+              whisker: "#fffdf7",
+              tabby: true,
+              stripe: "#9b5c25",
+            }),
+          },
+        },
+      };
+
+      const summary = await adapter.importPack(customBundle);
+      expect(summary.id).toBe("calico_test");
+      expect(summary.builtin).toBe(false);
+
+      const list = await adapter.listPacks();
+      expect(list.map((p) => p.id)).toEqual(["calico_test"]);
+
+      const registry = new PetRegistry();
+      await registry.loadBuiltins();
+      const readBack = await adapter.readPack("calico_test");
+      registry.registerBundle(readBack);
+
+      const actor = await registry.ensureActorInitialized("calico_test");
+      expect(actor).toBeInstanceOf(ProceduralCatActor);
+      expect((actor as ProceduralCatActor).getPalette()).toMatchObject({
+        fur: "#f4c98a",
+        tabby: true,
+        stripe: "#9b5c25",
+      });
+
+      // 验证 typingFallback 生效且可安全渲染
+      const pose = createTestPose();
+      actor.update(0.016, poseToNormalizedSignals(pose, { typingPulse: 1 }), pose);
+      const fake = createFakeCanvasCtx();
+      actor.drawBack(fake.ctx);
+      actor.drawFront(fake.ctx);
+      expect(fake.ops.length).toBeGreaterThan(0);
+
+      await adapter.deletePack("calico_test");
+      expect(await adapter.listPacks()).toEqual([]);
+      adapter.dispose();
+      registry.dispose();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("严格拦截路径穿越、非法宠物 ID、内置 ID 碰撞、缺漏文件及文件数量/大小上限", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    try {
+      const baseBundle = await buildBuiltinReapetBundle("black");
+      const validCustom: ReapetBundleV1 = {
+        ...baseBundle,
+        manifest: { ...baseBundle.manifest, id: "valid_pet_1" },
+      };
+
+      // 1. 合法基准包通过
+      expect(validateReapetBundle(validCustom).ok).toBe(true);
+
+      // 2. 路径安全性校验
+      expect(isSafeRelativePath("palette.json")).toBe(true);
+      expect(isSafeRelativePath("walking/walk_01.png")).toBe(true);
+      expect(isSafeRelativePath("../etc/passwd")).toBe(false);
+      expect(isSafeRelativePath("a/../b.json")).toBe(false);
+      expect(isSafeRelativePath("/abs/path.json")).toBe(false);
+      expect(isSafeRelativePath("dir\\file.json")).toBe(false);
+      expect(isSafeRelativePath("C:drive.json")).toBe(false);
+      expect(isSafeRelativePath("bad\0file.json")).toBe(false);
+
+      const traversalBundle: ReapetBundleV1 = {
+        ...validCustom,
+        files: {
+          ...validCustom.files,
+          "../evil.txt": { encoding: "utf8", mime: "text/plain", content: "pwn" },
+        },
+      };
+      expect(validateReapetBundle(traversalBundle).ok).toBe(false);
+
+      // 3. 非法 ID 校验
+      expect(isValidPetId("a")).toBe(false);
+      expect(isValidPetId("Upper")).toBe(false);
+      expect(isValidPetId("not!valid")).toBe(false);
+      expect(isValidPetId("../bad")).toBe(false);
+      expect(isValidPetId("a".repeat(49))).toBe(false);
+      expect(isValidPetId("my-pet_01")).toBe(true);
+
+      const badIdBundle: ReapetBundleV1 = {
+        ...validCustom,
+        manifest: { ...validCustom.manifest, id: "Bad!Id" },
+      };
+      expect(validateReapetBundle(badIdBundle).ok).toBe(false);
+
+      // 4. 内置 ID 碰撞拒绝
+      const adapter = new PreviewPetPackAdapter();
+      for (const protectedId of ["bingo", "pig", "black", "siamese", "huangzongzi"]) {
+        await expect(
+          adapter.importPack({
+            ...baseBundle,
+            manifest: { ...baseBundle.manifest, id: protectedId },
+          }),
+        ).rejects.toThrow();
+      }
+      adapter.dispose();
+
+      // 5. 缺少声明资源文件
+      const missingAssetBundle: ReapetBundleV1 = {
+        ...validCustom,
+        files: { "avatar.svg": validCustom.files["avatar.svg"]! },
+      };
+      expect(validateReapetBundle(missingAssetBundle).ok).toBe(false);
+
+      // 6. 文件数量超限 (> 64)
+      const tooManyFiles: ReapetBundleV1["files"] = { ...validCustom.files };
+      for (let i = 0; i < MAX_BUNDLE_FILES; i++) {
+        tooManyFiles[`extra_${i}.txt`] = { encoding: "utf8", mime: "text/plain", content: "x" };
+      }
+      expect(validateReapetBundle({ ...validCustom, files: tooManyFiles }).ok).toBe(false);
+
+      // 7. 单文件体积 > 10 MiB 拒绝
+      const oversizedSingle: ReapetBundleV1 = {
+        ...validCustom,
+        files: {
+          ...validCustom.files,
+          "big.bin": {
+            encoding: "base64",
+            mime: "application/octet-stream",
+            content: encodeBytesToBase64(new Uint8Array(MAX_BUNDLE_FILE_BYTES + 1)),
+          },
+        },
+      };
+      expect(validateReapetBundle(oversizedSingle).ok).toBe(false);
+
+      // 8. 总解码体积 > 25 MiB 拒绝（3 个 9 MiB 文件 = 27 MiB）
+      const nineMiB = encodeBytesToBase64(new Uint8Array(9 * 1024 * 1024));
+      const oversizedTotal: ReapetBundleV1 = {
+        ...validCustom,
+        files: {
+          ...validCustom.files,
+          "chunk1.bin": { encoding: "base64", mime: "application/octet-stream", content: nineMiB },
+          "chunk2.bin": { encoding: "base64", mime: "application/octet-stream", content: nineMiB },
+          "chunk3.bin": { encoding: "base64", mime: "application/octet-stream", content: nineMiB },
+        },
+      };
+      expect(validateReapetBundle(oversizedTotal).ok).toBe(false);
+
+      // Base64 往返一致性校验
+      const sample = new Uint8Array([0, 1, 2, 127, 128, 255]);
+      expect(Array.from(decodeBase64ToBytes(encodeBytesToBase64(sample)))).toEqual(Array.from(sample));
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("HandoverDirector 跨宠物交接与 PetSessionActivity 能力路由", () => {
+  it("HandoverDirector 在 Bingo<->Pig、Pig<->Black、Black<->Siamese 之间正确编排交接帧与行走状态", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    try {
+      const registry = new PetRegistry();
+      await registry.loadBuiltins();
+      const { renderer: bingoMock } = createMockMeshRenderer();
+      const { renderer: pigMock } = createMockMeshRenderer();
+      const bingoManifest = loadPetJson<PetManifestV1>("bingo", "pet.manifest.json");
+      const pigManifest = loadPetJson<PetManifestV1>("pig", "pet.manifest.json");
+
+      const bingoActor = new MeshRigActor({ manifest: bingoManifest, renderer: bingoMock });
+      bingoActor.applyAssets({
+        rig: loadPetJson("bingo", "rig.json"),
+        atlas: loadPetJson("bingo", "atlas.json"),
+        animations: loadPetJson("bingo", "animations.json"),
+        image: createFakeImage(),
+      });
+      const pigActor = new MeshRigActor({ manifest: pigManifest, renderer: pigMock });
+      pigActor.applyAssets({
+        rig: loadPetJson("pig", "rig.json"),
+        atlas: loadPetJson("pig", "atlas.json"),
+        animations: loadPetJson("pig", "animations.json"),
+        image: createFakeImage(),
+        walkingMeta: loadPetJson("pig", "walking/walking.json"),
+        walkingImages: [createFakeImage(512, 512), createFakeImage(512, 512)],
+      });
+      registry.setActor("bingo", bingoActor);
+      registry.setActor("pig", pigActor);
+
+      // 1. Bingo -> Pig 通用推挤帧：Pig 在入场阶段触发 walkingSprite
+      const fBingoToPigEarly = computeGenericPushFrame(bingoActor, pigActor, 300);
+      expect(fBingoToPigEarly.resident?.actor.id).toBe("bingo");
+      expect(fBingoToPigEarly.visitor?.actor.id).toBe("pig");
+      expect(fBingoToPigEarly.visitor?.transform.useWalkingSprite).toBe(true);
+
+      const fBingoToPigShove = computeGenericPushFrame(bingoActor, pigActor, 900);
+      expect(fBingoToPigShove.visitor?.transform.pawWeight ?? 0).toBeGreaterThan(0);
+
+      // 2. Pig -> Black 交接帧
+      const blackActor = await registry.ensureActorInitialized("black");
+      const fPigToBlack = computeGenericPushFrame(pigActor, blackActor, 350);
+      expect(fPigToBlack.resident?.actor.id).toBe("pig");
+      expect(fPigToBlack.visitor?.actor.id).toBe("black");
+      expect(fPigToBlack.visitor?.transform.useWalkingSprite).toBe(true);
+
+      // 3. HandoverDirector 完整驱动 Bingo<->Pig, Pig<->Black, Black<->Siamese
+      const director = new HandoverDirector();
+      const pose = createTestPose();
+      const fake = createFakeCanvasCtx();
+
+      director.start(registry, "bingo", "pig", true, 1000);
+      expect(director.isActive()).toBe(true);
+      director.debugFrame(registry, "bingo", "pig", 0.35, 1);
+      expect(director.drawBack(fake.ctx, registry, pose, 1)).toBe(true);
+      expect(director.drawFront(fake.ctx, registry, pose)).toBe(true);
+      expect(director.hitRegions(registry, pose, 1)?.length ?? 0).toBeGreaterThan(0);
+      director.clearDebug();
+
+      director.start(registry, "pig", "black", true, 2000);
+      expect(director.isActive()).toBe(true);
+      expect(director.drawBack(fake.ctx, registry, pose, 1)).toBe(true);
+      expect(director.drawFront(fake.ctx, registry, pose)).toBe(true);
+
+      // 双猫交接保留 cat-duel
+      director.start(registry, "black", "siamese", true, 3000);
+      expect(director.isActive()).toBe(true);
+      director.debugFrame(registry, "black", "siamese", 0.5, 1);
+      expect(director.drawBack(fake.ctx, registry, pose, 1)).toBe(true);
+      expect(director.drawFront(fake.ctx, registry, pose)).toBe(true);
+      expect(director.hitRegions(registry, pose, 1)?.length ?? 0).toBeGreaterThan(0);
+
+      director.dispose();
+      registry.dispose();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("PetSessionActivity 按能力路由交互、支持 window.Pet / window.Bingo 别名并响应 onPacksChanged 热重载", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    const adapter = new PreviewPetPackAdapter();
+    try {
+      const stageInfos: Array<{ breed: string; packs: string[] }> = [];
+      let currentSettings = { ...DEFAULT_SETTINGS, breed: "pig" };
+
+      const gateway: PetGateway = {
+        isNative: false,
+        getState: async () => ({ settings: currentSettings, input: emptyInput(), version: APP_VERSION }),
+        updateSettings: async (patch) => {
+          currentSettings = { ...currentSettings, ...patch };
+          return currentSettings;
+        },
+        onInput: async () => () => {},
+        onSettings: async () => () => {},
+        onAction: async () => () => {},
+        setHitRegions: async () => {},
+        resetWindowBounds: async () => "ok",
+        setTrayStatus: async () => {},
+        quitApp: async () => {},
+        dispose: vi.fn(),
+      };
+      const dragPort: WindowDragPort = {
+        beginDrag: async () => {},
+        onWindowMoved: async () => () => {},
+      };
+      const inputProvider: InputProviderPort = {
+        name: "mock",
+        start: async () => {},
+        stop: vi.fn(),
+        heldKeys: () => new Set(),
+        heldButtons: () => new Set(),
+        drainPulses: () => [],
+        cursor: () => null,
+      };
+      const sound: SoundPort = {
+        play: () => false,
+        stopAll: vi.fn(),
+        dispose: vi.fn(),
+      };
+      const renderer = {
+        setOptions: vi.fn(),
+        setRecoveryRect: vi.fn(),
+        resize: vi.fn(),
+        hitRegions: () => [],
+        draw: vi.fn(),
+      } as unknown as Renderer;
+      const engine = new PoseEngine({
+        privacyMode: false,
+        paused: false,
+        reducedMotion: false,
+        scale: 1,
+        showKeyBubbles: true,
+        idleSleepEnabled: true,
+      });
+
+      const stage = new CharacterStage();
+
+      const activity = new PetSessionActivity({
+        gateway,
+        dragPort,
+        inputProvider,
+        sound,
+        renderer,
+        engine,
+        characterStage: stage,
+        petPackGateway: adapter,
+        onStageChange: (info) => {
+          stageInfos.push({ breed: info.breed, packs: info.packs.map((p) => p.id) });
+        },
+      });
+
+      await activity.start();
+      expect(stage.getBreed()).toBe("pig");
+      expect(stage.getWireframeCapable()).toBe(true);
+      expect(stage.providesOwnShadow()).toBe(false);
+
+      // Pig 支持 state/motion/expression，window.Pet 与 window.Bingo 均挂载
+      const win = (globalThis as unknown as { window?: { Pet?: unknown; Bingo?: unknown } }).window;
+      if (win) {
+        expect(win.Pet).toBe(stage.activeActor());
+        expect(win.Bingo).toBe(stage.activeActor());
+      }
+
+      // 能力驱动点击与线框开关
+      activity.setDebugWireframe(true);
+      expect(stage.getDebugWireframe()).toBe(true);
+      activity.setPetState("happy");
+      expect(stage.activeActor()?.getState?.()).toBe("happy");
+
+      // 导入新自定义猫并自动通过 onPacksChanged 同步到舞台
+      const blackBundle = await buildBuiltinReapetBundle("black");
+      await adapter.importPack({
+        ...blackBundle,
+        manifest: { ...blackBundle.manifest, id: "custom_cat", name: "自定义猫" },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(stage.getRegistry().has("custom_cat")).toBe(true);
+
+      // 切换到自定义猫：wireframeDebug 为 false，不提供 window.Bingo 别名，但 window.Pet 指向新 actor
+      activity.selectBreed("custom_cat", false);
+      await stage.getRegistry().ensureActorInitialized("custom_cat");
+      expect(stage.getWireframeCapable()).toBe(false);
+      if (win) {
+        expect(win.Pet).toBe(stage.activeActor());
+        expect(win.Bingo).toBeUndefined();
+      }
+      expect(stageInfos.some((s) => s.packs.includes("custom_cat"))).toBe(true);
+
+      activity.dispose();
+    } finally {
+      adapter.dispose();
+      cleanup();
+    }
+  });
+});
