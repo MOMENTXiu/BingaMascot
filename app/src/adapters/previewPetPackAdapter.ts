@@ -387,12 +387,28 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     return tomb ?? null;
   }
 
-  private get entryKeyPrefix(): string {
+  private get upsertKeyPrefix(): string {
+    return `${this.storageKey}:upsert:`;
+  }
+
+  private get deleteKeyPrefix(): string {
+    return `${this.storageKey}:delete:`;
+  }
+
+  private get legacyEntryKeyPrefix(): string {
     return `${this.storageKey}:entry:`;
   }
 
-  private entryStorageKey(id: string): string {
-    return `${this.entryKeyPrefix}${id}`;
+  private upsertStorageKey(id: string): string {
+    return `${this.upsertKeyPrefix}${id}`;
+  }
+
+  private deleteStorageKey(id: string): string {
+    return `${this.deleteKeyPrefix}${id}`;
+  }
+
+  private legacyEntryStorageKey(id: string): string {
+    return `${this.legacyEntryKeyPrefix}${id}`;
   }
 
   private getSharedEntry(id: string): PersistedPackEntry | null {
@@ -429,7 +445,9 @@ export class PreviewPetPackAdapter implements PetPackGateway {
         if (
           ev.key === null ||
           ev.key === this.storageKey ||
-          ev.key.startsWith(this.entryKeyPrefix)
+          ev.key.startsWith(this.upsertKeyPrefix) ||
+          ev.key.startsWith(this.deleteKeyPrefix) ||
+          ev.key.startsWith(this.legacyEntryKeyPrefix)
         ) {
           this.readLocalStorageEntries();
           this.emitOwnListeners();
@@ -641,15 +659,27 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     }
   }
 
+  private readStorageKeyEntry(storage: Storage, key: string): PersistedPackEntry | null {
+    try {
+      const raw = storage.getItem(key);
+      if (!raw) return null;
+      return normalizePersistedEntry(JSON.parse(raw));
+    } catch {
+      return null;
+    }
+  }
+
   private readSingleLocalStorageEntry(storage: Storage, id: string): PersistedPackEntry | null {
     let best: PersistedPackEntry | null = null;
-    try {
-      const raw = storage.getItem(this.entryStorageKey(id));
-      if (raw) {
-        best = normalizePersistedEntry(JSON.parse(raw));
+    const candidates = [
+      this.readStorageKeyEntry(storage, this.upsertStorageKey(id)),
+      this.readStorageKeyEntry(storage, this.deleteStorageKey(id)),
+      this.readStorageKeyEntry(storage, this.legacyEntryStorageKey(id)),
+    ];
+    for (const entry of candidates) {
+      if (entry && (!best || compareMutationVersion(entry.version, best.version) > 0)) {
+        best = entry;
       }
-    } catch {
-      // ignore malformed entry
     }
     try {
       const legacyRaw = storage.getItem(this.storageKey);
@@ -690,17 +720,18 @@ export class PreviewPetPackAdapter implements PetPackGateway {
           // ignore malformed legacy snapshot
         }
       }
-      // 2. 读取按 ID 拆分的独立键 `${storageKey}:entry:${id}`
-      for (const key of listMatchingStorageKeys(storage, this.entryKeyPrefix)) {
-        try {
-          const raw = storage.getItem(key);
-          if (!raw) continue;
-          const entry = normalizePersistedEntry(JSON.parse(raw));
+      // 2. 读取旧版 :entry:* 以及 CRDT 分离键 :upsert:* / :delete:*
+      const prefixes = [
+        this.legacyEntryKeyPrefix,
+        this.upsertKeyPrefix,
+        this.deleteKeyPrefix,
+      ];
+      for (const prefix of prefixes) {
+        for (const key of listMatchingStorageKeys(storage, prefix)) {
+          const entry = this.readStorageKeyEntry(storage, key);
           if (entry && this.applyPersistedEntryToShared(entry)) {
             changed = true;
           }
-        } catch {
-          // ignore malformed entry
         }
       }
       return changed;
@@ -709,55 +740,192 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     }
   }
 
+  private removeStorageKeyIfNotNewer(
+    storage: Storage,
+    key: string,
+    incomingVersion: MutationVersion,
+  ): void {
+    try {
+      const existing = this.readStorageKeyEntry(storage, key);
+      if (existing && compareMutationVersion(existing.version, incomingVersion) > 0) {
+        return;
+      }
+      if (storage.getItem(key) !== null) {
+        storage.removeItem(key);
+      }
+    } catch {
+      // ignore storage error here; caller checks remaining persisted records
+    }
+  }
+
+  private stripIdFromLegacySnapshot(
+    storage: Storage,
+    id: string,
+    incomingVersion: MutationVersion,
+  ): void {
+    try {
+      const legacyRaw = storage.getItem(this.storageKey);
+      if (!legacyRaw) return;
+      const parsed = JSON.parse(legacyRaw) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object" || !(id in parsed)) return;
+      const legacyEntry = normalizePersistedEntry(parsed[id]);
+      if (legacyEntry && compareMutationVersion(legacyEntry.version, incomingVersion) > 0) {
+        return;
+      }
+      delete parsed[id];
+      if (Object.keys(parsed).length === 0) {
+        storage.removeItem(this.storageKey);
+      } else {
+        storage.setItem(this.storageKey, JSON.stringify(parsed));
+      }
+    } catch {
+      // ignore storage/quota error here; caller checks remaining persisted records
+    }
+  }
+
+  private hasPersistedRecordForId(storage: Storage, id: string): boolean {
+    const upsertEntry = this.readStorageKeyEntry(storage, this.upsertStorageKey(id));
+    if (upsertEntry?.kind === "upsert") return true;
+    const legacySingle = this.readStorageKeyEntry(storage, this.legacyEntryStorageKey(id));
+    if (legacySingle?.kind === "upsert") return true;
+    try {
+      const legacyRaw = storage.getItem(this.storageKey);
+      if (legacyRaw) {
+        const parsed = JSON.parse(legacyRaw) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object" && id in parsed) {
+          const entry = normalizePersistedEntry(parsed[id]);
+          if (entry?.kind === "upsert") return true;
+        }
+      }
+    } catch {
+      // ignore parse/storage error
+    }
+    return false;
+  }
+
+  private persistLocalStorageUpsert(
+    storage: Storage,
+    incoming: Extract<PersistedPackEntry, { kind: "upsert" }>,
+  ): void {
+    try {
+      const existing = this.readSingleLocalStorageEntry(storage, incoming.id);
+      if (existing && compareMutationVersion(incoming.version, existing.version) <= 0) {
+        if (compareMutationVersion(incoming.version, existing.version) < 0) {
+          this.applyPersistedEntryToShared(existing);
+        }
+        return;
+      }
+      const serialized = JSON.stringify(incoming);
+      const latestBeforeWrite = this.readSingleLocalStorageEntry(storage, incoming.id);
+      if (
+        latestBeforeWrite &&
+        compareMutationVersion(incoming.version, latestBeforeWrite.version) <= 0
+      ) {
+        if (compareMutationVersion(incoming.version, latestBeforeWrite.version) < 0) {
+          this.applyPersistedEntryToShared(latestBeforeWrite);
+        }
+        return;
+      }
+      const upsertKey = this.upsertStorageKey(incoming.id);
+      storage.setItem(upsertKey, serialized);
+      this.shared.degraded = false;
+
+      const verified = this.readSingleLocalStorageEntry(storage, incoming.id);
+      if (verified && compareMutationVersion(verified.version, incoming.version) > 0) {
+        this.applyPersistedEntryToShared(verified);
+        return;
+      }
+      const memVer = this.currentVersionOf(incoming.id);
+      if (memVer && compareMutationVersion(memVer, incoming.version) > 0) {
+        const winner = this.getSharedEntry(incoming.id);
+        if (winner?.kind === "upsert") {
+          storage.setItem(upsertKey, JSON.stringify(winner));
+        }
+      }
+    } catch {
+      // 超过 localStorage 配额或被安全策略阻止时切换为跨实例共享内存权威视图
+      this.shared.degraded = true;
+    }
+  }
+
+  private persistLocalStorageDelete(
+    storage: Storage,
+    incoming: Extract<PersistedPackEntry, { kind: "delete" }>,
+  ): void {
+    const existing = this.readSingleLocalStorageEntry(storage, incoming.id);
+    if (existing && compareMutationVersion(incoming.version, existing.version) <= 0) {
+      if (compareMutationVersion(incoming.version, existing.version) < 0) {
+        this.applyPersistedEntryToShared(existing);
+      }
+      return;
+    }
+
+    // 先清理旧版本 upsert 与旧版单键快照以释放配额，再写入小型 tombstone
+    this.removeStorageKeyIfNotNewer(storage, this.upsertStorageKey(incoming.id), incoming.version);
+    this.removeStorageKeyIfNotNewer(storage, this.legacyEntryStorageKey(incoming.id), incoming.version);
+    this.stripIdFromLegacySnapshot(storage, incoming.id, incoming.version);
+
+    const latestBeforeWrite = this.readSingleLocalStorageEntry(storage, incoming.id);
+    if (
+      latestBeforeWrite &&
+      compareMutationVersion(incoming.version, latestBeforeWrite.version) <= 0
+    ) {
+      if (compareMutationVersion(incoming.version, latestBeforeWrite.version) < 0) {
+        this.applyPersistedEntryToShared(latestBeforeWrite);
+      }
+      return;
+    }
+
+    const deleteKey = this.deleteStorageKey(incoming.id);
+    let tombstoneWriteErr: unknown = null;
+    try {
+      storage.setItem(deleteKey, JSON.stringify(incoming));
+      this.shared.degraded = false;
+    } catch (err) {
+      tombstoneWriteErr = err;
+    }
+
+    if (tombstoneWriteErr) {
+      if (this.hasPersistedRecordForId(storage, incoming.id)) {
+        throw new Error(`无法删除角色包 "${incoming.id}"：本地存储已满且删除标记写入失败`);
+      }
+      this.shared.degraded = true;
+      return;
+    }
+
+    try {
+      const verified = this.readSingleLocalStorageEntry(storage, incoming.id);
+      if (verified && compareMutationVersion(verified.version, incoming.version) > 0) {
+        this.applyPersistedEntryToShared(verified);
+        return;
+      }
+      const memVer = this.currentVersionOf(incoming.id);
+      if (memVer && compareMutationVersion(memVer, incoming.version) > 0) {
+        const winner = this.getSharedEntry(incoming.id);
+        if (winner?.kind === "delete") {
+          storage.setItem(deleteKey, JSON.stringify(winner));
+        }
+      }
+    } catch {
+      // tombstone 已写入成功，忽略后续校验读取异常
+    }
+  }
+
   private async persistLocalStorageEntries(entries: PersistedPackEntry[]): Promise<void> {
     for (const incoming of entries) {
       if (this.disposed) return;
-      const entryKey = this.entryStorageKey(incoming.id);
-      await withStorageEntryLock(`rea-clack-ls:${entryKey}`, () => {
+      const lockName = `rea-clack-ls:${this.storageKey}:id:${incoming.id}`;
+      await withStorageEntryLock(lockName, () => {
         if (this.disposed) return;
         const storage = getSafeLocalStorage();
         if (!storage) {
           this.shared.degraded = true;
           return;
         }
-        try {
-          const existing = this.readSingleLocalStorageEntry(storage, incoming.id);
-          if (existing && compareMutationVersion(incoming.version, existing.version) <= 0) {
-            if (compareMutationVersion(incoming.version, existing.version) < 0) {
-              this.applyPersistedEntryToShared(existing);
-            }
-            return;
-          }
-          const serialized = JSON.stringify(incoming);
-          const latestBeforeWrite = this.readSingleLocalStorageEntry(storage, incoming.id);
-          if (
-            latestBeforeWrite &&
-            compareMutationVersion(incoming.version, latestBeforeWrite.version) <= 0
-          ) {
-            if (compareMutationVersion(incoming.version, latestBeforeWrite.version) < 0) {
-              this.applyPersistedEntryToShared(latestBeforeWrite);
-            }
-            return;
-          }
-          storage.setItem(entryKey, serialized);
-          this.shared.degraded = false;
-
-          // setItem 后立即重读校验；若写入间隙出现更高版本则恢复/采纳胜出者
-          const verified = this.readSingleLocalStorageEntry(storage, incoming.id);
-          if (verified && compareMutationVersion(verified.version, incoming.version) > 0) {
-            this.applyPersistedEntryToShared(verified);
-            return;
-          }
-          const memVer = this.currentVersionOf(incoming.id);
-          if (memVer && compareMutationVersion(memVer, incoming.version) > 0) {
-            const winner = this.getSharedEntry(incoming.id);
-            if (winner) {
-              storage.setItem(entryKey, JSON.stringify(winner));
-            }
-          }
-        } catch {
-          // 超过 localStorage 配额或被安全策略阻止时切换为跨实例共享内存权威视图
-          this.shared.degraded = true;
+        if (incoming.kind === "delete") {
+          this.persistLocalStorageDelete(storage, incoming);
+        } else {
+          this.persistLocalStorageUpsert(storage, incoming);
         }
       });
     }
@@ -959,8 +1127,8 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     await this.hydratePromise;
     const version = this.nextVersion("delete");
     const entry = makeDeleteEntry(id, version);
-    this.applyPersistedEntryToShared(entry);
     await this.persistEntries([entry]);
+    this.applyPersistedEntryToShared(entry);
     this.notifyDelete(id, version);
   }
 
