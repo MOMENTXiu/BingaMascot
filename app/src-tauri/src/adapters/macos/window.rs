@@ -14,6 +14,11 @@ pub(crate) const TRAY_PREFERS_TEMPLATED: bool = true;
 pub(crate) const TRAY_MENU_ON_LEFT_CLICK: bool = true;
 pub(crate) const TRAY_DEFAULT_USE_44: bool = true;
 
+/// macOS 使用系统原生 template 着色，无需按深浅任务栏区分黑白 PNG。
+pub(crate) fn tray_prefers_light_monochrome() -> bool {
+    false
+}
+
 /// macOS 设为 Accessory（隐藏 Dock 图标，保留状态栏托盘）。
 pub(crate) fn configure_app_policy(app: &mut App) {
     app.set_activation_policy(ActivationPolicy::Accessory);

@@ -276,21 +276,24 @@ def build_all() -> None:
         rsvg_png(tmpl_svg, EXPORT_DIR / "template" / f"tray-template-{sz}.png", sz)
         rsvg_png(tmpl_white_svg, EXPORT_DIR / "template" / f"tray-template-white-{sz}.png", sz)
 
-    # 3. 8 Status variants
+    # 3. 8 Status variants (44x44 for macOS + 32x32 for Windows)
     badges = status_badges()
     for name, (eyes, mouth, overlay) in badges.items():
         svg_path = SRC_DIR / f"tray-status-{name}.svg"
         svg_path.write_text(wrap_svg(bingo_color_group(eyes, mouth, overlay), COLOR_DEFS), encoding="utf-8")
-        for sz in (36, 44):
+        for sz in (32, 36, 44):
             rsvg_png(svg_path, EXPORT_DIR / "status" / f"tray-status-{name}-{sz}.png", sz)
-        # Runtime embedded 44x44 PNG
+        # Runtime embedded 44x44 (macOS) & 32x32 (Windows) PNGs
         rsvg_png(svg_path, TAURI_TRAY_DIR / f"tray-status-{name}.png", 44)
+        rsvg_png(svg_path, TAURI_TRAY_DIR / f"tray-status-{name}-32.png", 32)
 
     # Copy core runtime icons into src-tauri/icons/tray/
     for src_name, dst_name in [
         ("color/tray-color-44.png", "tray-color-44.png"),
         ("color/tray-color-32.png", "tray-color-32.png"),
         ("template/tray-template-44.png", "tray-template-44.png"),
+        ("template/tray-template-32.png", "tray-template-32.png"),
+        ("template/tray-template-white-32.png", "tray-template-white-32.png"),
     ]:
         (TAURI_TRAY_DIR / dst_name).write_bytes((EXPORT_DIR / src_name).read_bytes())
 

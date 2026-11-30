@@ -32,6 +32,8 @@ pub(crate) const MI_QUIT: &str = "mi-quit";
 const ICON_COLOR_44: &[u8] = include_bytes!("../../icons/tray/tray-color-44.png");
 const ICON_COLOR_32: &[u8] = include_bytes!("../../icons/tray/tray-color-32.png");
 const ICON_TEMPLATE_44: &[u8] = include_bytes!("../../icons/tray/tray-template-44.png");
+const ICON_TEMPLATE_32: &[u8] = include_bytes!("../../icons/tray/tray-template-32.png");
+const ICON_TEMPLATE_WHITE_32: &[u8] = include_bytes!("../../icons/tray/tray-template-white-32.png");
 const ICON_STATUS_THINKING: &[u8] = include_bytes!("../../icons/tray/tray-status-thinking.png");
 const ICON_STATUS_SLEEP: &[u8] = include_bytes!("../../icons/tray/tray-status-sleep.png");
 const ICON_STATUS_ALERT: &[u8] = include_bytes!("../../icons/tray/tray-status-alert.png");
@@ -39,6 +41,14 @@ const ICON_STATUS_BUSY: &[u8] = include_bytes!("../../icons/tray/tray-status-bus
 const ICON_STATUS_RUNNING: &[u8] = include_bytes!("../../icons/tray/tray-status-running.png");
 const ICON_STATUS_ERROR: &[u8] = include_bytes!("../../icons/tray/tray-status-error.png");
 const ICON_STATUS_UPDATE: &[u8] = include_bytes!("../../icons/tray/tray-status-update.png");
+const ICON_STATUS_THINKING_32: &[u8] =
+    include_bytes!("../../icons/tray/tray-status-thinking-32.png");
+const ICON_STATUS_SLEEP_32: &[u8] = include_bytes!("../../icons/tray/tray-status-sleep-32.png");
+const ICON_STATUS_ALERT_32: &[u8] = include_bytes!("../../icons/tray/tray-status-alert-32.png");
+const ICON_STATUS_BUSY_32: &[u8] = include_bytes!("../../icons/tray/tray-status-busy-32.png");
+const ICON_STATUS_RUNNING_32: &[u8] = include_bytes!("../../icons/tray/tray-status-running-32.png");
+const ICON_STATUS_ERROR_32: &[u8] = include_bytes!("../../icons/tray/tray-status-error-32.png");
+const ICON_STATUS_UPDATE_32: &[u8] = include_bytes!("../../icons/tray/tray-status-update-32.png");
 
 #[derive(Clone)]
 struct TrayMenuHandles {
@@ -263,24 +273,86 @@ impl TrayGateway for TauriTrayGateway {
     }
 }
 
-fn png_bytes(state: TrayIconState) -> &'static [u8] {
+pub(crate) fn select_icon_bytes(
+    state: TrayIconState,
+    use_44: bool,
+    light_monochrome: bool,
+) -> &'static [u8] {
     match state {
         TrayIconState::Default => {
-            if crate::adapters::platform::window::TRAY_DEFAULT_USE_44 {
+            if use_44 {
                 ICON_COLOR_44
             } else {
                 ICON_COLOR_32
             }
         }
-        TrayIconState::Thinking => ICON_STATUS_THINKING,
-        TrayIconState::Sleep => ICON_STATUS_SLEEP,
-        TrayIconState::Alert => ICON_STATUS_ALERT,
-        TrayIconState::Busy => ICON_STATUS_BUSY,
-        TrayIconState::Running => ICON_STATUS_RUNNING,
-        TrayIconState::Error => ICON_STATUS_ERROR,
-        TrayIconState::Update => ICON_STATUS_UPDATE,
-        TrayIconState::Template => ICON_TEMPLATE_44,
+        TrayIconState::Thinking => {
+            if use_44 {
+                ICON_STATUS_THINKING
+            } else {
+                ICON_STATUS_THINKING_32
+            }
+        }
+        TrayIconState::Sleep => {
+            if use_44 {
+                ICON_STATUS_SLEEP
+            } else {
+                ICON_STATUS_SLEEP_32
+            }
+        }
+        TrayIconState::Alert => {
+            if use_44 {
+                ICON_STATUS_ALERT
+            } else {
+                ICON_STATUS_ALERT_32
+            }
+        }
+        TrayIconState::Busy => {
+            if use_44 {
+                ICON_STATUS_BUSY
+            } else {
+                ICON_STATUS_BUSY_32
+            }
+        }
+        TrayIconState::Running => {
+            if use_44 {
+                ICON_STATUS_RUNNING
+            } else {
+                ICON_STATUS_RUNNING_32
+            }
+        }
+        TrayIconState::Error => {
+            if use_44 {
+                ICON_STATUS_ERROR
+            } else {
+                ICON_STATUS_ERROR_32
+            }
+        }
+        TrayIconState::Update => {
+            if use_44 {
+                ICON_STATUS_UPDATE
+            } else {
+                ICON_STATUS_UPDATE_32
+            }
+        }
+        TrayIconState::Template => {
+            if use_44 {
+                ICON_TEMPLATE_44
+            } else if light_monochrome {
+                ICON_TEMPLATE_WHITE_32
+            } else {
+                ICON_TEMPLATE_32
+            }
+        }
     }
+}
+
+fn png_bytes(state: TrayIconState) -> &'static [u8] {
+    select_icon_bytes(
+        state,
+        crate::adapters::platform::window::TRAY_DEFAULT_USE_44,
+        crate::adapters::platform::window::tray_prefers_light_monochrome(),
+    )
 }
 
 pub(crate) fn load_icon(state: TrayIconState) -> tauri::Result<Image<'static>> {
@@ -454,6 +526,8 @@ pub(crate) fn setup(
 mod tests {
     use super::*;
 
+    const ICON_ICO: &[u8] = include_bytes!("../../icons/icon.ico");
+
     #[test]
     fn all_bingo_tray_icons_decode_cleanly() {
         let states = [
@@ -473,6 +547,99 @@ mod tests {
             assert!(img.height() >= 32, "height too small for {:?}", state);
             assert!(!img.rgba().is_empty());
         }
+    }
+
+    #[test]
+    fn all_tray_matrix_variants_decode_with_exact_dimensions() {
+        let states = [
+            TrayIconState::Default,
+            TrayIconState::Thinking,
+            TrayIconState::Sleep,
+            TrayIconState::Alert,
+            TrayIconState::Busy,
+            TrayIconState::Running,
+            TrayIconState::Error,
+            TrayIconState::Update,
+            TrayIconState::Template,
+        ];
+        for use_44 in [true, false] {
+            let expected_dim = if use_44 { 44 } else { 32 };
+            for light_mono in [false, true] {
+                for state in states {
+                    let bytes = select_icon_bytes(state, use_44, light_mono);
+                    let img = Image::from_bytes(bytes).expect("tray matrix PNG must decode");
+                    assert_eq!(
+                        img.width(),
+                        expected_dim,
+                        "width mismatch for {:?} use_44={use_44} light_mono={light_mono}",
+                        state
+                    );
+                    assert_eq!(
+                        img.height(),
+                        expected_dim,
+                        "height mismatch for {:?} use_44={use_44} light_mono={light_mono}",
+                        state
+                    );
+                    assert!(!img.rgba().is_empty());
+                }
+            }
+        }
+        assert_ne!(
+            select_icon_bytes(TrayIconState::Template, false, false),
+            select_icon_bytes(TrayIconState::Template, false, true),
+            "Windows light/dark taskbar monochrome icons must differ"
+        );
+    }
+
+    #[test]
+    fn windows_app_ico_contains_all_nine_dpi_entries_with_valid_headers() {
+        assert!(ICON_ICO.len() > 6 + 9 * 16);
+        let reserved = u16::from_le_bytes([ICON_ICO[0], ICON_ICO[1]]);
+        let ico_type = u16::from_le_bytes([ICON_ICO[2], ICON_ICO[3]]);
+        let count = u16::from_le_bytes([ICON_ICO[4], ICON_ICO[5]]);
+        assert_eq!(reserved, 0);
+        assert_eq!(ico_type, 1);
+        assert_eq!(count, 9);
+
+        let expected_sizes = [16u32, 20, 24, 32, 40, 48, 64, 128, 256];
+        let mut parsed_sizes = Vec::new();
+        for i in 0..usize::from(count) {
+            let base = 6 + i * 16;
+            let w = if ICON_ICO[base] == 0 {
+                256
+            } else {
+                u32::from(ICON_ICO[base])
+            };
+            let h = if ICON_ICO[base + 1] == 0 {
+                256
+            } else {
+                u32::from(ICON_ICO[base + 1])
+            };
+            assert_eq!(w, h);
+            let data_size = u32::from_le_bytes([
+                ICON_ICO[base + 8],
+                ICON_ICO[base + 9],
+                ICON_ICO[base + 10],
+                ICON_ICO[base + 11],
+            ]) as usize;
+            let offset = u32::from_le_bytes([
+                ICON_ICO[base + 12],
+                ICON_ICO[base + 13],
+                ICON_ICO[base + 14],
+                ICON_ICO[base + 15],
+            ]) as usize;
+            assert!(offset + data_size <= ICON_ICO.len());
+            let payload = &ICON_ICO[offset..offset + data_size];
+            let is_png = payload.starts_with(b"\x89PNG\r\n\x1a\n");
+            let is_bmp_dib = payload.len() >= 4
+                && u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) == 40;
+            assert!(
+                is_png || is_bmp_dib,
+                "ICO entry {w}x{h} missing PNG/BMP header"
+            );
+            parsed_sizes.push(w);
+        }
+        assert_eq!(parsed_sizes, expected_sizes);
     }
 
     #[test]
