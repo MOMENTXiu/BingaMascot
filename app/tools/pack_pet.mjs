@@ -313,11 +313,39 @@ function validateAssetJsonStructure(field, relPath, parsed, errors) {
           !isPlainObject(s.mesh) ||
           !Array.isArray(s.mesh.vertices) ||
           !Array.isArray(s.mesh.uvs) ||
+          !Array.isArray(s.mesh.normalized) ||
           !Array.isArray(s.mesh.indices) ||
           !Array.isArray(s.mesh.weights)
         ) {
-          errors.push(`rig (${relPath}) slots[${idx}] must have name, frame, bone, and mesh arrays`);
+          errors.push(`rig (${relPath}) slots[${idx}] must have name, frame, bone, and mesh arrays (including normalized)`);
           return;
+        }
+        const vLen = s.mesh.vertices.length;
+        const vCount = vLen / 2;
+        if (
+          vLen < 6 ||
+          vLen % 2 !== 0 ||
+          s.mesh.uvs.length !== vLen ||
+          s.mesh.normalized.length !== vLen ||
+          s.mesh.indices.length < 3 ||
+          s.mesh.weights.length !== vCount
+        ) {
+          errors.push(`rig (${relPath}) slots[${idx}].mesh array lengths are invalid`);
+          return;
+        }
+        if (
+          s.mesh.vertices.some((n) => typeof n !== "number" || !Number.isFinite(n)) ||
+          s.mesh.uvs.some((n) => typeof n !== "number" || !Number.isFinite(n)) ||
+          s.mesh.normalized.some((n) => typeof n !== "number" || !Number.isFinite(n))
+        ) {
+          errors.push(`rig (${relPath}) slots[${idx}].mesh vertices/uvs/normalized must be finite numbers`);
+        }
+        if (
+          s.mesh.indices.some(
+            (i) => typeof i !== "number" || !Number.isInteger(i) || i < 0 || i >= vCount,
+          )
+        ) {
+          errors.push(`rig (${relPath}) slots[${idx}].mesh.indices must be valid vertex indices < ${vCount}`);
         }
         const invalidWeight = s.mesh.weights.some(
           (vWeights) =>
