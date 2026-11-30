@@ -36,16 +36,17 @@
 1. **定义 `bones`**：以 `Root` 位于 `groundAnchor`（例如 `(512, 886)`）为起点，建立 `Body -> Face -> Eye_L/R -> Pupil_L/R` 与 `Body -> Arm_L/R -> Hand_L/R` 层级。
 2. **构建三角形网格 `slots[].mesh`**：
    - 刚性小部件（如眼睛、手爪）使用 `1 × 1` 或 `2 × 2` 网格即可；
-   - 需要呼吸鼓肚、果冻拉扯或长臂伸展的部件（如 `Body`、`Arm_L`、`Arm_R`）建议使用 `4 × 4` 至 `2 × 6` 细分网格，并在 `weights` 中为顶部与底部顶点分配过渡骨骼权重。
-3. **配置 `boneBindings`、`physicsChains`、`signalMap`、`opacityRule`、`morphRule`**：
-   - 利用 `boneBindings` 将参数（如 `BodyAngle`、`Breath`、`EyeLookX`）绑定到骨骼位移/旋转/缩放；
-   - 利用 `physicsChains` 为发饰、奶油尖、耳朵、尾巴或手腕添加阻尼弹簧惯性；
-   - 利用 `signalMap` 对接 `gazeX/Y`、`typingActivity`、`typingPulse`、`dragX/Y` 等标准化信号（详见 [PET_PACK_SPEC.md 第 7 节](./PET_PACK_SPEC.md#7-内置标准化信号列表normalizedpetsignals)）。
+   - 需要呼吸鼓肚、果冻拉扯或长臂伸展的部件（如 `Body`、`Arm_L`、`Arm_R`）建议使用 `4 × 4` 至 `2 × 6` 细分网格，并在 `weights` 中为顶部（肩部）与底部（腕部）顶点分配平滑过渡权重。
+3. **配置声明式驱动规则**：
+   - `boneBindings` / `boneClamps`：将参数（如 `BodyAngle`、`Breath`、`EyeLookX`）绑定到 `dx` / `dy` / `drot` / `sx` / `sy`；
+   - `physicsChains`：为发饰、奶油尖、耳朵、尾巴或手腕添加二阶阻尼弹簧惯性；
+   - `signalMap`：将 `gazeX/Y`、`typingActivity`、`typingPulse`、`dragX/Y` 等标准化信号（详见 [PET_PACK_SPEC.md 第 7 节](./PET_PACK_SPEC.md#7-内置标准化信号列表normalizedpetsignals)）映射到角色参数；
+   - `opacityRule` / `morphRule`：配置闭眼切换、张嘴淡入与呼吸鼓肚形变。
 
 ### 2.3 编写 `animations.json` 与 `pet.manifest.json`
 
-- 在 `animations.json` 中列出 `parameters` 的 `[min, max, default]`、`expressions` 表情覆盖，以及 `states`（`idle`、`hover`、`happy`、`wave`、`thinking`、`talking`、`surprised`、`sleep`、`dragging`、`landing`）。
-- 在 `pet.manifest.json` 中将 `rendererKind` 设为 `"mesh-rig"`，声明 `capabilities` 与 `interactions.hitZones`（参见第四节坐标对齐）。
+- 在 `animations.json` 中列出 `parameters` 的 `[min, max, default]`、`expressions` 表情覆盖、`states`（`idle`、`hover`、`happy`、`wave`、`thinking`、`talking`、`surprised`、`sleep`、`dragging`、`landing`）以及可选 `motions`。
+- 在 `pet.manifest.json` 中将 `rendererKind` 设为 `"mesh-rig"`，声明 `capabilities` 与 `interactions.hitZones`（参见第五节坐标对齐）。
 
 ---
 
@@ -70,13 +71,28 @@
 2. **`back` 与 `front` 双通道分层**：
    - 将 `Tail_Curl`、`Leg_Left/Right`、`Body_*`、`Belly_White`、`Head_*`、`Ear_*`、`Blush_*`、`Eye_*`、`Nose*`、`Mouth*` 及状态特效图层归入 `renderPass: "back"`；
    - 将 `Arm_Left`、`Arm_Right`、`Paw_Left`、`Paw_Right` 显式归入 `renderPass: "front"`，确保小猪双手抬起打字和抓鼠标时位于虚拟键盘与鼠标之上。
-3. **6 行细分手臂网格与弹性伸展（`Arm_Left` / `Arm_Right`）**：
-   - Live2D 角色在打字/抓鼠标时前臂需要随 `pawIK`（或 `ParamArmLStretch` `1.0 ~ 2.2`）大幅拉伸。
-   - 转换器对 `Arm_Left` 与 `Arm_Right` 生成 **2 列 × 6 行**细分三角网格，并将顶部顶点权重点锚在肩枢骨骼（`Shoulder_L` / `Arm_L`），底部顶点连接到腕部骨骼（`Hand_L`），防止肩部接缝撕裂。
-   - 其余头/身/耳/眼/尾部件按需要生成 `4 × 4` 或 `2 × 2` 网格以承载局部变形与透视视差。
+3. **6 行细分手臂网格与 `pawIK` 蒙皮权重**：
+   - 对 `Arm_Left` 与 `Arm_Right` 生成 **2 列 × 6 行**细分三角网格，肩部顶行分配 `Body` 与手臂过渡权重（如 `[["Body", 0.35], ["Arm_Left", 0.65]]` 逐行渐变至 `[["Arm_Left", 1]]`），保证在 `pawIK` 大幅伸展时肩部无缝嵌入躯干；
+   - `Paw_Left` / `Paw_Right` 保持纯 `[["Paw_Left", 1]]` / `[["Paw_Right", 1]]` 刚性权重，手爪在移动到键帽或鼠标上时不产生畸变；
+   - 在 `rig.json` 中配置：
+     ```json
+     "pawIK": {
+       "leftArmBone": "Arm_Left",
+       "leftHandBone": "Paw_Left",
+       "rightArmBone": "Arm_Right",
+       "rightHandBone": "Paw_Right",
+       "maxReach": 360,
+       "stretchLimit": 4.6
+     }
+     ```
+   - 其余头/身/耳/眼/尾部件按需要生成 `4 × 4` 或 `2 × 2` 网格以承载局部形变与 2.5D 视差。
 4. **离散嘴型与闭眼切换（`opacityRule`）**：
-   - **眼部阈值切换**：`Eye_Left` / `Eye_Right`（与 `Eye_Highlight`）在 `ParamEyeLOpen >= 0.22`（或 `ParamEyeROpen >= 0.22`）时显示；低于 `0.22` 时切换为 `Eye_Left_Closed` / `Eye_Right_Closed` 闭眼弧线图层。
-   - **三态离散嘴型**：`Mouth`（微笑）仅在 `ParamMouthState` 约等于 `1`（`[0.5, 1.5)`）时显示；`Mouth_Sleeping`（睡眠细线）在 `ParamMouthState >= 1.5` 时显示；默认 `0` 时两者均隐藏。
+   - **眼部阈值切换**：`Eye_Left` / `Eye_Right`（及高光）使用 `step` 规则在 `ParamEyeLOpen >= 0.22`（或 `ParamEyeROpen >= 0.22`）时显示；低于 `0.22` 时切换为 `Eye_Left_Closed` / `Eye_Right_Closed` 闭眼弧线图层。
+   - **三态离散嘴型**：
+     - `Mouth`（微笑）使用 `{ "kind": "range", "param": "ParamMouthState", "min": 0.5, "max": 1.5, "fadeIn": 0.25 }`，仅在参数落入 `[0.5, 1.5)` 时显示；
+     - `Mouth_Sleeping`（睡眠细线）使用 `{ "kind": "step", "param": "ParamMouthState", "threshold": 1.5, "above": 1, "below": 0 }`；
+     - 默认 `ParamMouthState = 0` 时两者均隐藏。
+   - **状态特效图层**：`Typing_Effect`、`Sleep_Effect`、`Interaction_Effect` 使用 `state` 规则（配合 `signal` / `signalThreshold` 兜底，例如 `typingActivity >= 0.25`、`privacy >= 0.5`），实现显式切换状态与实时键鼠输入双触发。
    - 在 `pet.manifest.json` 中对应声明 `"mouthMode": "discrete"`。
 5. **物理链转换（`Physics3` → `physicsChains`）**：
    - 将 `Pig_Live2D.physics3.json` 的 6 组 `PhysicsSettings` 映射为 `rig.json` 的 `physicsChains`，使小猪在转头、打字或被拖拽时，双耳、卷尾和手臂自动产生二阶阻尼滞后回弹。
@@ -98,17 +114,17 @@
 2. 创建 `palette.json`：
    ```json
    {
-     "schemaVersion": 1,
      "fur": "#f4b16e",
      "edge": "#8a5223",
      "iris": "#58b970",
      "whisker": "#6e4623",
      "point": "#d97f36",
-     "tabby": true
+     "tabby": true,
+     "stripe": "#b55d19"
    }
    ```
-   - 设置 `"tabby": true` 可开启虎斑条纹绘制；
-   - 如需暹罗猫式的重点色面罩与深色耳爪，可配置 `"point"`；纯色猫可省略 `"point"` 与 `"tabby"`。
+   - 设置 `"tabby": true` 可开启虎斑条纹绘制，可通过 `"stripe"` 指定条纹颜色；
+   - 如需暹罗猫式的重点色面罩与深色耳爪，可配置 `"point"`；纯色猫可省略 `"point"`、`"tabby"` 与 `"stripe"`。
 3. 创建 `pet.manifest.json`：
    - `"rendererKind": "procedural-cat"`
    - `"assets": { "palette": "palette.json", "duelVoice": "/assets/duel.wav" }`
@@ -126,23 +142,23 @@
 REA-Clack 的世界画布固定为 `564 × 480`，虚拟键盘后方的角色标准落脚点为 `worldAnchor = (230, 335)`：
 
 - **`groundAnchor`**：填写角色源画布中脚底/底部正中接触桌面的像素坐标（例如 Bingo 为 `(512, 886)`，Pig 为 `(512, 872)`）。
-- **缩放控制（二选一）**：
-  - 精准固定倍率：填写 `assetToWorld`（如 Bingo 的 `0.285`）；
-  - 自适应高度：填写 `targetWorldHeight`（推荐 `260 ~ 280`，如 Pig 的 `270`），引擎会按角色源高度自动计算缩放比，确保不同画布尺寸的模型站上桌面后体格协调。
-- **`renderMargin`**：建议保持 `320`（源画布像素），避免手爪伸向最左侧鼠标位或拖拽甩动时在 offscreen 边界被裁切。
+- **缩放控制**：
+  - 精准固定倍率：填写 `assetToWorld`（如 Bingo 为 `0.285`；Pig 为 `0.31`，可使身高约 `220px` 且双爪精准落入 `PAW_REST`）；
+  - 高度推算兜底：若省略 `assetToWorld`，引擎将按 `targetWorldHeight / sourceSize.h` 自动换算。
+- **`renderMargin`**：建议保持 `320`（源画布像素），避免手爪伸向最左侧鼠标位或拖拽甩动时在离屏边界被裁切。
 - **`providesOwnShadow`**：若角色图集自带地面阴影图层（如 Bingo），设为 `true`；否则设为 `false`，由舞台统一绘制椭圆投影。
 
 ### 5.2 `pawIK` 与 `typingFallback`
 
-- **启用 `pawIK`**：适用于有独立 `Arm_L/R` 和 `Hand_L/R` 骨骼的角色（如 Bingo、Pig）。打字时左右手会主动追踪按下的虚拟键帽中心；移动鼠标时左/右爪会自动伸向虚拟鼠标或触控板位置。
-  - 注意配置 `maxReach`（推荐 `360` 左右）防止极远键位把手臂拉断。
+- **启用 `pawIK`**：适用于有独立 `Arm` 和 `Hand/Paw` 骨骼的角色（如 Bingo、Pig）。打字时左右手会主动追踪按下的虚拟键帽中心；移动鼠标时爪部会自动伸向虚拟鼠标或触控板位置。
+  - 注意在 `rig.json` 中配置 `pawIK.maxReach`（推荐 `360`）与 `stretchLimit`（推荐 `4.6`），防止极远键位把手臂拉断。
 - **关闭 `pawIK` + 配置 `typingFallback`**：若你的角色是 Q 版无长臂或单图立绘，可将 `capabilities.pawIK` 设为 `false`，并将 `interactions.typingFallback` 设为 `"bounce"`（轻弹）、`"nod"`（点头）、`"ear-twitch"`（抖耳）或 `"none"`，依然能获得清晰的打字伴随动画。
 
 ### 5.3 `hitZones` 点击反应与 `handover` 切换风格
 
 - **点击热区 `interactions.hitZones`**：
-  - 将头部、耳朵、鼻子、肚皮、爪子配置为不同椭圆/矩形热区，绑定不同 `motion`（如摸头顶 `"surprised"`、点爪子 `"wave"`、摸肚子 `"happy"`）。
-  - 坐标使用角色源画布像素空间，引擎会自动跟随缩放转换到窗口命中区（同时驱动透明窗口 macOS/Windows 鼠标穿透识别）。
+  - 将头部、耳朵、鼻子、肚皮、爪子配置为不同椭圆热区（绑定 `bone` + `offset` + `rx/ry` + `action`），如摸头顶 `"surprised"`、点爪子 `"wave"`、摸肚子 `"happy"`。
+  - 坐标默认处于资产空间（`"space": "asset"`），引擎会随骨骼实时变形并转换到窗口命中区（同时驱动透明窗口 macOS/Windows 鼠标穿透识别）。
 - **交接演出 `handover`**：
   - `"cat-duel"`（配合 `"duelGroup": "cat"`）：仅在两只同属 `"cat"` 阵营的程序化猫咪间触发原版“对峙抢座”演出与语音。
   - `"push-squish"` / `"hop-slide"`：任意两个角色（如 `Bingo ↔ Pig`、`Pig ↔ 黑猫`、自定义 `.reapet` ↔ 内置角色）切换时自动使用通用推挤/滑入交接演出，无需为新角色单独编写交接代码。

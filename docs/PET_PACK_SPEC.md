@@ -36,14 +36,14 @@
 |---|---|---|---|
 | `format` | `string` | 是 | 固定为 `"reapet-bundle/v1"` |
 | `exportedAt` | `string` | 是 | ISO-8601 UTC 时间戳，如 `2026-12-01T00:00:00.000Z` |
-| `manifest` | `PetManifestV1` | 是 | 角色清单对象（导入时同时以此对象为准，自动生成或校验 `pet.manifest.json`） |
+| `manifest` | `PetManifestV1` | 是 | 角色清单对象（导入时同时以此对象为准，自动写入或校验 `pet.manifest.json`） |
 | `files` | `Record<string, ReapetFileEntry>` | 是 | 资源相对路径到文件内容的映射表（键为 POSIX 相对路径） |
 
 ### 1.2 `ReapetFileEntry` 字段定义
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `encoding` | `"utf8" \| "base64"` | 文本 JSON/SVG 建议使用 `"utf8"`；PNG/WAV 等二进制资源必须使用 `"base64"`（不带 `data:...;base64,` 前缀） |
+| `encoding` | `"utf8" \| "base64"` | 文本 JSON/SVG 使用 `"utf8"`；PNG/WAV 等二进制资源必须使用 `"base64"`（不含 `data:...;base64,` 前缀） |
 | `mime` | `string` | MIME 类型，如 `application/json`、`image/png`、`image/svg+xml`、`audio/wav` |
 | `content` | `string` | 编码后的文件内容字符串 |
 
@@ -104,7 +104,7 @@
 | 单包文件总数 | **64 个文件** | 含清单引用资产与可选贴图/头像/行走帧 |
 | 单文件解码后体积 | **10 MiB**（`10 * 1024 * 1024` 字节） | 针对解码后的原始字节计算 |
 | 全包解码后总体积 | **25 MiB**（`25 * 1024 * 1024` 字节） | 所有文件解码后字节数总和上限 |
-| 必需文件完整性 | 强校验 | `manifest.assets` 中声明的所有文件及 `walkingFrames` 必须存在于 `files` 中 |
+| 必需文件完整性 | 强校验 | `manifest.assets` 中声明的所有必需文件与可选 `walkingFrames` 必须存在于 `files` 中，且均通过路径安全检查 |
 
 ---
 
@@ -132,19 +132,13 @@
     "sourceSize": { "w": 1024, "h": 1024 },
     "groundAnchor": { "x": 512, "y": 872 },
     "targetWorldHeight": 270,
+    "assetToWorld": 0.31,
     "worldAnchor": { "x": 230, "y": 335 },
     "renderMargin": 320,
     "providesOwnShadow": false
   },
   "capabilities": {
-    "pawIK": {
-      "enabled": true,
-      "leftArmBone": "Arm_L",
-      "leftHandBone": "Hand_L",
-      "rightArmBone": "Arm_R",
-      "rightHandBone": "Hand_R",
-      "maxReach": 360
-    },
+    "pawIK": true,
     "gazeTracking": true,
     "mouthMode": "discrete",
     "lipSync": true,
@@ -158,10 +152,10 @@
   },
   "interactions": {
     "hitZones": [
-      { "id": "head", "shape": "ellipse", "x": 512, "y": 340, "rx": 220, "ry": 170, "motion": "happy" },
-      { "id": "ear_l", "shape": "ellipse", "x": 340, "y": 210, "rx": 70, "ry": 75, "motion": "surprised" }
+      { "id": "head", "bone": "Head_Deformer", "offset": { "x": 0, "y": -200 }, "rx": 220, "ry": 170, "space": "asset", "action": "happy", "label": "头部" },
+      { "id": "ear_l", "bone": "Left_Ear_Deformer", "offset": { "x": 0, "y": -30 }, "rx": 70, "ry": 75, "space": "asset", "action": "surprised", "label": "左耳" }
     ],
-    "onDoubleClick": { "motion": "wave" },
+    "onDoubleClick": "wave",
     "typingFallback": "bounce",
     "pettingResponse": { "motion": "happy", "blushBoost": 0.45 }
   },
@@ -211,8 +205,8 @@ REA-Clack 的标准世界画布为 `564 × 480`，虚拟键盘与桌面的角色
 |---|---|---|
 | `sourceSize` | `{ w: number; h: number }` | 角色设计源画布尺寸，如 `{ w: 1024, h: 1024 }` 或 `{ w: 564, h: 480 }` |
 | `groundAnchor` | `{ x: number; y: number }` | 角色源画布中的底部接地参考点（px）。变换时此点将严格对齐到 `worldAnchor` |
-| `assetToWorld` | `number` | 显式缩放比（资产像素 → 世界像素），例如 Bingo 为 `0.285` |
-| `targetWorldHeight` | `number` | 期望角色在世界坐标系中的目标高度（当未指定 `assetToWorld` 时由引擎自动按有效身高/源高度换算，如 `270`） |
+| `assetToWorld` | `number` | 显式缩放比（资产像素 → 世界像素）。若存在则直接使用；例如 Bingo 为 `0.285`，Pig 为 `0.31` |
+| `targetWorldHeight` | `number` | 当未设置 `assetToWorld` 时，引擎通过 `targetWorldHeight / sourceSize.h` 计算缩放比 |
 | `worldAnchor` | `{ x: number; y: number }` | 世界落脚点，默认 `{ x: 230, y: 335 }` |
 | `renderMargin` | `number` | 源画布外扩留白边距（px），防止长爪伸展或拖拽果冻形变被裁切，默认 `320` |
 | `providesOwnShadow` | `boolean` | 为 `true` 时表示角色资产内已自带地面阴影（如 Bingo 的 `Shadow` 槽位），舞台不再叠加通用椭圆阴影；为 `false` 时由 `Renderer` 自动绘制统一桌面阴影 |
@@ -223,7 +217,7 @@ REA-Clack 的标准世界画布为 `564 × 480`，虚拟键盘与桌面的角色
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `pawIK` | `boolean \| PawIKConfig` | 是否支持双爪逆向动力学（敲击键盘 / 抓握鼠标）。对象形式可指定 `leftArmBone`、`leftHandBone`、`rightArmBone`、`rightHandBone`、`maxReach`、`stretchMode` 等 |
+| `pawIK` | `boolean` | 是否启用双爪逆向动力学（敲击键盘 / 抓握鼠标）。具体骨骼绑定配置见 `rig.json` 的 `pawIK` 字段 |
 | `gazeTracking` | `boolean` | 是否支持视线跟随（悬停与全局指针偏移） |
 | `mouthMode` | `"continuous" \| "discrete" \| "none"` | 嘴部驱动方式：连续形变（Bingo）、离散状态切换（Pig `ParamMouthState = 0\|1\|2`）或无嘴部驱动 |
 | `lipSync` | `boolean` | 是否支持 `setLipSync(openness, smile?)` 嘴型同步 |
@@ -237,30 +231,31 @@ REA-Clack 的标准世界画布为 `564 × 480`，虚拟键盘与桌面的角色
 
 ### 3.5 `interactions`（交互行为定义）
 
-- `hitZones`: 定义角色局部点击区域（资产坐标或归一化坐标）及其触发反应：
-  - `id`（或 `zone`）: 区域标识（如 `"cream"`、`"ear_l"`、`"nose"`、`"belly"`、`"paw_l"`、`"body"`）
-  - `shape`: `"ellipse"` 或 `"rect"`
-  - `x`, `y`, `rx`, `ry`（椭圆）或 `x`, `y`, `w`, `h`（矩形）
-  - `motion?`: 点击时触发的动作（如 `"surprised"`、`"wave"`、`"happy"`、`"bounce"`）
-  - `expression?`: 点击时可叠加的表情
-  - `impulse?`: 可选物理冲击 `{ sway?: number; squash?: number }`
-- `onDoubleClick?`: 双击默认动作（如 `{ "motion": "wave" }`）
-- `typingFallback`: `"bounce" | "nod" | "ear-twitch" | "none"` — 当角色未启用 `pawIK` 时，键鼠敲击触发的全局肢体律动回退方式
-- `pettingResponse?`: 当鼠标在角色身上快速来回抚摸（`pose.petting > 0.1`）时的反馈配置（如脸红增量、触发动作）
+- `hitZones`: `Array<{ id: string; bone?: string; offset?: { x: number; y: number }; rx: number; ry: number; space?: "asset" | "world"; action?: string; label?: string }>`
+  - `id`: 区域标识（如 `"cream"`、`"ear_l"`、`"nose"`、`"belly"`、`"paw_l"`、`"body"`）
+  - `bone?`: 跟随的骨骼名称（未指定时使用 `groundAnchor` 为参考原点）
+  - `offset?`: 相对 `bone`（或参考点）的偏移量 `{ x, y }`
+  - `rx`, `ry`: 椭圆半轴半径
+  - `space?`: `"asset"`（默认，按 `sourceSize` 像素经 `assetToWorld` 缩放至世界坐标）或 `"world"`（直接为世界坐标）
+  - `action?`: 点击时触发的动作名称（如 `"surprised"`、`"wave"`、`"happy"`、`"bounce"`）
+  - `label?`: 可选可读标签
+- `onDoubleClick?`: 双击触发的动作或配置（如 `"wave"`）
+- `typingFallback?`: `"bounce" | "nod" | "ear-twitch" | "none"` — 当角色未启用 `pawIK` 时，键鼠敲击触发的全局肢体律动回退方式
+- `pettingResponse?`: 当鼠标在角色身上快速来回抚摸（`pose.petting > 0.1`）时的反馈配置
 
 ### 3.6 `handover`（切换交接演出）
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `style` | `"cat-duel" \| "push-squish" \| "hop-slide"` | 交接演出风格：`cat-duel` 为双猫对峙；`push-squish` 为推走抢座；`hop-slide` 为轻跳滑入滑出 |
-| `duelGroup?` | `string` | 组标识。当切换前后两个角色均设置 `duelGroup === "cat"` 时，触发原版双猫对峙交接与 `DuelVoice`；否则使用通用 `PushHandover` / `drawWithTransform` |
+| `duelGroup?` | `string` | 组标识。当切换前后两个角色均设置 `duelGroup === "cat"` 时，触发原版双猫对峙交接与 `DuelVoice`；否则使用通用 `HandoverDirector`（`PushHandover` / `drawWithTransform`） |
 | `voiceAudio?` | `string` | 可选交接音效路径 |
 
 ---
 
 ## 4. 数据驱动骨骼网格 `rig.json`
 
-`rig.json` 兼容传统静态骨骼定义（`bones` + `slots`），并通过可选的**声明式驱动字段**实现“零代码扩展新角色”：
+`rig.json` 在标准静态骨骼网格（`bones` + `slots`）的基础上，提供一组**纯声明式扩展字段**，实现无需改代码的通用角色驱动：
 
 ```json
 {
@@ -268,99 +263,144 @@ REA-Clack 的标准世界画布为 `564 × 480`，虚拟键盘与桌面的角色
   "name": "MyPet",
   "sourceSize": { "w": 1024, "h": 1024 },
   "groundAnchor": { "x": 512, "y": 872 },
+  "pawIK": {
+    "leftArmBone": "Arm_Left",
+    "leftHandBone": "Paw_Left",
+    "rightArmBone": "Arm_Right",
+    "rightHandBone": "Paw_Right",
+    "maxReach": 360,
+    "stretchLimit": 4.6,
+    "handAimScale": 0.25
+  },
   "bones": [ ... ],
   "boneBindings": { ... },
+  "boneClamps": { ... },
   "physicsChains": [ ... ],
-  "signalMap": { ... },
+  "signalMap": [ ... ],
   "opacityRule": { ... },
   "morphRule": { ... },
   "slots": [ ... ]
 }
 ```
 
-### 4.1 `bones`（骨骼层级）
+> 若加载不含 `boneBindings` 等扩展字段的传统 `bingo.rig.json`，引擎会自动回退至内置兼容路径以保证旧资产包与单测兼容。
+
+### 4.1 `bones` 与 `pawIK`
 
 每个骨骼对象包含：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `name` | `string` | 骨骼唯一名称（`Root` 为根节点，`parent: null`） |
-| `parent` | `string \| null` | 父骨骼名称（父骨骼必须在数组中先于子骨骼出现，或由引擎拓扑排序） |
+| `parent` | `string \| null` | 父骨骼名称（父骨骼需先于子骨骼出现） |
 | `x`, `y` | `number` | 静止状态在 `sourceSize` 画布中的绝对像素坐标 |
 | `rotation` | `number` | 静止局部旋转角（弧度） |
 | `sx`, `sy` | `number` | 静止局部缩放 |
 
-### 4.2 `boneBindings`（参数 → 骨骼通道绑定）
-
-声明每个骨骼的 `dx`、`dy`、`drot`（角度或弧度按约定换算）、`sx`、`sy` 如何由运行时参数叠加驱动，避免在 TypeScript 中硬编码 `switch (bone.name)`。
-
-支持线性组合表达式列表或绑定映射，常见通道包括：
-- `dx` / `dy`：位移偏移（px）
-- `drotDeg` / `drot`：旋转增量（度数 / 弧度）
-- `sx` / `sy`：局部缩放乘法或加法增量
-- 支持从多个参数叠加（`{ param, scale, offset?, clamp?: [min, max], curve?: "linear" | "abs" | "pos" | "neg" | "volumeSquashX" }`）。
-
-例如，小猪右耳随呼吸与物理链摆动旋转、头部随 `ParamAngleX/Y/Z` 产生 2.5D 视差偏移：
-```json
-"Head": {
-  "dx": [{ "param": "ParamAngleX", "scale": 0.9 }],
-  "dy": [{ "param": "ParamAngleY", "scale": -0.7 }],
-  "drotDeg": [{ "param": "ParamAngleZ", "scale": 1.0 }]
-}
-```
-
-### 4.3 `physicsChains`（二阶阻尼弹簧/钟摆物理链）
-
-用于自动求解耳朵、卷尾、头顶奶油、手腕、身体果冻弹性等次级惯性运动：
+可选 `pawIK` 配置对象用于声明双爪 IK 接管目标骨骼：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `id` | `string` | 物理链 ID，如 `"ear_l"`、`"cream_r"`、`"tail"` |
-| `targetParam` | `string` | 输出叠加到的目标参数名（如 `"ParamEarL"`、`"CreamSwayR"`） |
-| `omega` | `number` | 固有角频率（决定回弹快慢，典型值 `8 ~ 15`） |
-| `zeta` | `number` | 阻尼比（决定晃动衰减，典型值 `0.2 ~ 0.45`） |
-| `clampAmp` | `number` | 最大输出幅值限制 |
-| `inputs` | `Array<{ param: string; weight: number; velocityWeight?: number }>` | 驱动源参数及其位置权重 / 速度导数惯性权重 |
-| `restFollow?` | `number` | 目标静息随动系数（如头歪向一侧时耳朵微弱跟倾） |
+| `leftArmBone` / `rightArmBone` | `string` | 左右前臂骨骼名（例如 `"Arm_L"` / `"Arm_Left"`） |
+| `leftHandBone` / `rightHandBone` | `string` | 左右手爪骨骼名（例如 `"Hand_L"` / `"Paw_Left"`） |
+| `maxReach` | `number` | 肩枢到目标点的最大伸展半径（资产像素，默认 `360`） |
+| `stretchLimit` | `number` | 手臂最大轴向拉伸倍数（默认 `4.6`） |
+| `handAimScale` | `number` | 手爪朝向目标方向微倾系数（默认 `0.25`） |
+
+### 4.2 `boneBindings` 与 `boneClamps`（参数 → 骨骼通道绑定）
+
+`boneBindings` 类型为 `Record<string, BoneBindingRule[]>`，键为骨骼名，值为规则数组，声明每个骨骼如何受运行时参数驱动：
+
+```ts
+interface BoneBindingRule {
+  param: string;
+  axis: "dx" | "dy" | "drot" | "sx" | "sy";
+  scale: number;
+  ref?: number;        // 计算前先减去参考基准值 (val - ref)
+  offset?: number;     // 缩放后再加上的常量偏移
+  abs?: boolean;       // 是否取绝对值
+  mode?:
+    | "add"            // 累加到通道（默认）
+    | "mul"            // 乘以通道（多用于 sx/sy）
+    | "set"            // 直接覆盖通道
+    | "positive"       // 仅保留 max(0, val)
+    | "inverse"        // 1 / max(clampMin, val)
+    | "oneMinusClamped"// 1 + (1 - min(1, val)) * scale
+    | "volumeSquashFromSy" // sy 计算后按 sx *= 1 / sqrt(max(clampMin ?? 0.55, sy)) 保体积
+    | "bounceShrink";  // mul = clamp(1 - max(0, val) * scale, clampMin ?? 0.6, clampMax ?? 1)
+  clampMin?: number;
+  clampMax?: number;
+  unit?: "deg" | "rad"; // drot 默认为 "deg"
+}
+```
+
+`boneClamps` 类型为 `Record<string, { sxMin?: number; sxMax?: number; syMin?: number; syMax?: number }>`，用于在求值后对指定骨骼的最终缩放范围做安全钳制。
+
+### 4.3 `physicsChains`（二阶阻尼弹簧物理链）
+
+`physicsChains` 为数组，用于求解耳朵、卷尾、奶油尖、手腕和果冻身体弹性：
+
+```ts
+interface PhysicsChainDef {
+  id: string;
+  param: string;              // 物理偏移输出叠加到的目标参数名
+  omega: number;              // 固有角频率（典型 8 ~ 15）
+  zeta: number;               // 阻尼比（典型 0.2 ~ 0.45）
+  clampAmp: number;           // 最大输出幅值
+  impulseScale?: number;      // 外部冲击（落地/戳击/打字）响应系数
+  impulseKind?: "sway" | "squash";
+  inputs: Array<{
+    param: string;            // 驱动输入参数
+    targetScale?: number;     // 平衡目标随动权重
+    forceScale?: number;      // 位置驱动外力权重
+    derivativeScale?: number; // 速度导数惯性权重
+    ref?: number;             // 输入参考基准值
+  }>;
+}
+```
 
 ### 4.4 `signalMap`（标准化信号 → 角色参数映射）
 
-将平台输出的标准化信号（见第 7 节）映射到当前角色的具体参数（无论角色使用 Bingo 参数体系还是 Live2D `Param*` 参数体系）：
+`signalMap` 为数组，将第 7 节列出的标准化信号映射为当前角色的具体参数：
 
-```json
-"signalMap": {
-  "gazeX": [{ "param": "ParamEyeBallX", "scale": 1.0 }, { "param": "ParamAngleX", "scale": 18 }],
-  "gazeY": [{ "param": "ParamEyeBallY", "scale": -1.0 }, { "param": "ParamAngleY", "scale": -12 }],
-  "breath": [{ "param": "ParamBreath", "scale": 0.45, "offset": 0.5 }],
-  "blink": [{ "param": "ParamEyeLOpen", "mode": "min", "scale": 1.0 }, { "param": "ParamEyeROpen", "mode": "min", "scale": 1.0 }],
-  "sleeping": [{ "param": "ParamMouthState", "whenTrue": 2 }, { "param": "ParamEyeLOpen", "whenTrue": 0 }, { "param": "ParamEyeROpen", "whenTrue": 0 }],
-  "typingActivity": [{ "param": "ParamMouthState", "threshold": 0.1, "whenTrue": 1 }],
-  "dragX": [{ "param": "ParamBodyOffsetX", "scale": 20 }],
-  "dragY": [{ "param": "ParamBodyOffsetY", "scale": -16 }]
+```ts
+interface SignalMapRule {
+  signal: string;             // NormalizedPetSignals 键名
+  param: string;              // 目标参数名（如 ParamAngleX 或 EyeLookX）
+  op?: "add" | "max" | "min" | "set" | "override";
+  scale: number;
+  offset?: number;
+  threshold?: number;         // 当信号 >= threshold 时才生效
+  clampMin?: number;
+  clampMax?: number;
+  whenNotHovering?: boolean;  // 仅在非指针悬停时生效（避免覆盖 lookAt）
+  whenNotDragging?: boolean;  // 仅在非拖拽时生效
+  whenActive?: boolean;       // 仅在角色未休眠且未暂停时生效
 }
 ```
 
 ### 4.5 `opacityRule`（部件显隐与交叉淡入规则）
 
-支持连续交叉淡入（如 Bingo 睁眼/闭眼/张嘴/闭嘴）与离散切换（如 Pig 睁眼图 vs 闭眼弧线图、无嘴/微笑/睡眠细线嘴）：
+`opacityRule` 类型为 `Record<string, OpacityRuleDef>`，键为 `slot.name`（或 `deformKind`）：
 
-- **区间/阈值型（适合离散状态与阈值切换）**：
-  - `param`: 监听参数名
-  - `min?` / `max?`: 参数落入 `[min, max]` 区间时可见（或通过 `range` / `ramp` 平滑过渡）
-  - `lt?` / `gte?`: 例如 Pig 眼睛在 `ParamEyeLOpen >= 0.22` 时显示睁眼层，`< 0.22` 时显示 `Eye_Left_Closed`
-  - `equals?` / `tolerance?`: 例如 Pig `Mouth` 在 `ParamMouthState ≈ 1`（`0.5 <= v < 1.5`）时显示，`Mouth_Sleeping` 在 `v >= 1.5` 时显示，`0` 时全部隐藏
-- **线性渐变型（适合连续淡入淡出）**：
-  - `{ param, inMin, inMax, outMin?, outMax? }`：将参数从 `[inMin, inMax]` 线性映射到不透明度 `[0, 1]`
+| `kind` | 使用字段 | 行为说明 |
+|---|---|---|
+| `"ramp"` | `param`, `min`, `max`, `outMin?`, `outMax?` | 将 `param` 从 `[min, max]` 线性映射到 `[outMin ?? 0, outMax ?? 1]`（支持递减渐变实现闭眼交叉淡入） |
+| `"range"` | `param`, `min`, `max`, `fadeIn?` | 带通区间 `[min, max)`：区间外返回 `0`；区间内若配置 `fadeIn > 0` 则在 `[min, min + fadeIn]` 淡入至 `1`，否则为 `1`（适合 Pig 离散微笑嘴 `ParamMouthState ∈ [0.5, 1.5)`） |
+| `"step"` | `param`, `threshold`, `above?`, `below?` | 阈值开关：`param >= threshold` 返回 `above ?? 1`，否则返回 `below ?? 0`（适合 Pig 睁眼 `>= 0.22` 与睡眠嘴 `>= 1.5`） |
+| `"state"` | `states`, `pulseFreq?`, `pulseBase?`, `pulseAmp?`, `signal?`, `signalThreshold?` | 当状态机处于 `states` 中任一状态（或可选兜底 `signal >= signalThreshold`）时显示，支持按 `pulseFreq` 呼吸脉冲闪烁（适合 `Typing_Effect`、`Sleep_Effect`、`Interaction_Effect`） |
 
 ### 4.6 `morphRule`（局部网格形变规则）
 
-在骨骼线性蒙皮（LBS）之前，对指定 `slot` 的网格顶点执行局部形变：
+`morphRule` 类型为 `Record<string, MorphRuleDef>`，键为 `slot.name`（或 `deformKind`），在骨骼线性蒙皮（LBS）前对网格顶点施加局部形变：
 
-- `kind: "bellyBulge"`：随呼吸在网格中心正弦膨大
-- `kind: "dragShear"`：拖拽时顶部随水平速度偏移、底部滞后下垂
-- `kind: "mouthOpen"`：按参数围绕嘴中心纵向张开、嘴角按微笑度上扬
-- `kind: "armStretch"`：配合多行细分网格（如 6 行 × 2 列）在肩枢到腕部之间沿轴向平滑拉长并抑制肩部撕裂
-- `kind: "eyeWiden"`：惊讶时对眼眶外缘轻微横向扩张
+| `kind` | 可选字段 | 效果说明 |
+|---|---|---|
+| `"bodyBreathShear"` | `breathParam`, `dragXParam`, `dragYParam` | 腹部呼吸正弦鼓肚 + 拖拽剪切惯性 |
+| `"mouthOpen"` | `openParam`, `smileParam`, `centerY` | 围绕 `centerY` 纵向张嘴并随微笑度抬升嘴角 |
+| `"mouthClosed"` | `smileParam` | 闭嘴状态下按微笑度弯曲嘴角弧度 |
+| `"eyeWiden"` | `openParam` | 大于 `1.05` 时横向轻微扩张眼眶 |
+| `"armStretch"` | `stretchParam`, `shoulderY`, `armBone`, `handBone`, `bendSign` | 沿手臂轴向做 S 曲线弹性拉长并保留肩部过渡 |
 
 ### 4.7 `slots`（渲染槽位与前后分层）
 
@@ -371,16 +411,33 @@ REA-Clack 的标准世界画布为 `564 × 480`，虚拟键盘与桌面的角色
 | `name` | `string` | 槽位名称，如 `"Head_Base"`、`"Arm_Left"` |
 | `frame` | `string` | 对应 `atlas.json` 中 `frames` 的键名 |
 | `bone` | `string` | 主绑定骨骼名称 |
-| `renderPass` | `"back" \| "front"` | **关键分层**：`"back"` 绘制在桌面虚拟键盘与鼠标**下方**（头部、躯干、耳、尾、后腿、表情）；`"front"` 绘制在键盘与鼠标**上方**（前臂、手爪），确保敲击键帽与握持鼠标时前爪自然覆盖在输入设备上 |
+| `renderPass` | `"back" \| "front"` | **关键分层**：`"back"` 绘制在桌面虚拟键盘与鼠标**下方**；`"front"` 绘制在键盘与鼠标**上方**（前臂、手爪），确保敲击键帽与握持鼠标时前爪自然覆盖在输入设备上 |
 | `maskSlot` | `string \| null` | 可选蒙版槽位（如瞳孔裁切到眼白区域 `Eye_L`） |
-| `deformKind` | `string` | 语义类型（如 `"body"`、`"eye"`、`"pupil"`、`"eyelid"`、`"arm"`、`"hand"` 等），供规则匹配与兼容回退 |
+| `deformKind` | `string` | 语义类型（如 `"body"`、`"eye"`、`"pupil"`、`"eyelid"`、`"arm"`、`"hand"` 等） |
 | `mesh` | `{ cols, rows, vertices, uvs, normalized, indices, weights }` | 三角网格顶点、图集 UV、局部归一化 `[0..1]` 坐标、三角形索引与骨骼权重 `[[boneName, weight], ...]` |
 
 ---
 
-## 5. `animations.json`（状态机、表情与动作）
+## 5. 图集 `atlas.json` 与动画 `animations.json`
 
-`animations.json` 定义角色参数边界、表情覆盖预设与状态关键帧曲线：
+### 5.1 `atlas.json`
+
+```json
+{
+  "image": "atlas.png",
+  "size": { "w": 2048, "h": 2048 },
+  "sourceSize": { "w": 1024, "h": 1024 },
+  "frames": {
+    "Head_Base": {
+      "atlasRect": { "x": 12, "y": 12, "w": 519, "h": 404 },
+      "sourceRect": { "x": 250, "y": 162, "w": 519, "h": 404 },
+      "uvRect": { "u0": 0.005859, "v0": 0.005859, "u1": 0.259277, "v1": 0.203125 }
+    }
+  }
+}
+```
+
+### 5.2 `animations.json`
 
 ```json
 {
@@ -392,8 +449,10 @@ REA-Clack 的标准世界画布为 `564 × 480`，虚拟键盘与桌面的角色
   },
   "expressions": {
     "normal": { "ParamMouthState": 0 },
-    "typing": { "ParamMouthState": 1, "ParamEyeBallY": -0.35 },
-    "sleeping": { "ParamMouthState": 2, "ParamEyeLOpen": 0, "ParamEyeROpen": 0 }
+    "typing": {
+      "ParamMouthState": { "value": 1, "blend": "overwrite" },
+      "ParamEyeBallY": { "value": -0.35, "blend": "add" }
+    }
   },
   "states": {
     "idle": {
@@ -404,22 +463,18 @@ REA-Clack 的标准世界画布为 `564 × 480`，虚拟键盘与桌面的角色
       "tracks": {
         "ParamBreath": [{ "t": 0, "v": 0.2 }, { "t": 1.5, "v": 0.85 }, { "t": 3.0, "v": 0.2 }]
       }
-    },
-    "wave": {
-      "loop": false,
-      "duration": 1.6,
-      "nextState": "idle",
-      "transitionSec": 0.16,
-      "base": { "ParamArmRAngle": 45 },
-      "tracks": { ... }
     }
+  },
+  "motions": {
+    "wave": { "state": "wave", "durationSec": 1.6, "physicsKick": { "sway": 45, "squash": 0.15 } }
   }
 }
 ```
 
 - `parameters`: 列出所有合法参数及其 `[min, max, default]` 范围。
-- `expressions`: 表情名到目标参数覆盖值（支持数值直接覆盖，或在转换器中将 Cubism `.exp3.json` 的 `Overwrite` / `Add` 提前展平）。
-- `states`: 状态名到动画片段（`loop`、`duration`、`nextState`、过渡时间 `transitionSec`、基础参数 `base`、关键帧序列 `tracks`）。一次性状态（如 `wave`、`surprised`、`landing`）设置 `loop: false` 与 `nextState: "idle"`。
+- `expressions`: 表情名到目标参数覆盖值，支持纯数字或 `{ value, blend?: "overwrite" | "add" | "multiply" }`。
+- `states`: 状态名到动画片段（`loop`、`duration`、`nextState`、`transitionSec`、`base`、`tracks`）。
+- `motions`: 可选动作别名映射，可将 `playMotion(name)` 映射到指定状态并附带 `physicsKick` 物理冲击。
 
 ---
 
@@ -429,7 +484,6 @@ REA-Clack 的标准世界画布为 `564 × 480`，虚拟键盘与桌面的角色
 
 ```json
 {
-  "schemaVersion": 1,
   "fur": "#eee2cf",
   "edge": "#6c594a",
   "iris": "#69d1ff",
@@ -446,34 +500,39 @@ REA-Clack 的标准世界画布为 `564 × 480`，虚拟键盘与桌面的角色
 | `iris` | `string` | 是 | 虹膜（眼睛）颜色 |
 | `whisker` | `string` | 是 | 胡须与嘴部线条颜色 |
 | `point` | `string` | 否 | 重点色（如暹罗猫面罩、耳尖、爪端深色 `#3d2c22`） |
-| `tabby` | `boolean` | 否 | 是否绘制虎斑条纹（如黄棕虎斑猫） |
+| `tabby` | `boolean` | 否 | 是否绘制虎斑条纹 |
+| `stripe` | `string` | 否 | 可选自定义虎斑条纹颜色（启用 `tabby: true` 时生效） |
 
 ---
 
 ## 7. 内置标准化信号列表（`NormalizedPetSignals`）
 
-引擎每一帧通过 `SignalNormalizer`（`poseToNormalizedSignals(pose, pointerCtx)`）将平台底层键鼠输入、窗口交互和姿态物理汇总为与具体角色无关的标准化信号：
+引擎每一帧通过 `SignalNormalizer`（`poseToNormalizedSignals(pose, pointerCtx)`）将底层键鼠输入、窗口交互和姿态物理汇总为与具体角色无关的标准化信号（共 23 项）：
 
-| 信号名 | 值域 | 来源与语义说明 |
+| 信号名 | 值域 / 类型 | 来源与语义说明 |
 |---|---|---|
 | `gazeX` | `[-1, 1]` | 视线水平目标：悬停指向优先级高于桌面鼠标全局跟随 |
 | `gazeY` | `[-1, 1]` | 视线垂直目标：向下看键盘时呈正向偏移 |
 | `headYaw` | `[-1, 1]` | 头部水平转角信号（由 `pose.headYaw` 归一化） |
 | `headPitch` | `[-1, 1]` | 头部俯仰信号（由 `pose.headPitch` 归一化） |
-| `breath` | `[-1, 1]` 或 `[0, 1]` | 呼吸周期波形信号 |
-| `blink` | `[0, 1]` | 眨眼闭合驱动（`0` 为睁眼或 `1` 为闭眼，依 `closed` / `blink` 约定平滑过渡） |
-| `sleeping` | `0 \| 1`（boolean） | 是否处于空闲入睡状态（`pose.sleeping`） |
-| `privacy` | `0 \| 1`（boolean） | 是否处于密码框/安全输入隐私保护状态（`pose.privacy`） |
-| `paused` | `0 \| 1`（boolean） | 是否处于暂停监听状态（`pose.paused`） |
+| `breath` | `[-1, 1]` | 呼吸周期波形信号 |
+| `blink` | `[0, 1]` | 眨眼闭合驱动（`0` 为睁眼、`1` 为闭眼，对应 `pose.closed`） |
+| `sleeping` | `0 \| 1` | 是否处于空闲入睡状态（`pose.sleeping`） |
+| `privacy` | `0 \| 1` | 是否处于密码框/安全输入隐私保护状态（`pose.privacy`） |
+| `paused` | `0 \| 1` | 是否处于暂停监听状态（`pose.paused`） |
 | `petting` | `[0, 1]` | 指针快速来回抚摸强度（`pose.petting`） |
-| `typingActivity` | `[0, 1]` | 键盘活跃度（综合 `keyboardReady`、当前按住键数与匿名打字状态） |
-| `typingPulse` | `[0, 1]` | 单次敲击瞬时脉冲（触发身体微弹、头顶物理微震或无 IK 角色敲击律动） |
-| `mouseReach` | `[0, 1]` | 右手/左手握持鼠标的伸手权重（`pose.mouseReach`） |
+| `typingActivity` | `[0, 1]` | 键盘活跃度（综合 `keyboardReady`、按住键数与匿名打字状态） |
+| `typingPulse` | `[0, 1]` | 单次敲击瞬时脉冲（触发身体微弹或无 IK 角色敲击律动） |
+| `typingLeanX` | `[-1, 1]` | 打字时随按键盘左右区产生的躯干倾角偏移 |
+| `mouseReach` | `[0, 1]` | 爪部握持鼠标的伸手权重（`pose.mouseReach`） |
 | `dragX` | `[-1, 1]` | 窗口/角色拖拽时的水平惯性归一化速度 |
 | `dragY` | `[-1, 1]` | 窗口/角色拖拽时的垂直惯性归一化速度 |
-| `mouthOpen` | `[0, 1]` | TTS / LipSync 或语音交互驱动的张嘴强度 |
-| `hovering` | `boolean` | 鼠标是否正悬停在角色画布上 |
-| `dragging` | `boolean` | 是否正在进行角色拖拽 |
-| `time` | `number` | 累计运行时间（秒） |
+| `mouthOpen` | `[0, 1]` | TTS / LipSync 驱动的张嘴强度 |
+| `mouthSmile` | `[-1, 1]` | TTS / LipSync 或交互驱动的微笑度 |
+| `tail` | `[-1, 1]` | 尾巴摆动基础信号（由 `pose.tail` 归一化） |
+| `earLeft` | `[-1, 1]` | 左耳抽动基础信号（由 `pose.earLeft` 归一化） |
+| `earRight` | `[-1, 1]` | 右耳抽动基础信号（由 `pose.earRight` 归一化） |
+| `hover` | `0 \| 1` | 鼠标是否正悬停在角色画布上 |
+| `dragging` | `0 \| 1` | 是否正在进行角色拖拽 |
 
 > **设计原则**：新角色作者只需在 `rig.json` 的 `signalMap` 中引用这些标准化信号，即可自动获得键盘响应、鼠标跟随、悬停、入睡、隐私保护、抚摸脸红和拖拽弹性，无需修改任何 TypeScript 引擎代码。
