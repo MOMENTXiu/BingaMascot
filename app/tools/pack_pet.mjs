@@ -317,6 +317,23 @@ function validateAssetJsonStructure(field, relPath, parsed, errors) {
           !Array.isArray(s.mesh.weights)
         ) {
           errors.push(`rig (${relPath}) slots[${idx}] must have name, frame, bone, and mesh arrays`);
+          return;
+        }
+        const invalidWeight = s.mesh.weights.some(
+          (vWeights) =>
+            !Array.isArray(vWeights) ||
+            vWeights.some(
+              (pair) =>
+                !Array.isArray(pair) ||
+                pair.length !== 2 ||
+                typeof pair[0] !== "string" ||
+                pair[0].trim().length === 0 ||
+                typeof pair[1] !== "number" ||
+                !Number.isFinite(pair[1]),
+            ),
+        );
+        if (invalidWeight) {
+          errors.push(`rig (${relPath}) slots[${idx}].mesh.weights must contain [boneName, weight] pairs`);
         }
       });
     }
@@ -523,7 +540,7 @@ export function validateReapetBundle(bundle, sourceLabel = "<bundle>") {
 
   const manifestBytes =
     bundle.manifest && typeof bundle.manifest === "object"
-      ? Buffer.byteLength(JSON.stringify(bundle.manifest, null, 2) + "\n", "utf8")
+      ? Buffer.byteLength(JSON.stringify(bundle.manifest), "utf8")
       : 0;
   if (manifestBytes > MAX_FILE_BYTES) {
     errors.push(`Serialized pet.manifest.json exceeds max 10 MiB (${manifestBytes} bytes)`);
@@ -766,7 +783,7 @@ export function unpackPet(inPath, outDir) {
     fileWrites.push({ relPath, dest, buf });
   }
 
-  fs.writeFileSync(manifestDest, JSON.stringify(bundle.manifest, null, 2) + "\n", "utf8");
+  fs.writeFileSync(manifestDest, JSON.stringify(bundle.manifest), "utf8");
 
   for (const { relPath, dest, buf } of fileWrites) {
     fs.mkdirSync(path.dirname(dest), { recursive: true });
