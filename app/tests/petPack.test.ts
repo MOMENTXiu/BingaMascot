@@ -2241,4 +2241,240 @@ describe("Codex 审查回归测试", () => {
       cleanup();
     }
   });
+
+  it("Round 6 回归: localStorage 与 IndexedDB 持久化保留同等时间戳 LWW/墓碑并发顺序（重载后一致），且拦截越界 stageAlignment 与 mesh.normalized", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    const prevBroadcast = (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+    const prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const prevIndexedDbDesc = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+    const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(1_700_000_123_000);
+
+    try {
+      const pigBase = await buildBuiltinReapetBundle("pig");
+      const catBase = await buildBuiltinReapetBundle("black");
+      const rigData = JSON.parse(pigBase.files["rig.json"]!.content) as Record<string, unknown>;
+      const slots = (rigData.slots as Array<Record<string, unknown>>).slice();
+      const firstSlot = { ...slots[0]! };
+      const origMesh = firstSlot.mesh as Record<string, unknown>;
+      const origNorm = origMesh.normalized as number[];
+
+      // 1. Out-of-range stageAlignment (targetWorldHeight: 1e20) & mesh.normalized (1e308, 1.5) rejected
+      expect(
+        validateReapetBundle({
+          ...catBase,
+          manifest: {
+            ...catBase.manifest,
+            id: "huge_align_cat",
+            stageAlignment: {
+              ...catBase.manifest.stageAlignment,
+              targetWorldHeight: 1e20,
+            },
+          },
+        }).ok,
+      ).toBe(false);
+
+      for (const badVal of [1e308, 1.5, -0.1]) {
+        slots[0] = {
+          ...firstSlot,
+          mesh: { ...origMesh, normalized: [badVal, ...origNorm.slice(1)] },
+        };
+        expect(
+          validateReapetBundle({
+            ...pigBase,
+            manifest: { ...pigBase.manifest, id: "bad_norm_range_pig" },
+            files: {
+              ...pigBase.files,
+              "rig.json": {
+                encoding: "utf8",
+                mime: "application/json",
+                content: JSON.stringify({ ...rigData, slots }),
+              },
+            },
+          }).ok,
+        ).toBe(false);
+      }
+
+      // 2. Shared BroadcastChannel + in-memory localStorage mock: equal-timestamp concurrent updates & delete+import survive fresh reopen
+      const channels = new Map<string, Set<MockBroadcastChannel>>();
+      class MockBroadcastChannel {
+        onmessage: ((ev: MessageEvent) => void) | null = null;
+        constructor(private readonly name: string) {
+          let set = channels.get(name);
+          if (!set) {
+            set = new Set();
+            channels.set(name, set);
+          }
+          set.add(this);
+        }
+        postMessage(data: unknown): void {
+          for (const peer of channels.get(this.name) ?? []) {
+            if (peer !== this) peer.onmessage?.({ data } as MessageEvent);
+          }
+        }
+        close(): void {
+          channels.get(this.name)?.delete(this);
+        }
+      }
+      (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = MockBroadcastChannel;
+
+      const lsBacking = new Map<string, string>();
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          getItem: (k: string) => lsBacking.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            lsBacking.set(k, v);
+          },
+          removeItem: (k: string) => {
+            lsBacking.delete(k);
+          },
+        },
+      });
+
+      const lsKey = "round6-ls-reopen";
+      const lsPage1 = new PreviewPetPackAdapter("/assets/pets", lsKey);
+      const lsPage2 = new PreviewPetPackAdapter("/assets/pets", lsKey);
+      await Promise.all([
+        lsPage1.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "ls_tie", name: "LS One" } }),
+        lsPage2.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "ls_tie", name: "LS Two" } }),
+      ]);
+      const expectedAfterUpsert = (await lsPage1.listPacks()).map((p) => p.name);
+      expect(expectedAfterUpsert).toEqual((await lsPage2.listPacks()).map((p) => p.name));
+      lsPage1.dispose();
+      lsPage2.dispose();
+      channels.clear();
+
+      // Reopen fresh adapter (no live peers) against persisted localStorage
+      const lsReopened = new PreviewPetPackAdapter("/assets/pets", lsKey);
+      expect((await lsReopened.listPacks()).map((p) => p.name)).toEqual(expectedAfterUpsert);
+      lsReopened.dispose();
+
+      // Equal-timestamp delete + import survives reopen in localStorage
+      const lsKey2 = "round6-ls-del-reopen";
+      const lsDel1 = new PreviewPetPackAdapter("/assets/pets", lsKey2);
+      const lsDel2 = new PreviewPetPackAdapter("/assets/pets", lsKey2);
+      await lsDel1.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "ls_del", name: "Init" } });
+      await new Promise((r) => setTimeout(r, 10));
+      await Promise.all([
+        lsDel1.deletePack("ls_del"),
+        lsDel2.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "ls_del", name: "Reimport" } }),
+      ]);
+      const expectedAfterDel = (await lsDel1.listPacks()).map((p) => ({ id: p.id, name: p.name }));
+      expect(expectedAfterDel).toEqual((await lsDel2.listPacks()).map((p) => ({ id: p.id, name: p.name })));
+      lsDel1.dispose();
+      lsDel2.dispose();
+      channels.clear();
+
+      const lsReopened2 = new PreviewPetPackAdapter("/assets/pets", lsKey2);
+      expect((await lsReopened2.listPacks()).map((p) => ({ id: p.id, name: p.name }))).toEqual(expectedAfterDel);
+      lsReopened2.dispose();
+
+      // 3. Mock IndexedDB persistence: equal-timestamp concurrent updates & delete+import survive fresh reopen
+      const idbRows = new Map<string, unknown>();
+      const makeMockIdbRequest = <T,>(run: () => T) => {
+        const req: { result?: T; error?: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null } = {
+          onsuccess: null,
+          onerror: null,
+        };
+        queueMicrotask(() => {
+          try {
+            req.result = run();
+            req.onsuccess?.();
+          } catch (err) {
+            req.error = err;
+            req.onerror?.();
+          }
+        });
+        return req;
+      };
+      const mockDb = {
+        objectStoreNames: { contains: () => true },
+        createObjectStore: () => {},
+        transaction: () => {
+          const tx: { oncomplete: (() => void) | null; onerror: (() => void) | null; error?: unknown; objectStore: () => unknown } = {
+            oncomplete: null,
+            onerror: null,
+            objectStore: () => ({
+              get: (id: string) => makeMockIdbRequest(() => idbRows.get(id)),
+              getAll: () => makeMockIdbRequest(() => Array.from(idbRows.values())),
+              put: (val: { id: string }) =>
+                makeMockIdbRequest(() => {
+                  idbRows.set(val.id, val);
+                  queueMicrotask(() => tx.oncomplete?.());
+                  return val.id;
+                }),
+              delete: (id: string) =>
+                makeMockIdbRequest(() => {
+                  idbRows.delete(id);
+                  queueMicrotask(() => tx.oncomplete?.());
+                }),
+            }),
+          };
+          return tx;
+        },
+      };
+      Object.defineProperty(globalThis, "indexedDB", {
+        configurable: true,
+        value: {
+          open: () => {
+            const req: { result: unknown; onupgradeneeded: (() => void) | null; onsuccess: (() => void) | null; onerror: (() => void) | null } = {
+              result: mockDb,
+              onupgradeneeded: null,
+              onsuccess: null,
+              onerror: null,
+            };
+            queueMicrotask(() => {
+              req.onupgradeneeded?.();
+              req.onsuccess?.();
+            });
+            return req;
+          },
+        },
+      });
+
+      const idbPage1 = new PreviewPetPackAdapter("/assets/pets", "round6-idb-p1");
+      const idbPage2 = new PreviewPetPackAdapter("/assets/pets", "round6-idb-p2");
+      await Promise.all([
+        idbPage1.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "idb_tie", name: "IDB A" } }),
+        idbPage2.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "idb_tie", name: "IDB B" } }),
+      ]);
+      await new Promise((r) => setTimeout(r, 15));
+      const idbExpected1 = (await idbPage1.listPacks()).map((p) => p.name);
+      expect(idbExpected1).toEqual((await idbPage2.listPacks()).map((p) => p.name));
+
+      await Promise.all([
+        idbPage1.deletePack("idb_tie"),
+        idbPage2.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "idb_tie", name: "IDB Reimport" } }),
+      ]);
+      await new Promise((r) => setTimeout(r, 15));
+      const idbExpected2 = (await idbPage1.listPacks()).map((p) => ({ id: p.id, name: p.name }));
+      expect(idbExpected2).toEqual((await idbPage2.listPacks()).map((p) => ({ id: p.id, name: p.name })));
+      idbPage1.dispose();
+      idbPage2.dispose();
+      channels.clear();
+
+      // Reopen fresh adapter with clean in-memory storageKey reading from IndexedDB
+      const idbReopened = new PreviewPetPackAdapter("/assets/pets", "round6-idb-reopened");
+      expect((await idbReopened.listPacks()).map((p) => ({ id: p.id, name: p.name }))).toEqual(idbExpected2);
+      idbReopened.dispose();
+    } finally {
+      dateNowSpy.mockRestore();
+      if (prevIndexedDbDesc) {
+        Object.defineProperty(globalThis, "indexedDB", prevIndexedDbDesc);
+      } else {
+        delete (globalThis as unknown as { indexedDB?: unknown }).indexedDB;
+      }
+      if (prevLocalStorageDesc) {
+        Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
+      } else {
+        delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+      }
+      if (prevBroadcast === undefined) {
+        delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      } else {
+        (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = prevBroadcast;
+      }
+      cleanup();
+    }
+  });
 });
