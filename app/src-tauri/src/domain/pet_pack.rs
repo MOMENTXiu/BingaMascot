@@ -20,6 +20,136 @@ pub(crate) const BUILTIN_BREEDS: &[(&str, &str)] = &[
     ("siamese", "暹罗猫"),
 ];
 
+/// 按 ECMA-262 `Number::toString` 规则格式化有限 `f64`，与 JS `JSON.stringify` 逐字节一致（含 `0.000001`、`1e-7`、`1e20`、`1e+21` 等）。
+pub(crate) fn format_ecmascript_f64(val: f64) -> String {
+    if !val.is_finite() {
+        return "null".into();
+    }
+    if val == 0.0 {
+        return "0".into();
+    }
+
+    let negative = val.is_sign_negative();
+    let abs_val = val.abs();
+    let raw = serde_json::to_string(&abs_val).unwrap_or_else(|_| abs_val.to_string());
+
+    let (mantissa, exp_offset) = match raw.find(['e', 'E']) {
+        Some(idx) => {
+            let exp: i32 = raw[idx + 1..].parse().unwrap_or(0);
+            (&raw[..idx], exp)
+        }
+        None => (raw.as_str(), 0),
+    };
+
+    let (int_part, frac_part) = match mantissa.find('.') {
+        Some(dot) => (&mantissa[..dot], &mantissa[dot + 1..]),
+        None => (mantissa, ""),
+    };
+
+    let combined = format!("{int_part}{frac_part}");
+    let lead_zeros = combined.bytes().take_while(|&b| b == b'0').count();
+    let trimmed = combined[lead_zeros..].trim_end_matches('0');
+    if trimmed.is_empty() {
+        return "0".into();
+    }
+
+    let k = trimmed.len() as i32;
+    let n = (int_part.len() as i32) - (lead_zeros as i32) + exp_offset;
+
+    let mut out = String::with_capacity(trimmed.len() + 12);
+    if negative {
+        out.push('-');
+    }
+
+    if k <= n && n <= 21 {
+        out.push_str(trimmed);
+        for _ in 0..(n - k) {
+            out.push('0');
+        }
+    } else if 0 < n && n <= 21 {
+        let split = n as usize;
+        out.push_str(&trimmed[..split]);
+        out.push('.');
+        out.push_str(&trimmed[split..]);
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-n) {
+            out.push('0');
+        }
+        out.push_str(trimmed);
+    } else {
+        if let Some(first) = trimmed.chars().next() {
+            out.push(first);
+        }
+        let rest = &trimmed[1..];
+        if !rest.is_empty() {
+            out.push('.');
+            out.push_str(rest);
+        }
+        out.push('e');
+        let exp = n - 1;
+        if exp >= 0 {
+            out.push('+');
+        }
+        out.push_str(&exp.to_string());
+    }
+
+    out
+}
+
+fn to_js_json_bytes(val: &serde_json::Value) -> Result<Vec<u8>, AppError> {
+    let mut out = Vec::with_capacity(512);
+    write_js_json(val, &mut out)?;
+    Ok(out)
+}
+
+fn write_js_json(val: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), AppError> {
+    match val {
+        serde_json::Value::Null => out.extend_from_slice(b"null"),
+        serde_json::Value::Bool(true) => out.extend_from_slice(b"true"),
+        serde_json::Value::Bool(false) => out.extend_from_slice(b"false"),
+        serde_json::Value::Number(num) => {
+            if let Some(i) = num.as_i64() {
+                out.extend_from_slice(i.to_string().as_bytes());
+            } else if let Some(u) = num.as_u64() {
+                out.extend_from_slice(u.to_string().as_bytes());
+            } else if let Some(f) = num.as_f64() {
+                out.extend_from_slice(format_ecmascript_f64(f).as_bytes());
+            } else {
+                out.extend_from_slice(num.to_string().as_bytes());
+            }
+        }
+        serde_json::Value::String(s) => {
+            serde_json::to_writer(&mut *out, s)
+                .map_err(|e| AppError::Validation(format!("序列化字符串失败: {e}")))?;
+        }
+        serde_json::Value::Array(arr) => {
+            out.push(b'[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_js_json(item, out)?;
+            }
+            out.push(b']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push(b'{');
+            for (idx, (k, v)) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                serde_json::to_writer(&mut *out, k)
+                    .map_err(|e| AppError::Validation(format!("序列化键名失败: {e}")))?;
+                out.push(b':');
+                write_js_json(v, out)?;
+            }
+            out.push(b'}');
+        }
+    }
+    Ok(())
+}
+
 fn serialize_js_f64<S>(val: &f64, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
@@ -432,8 +562,11 @@ pub(crate) fn validate_reapet_bundle(
         )));
     }
 
-    let manifest_bytes = serde_json::to_vec(manifest)
+    let raw_manifest_bytes = serde_json::to_vec(manifest)
         .map_err(|e| AppError::Validation(format!("序列化清单失败: {e}")))?;
+    let manifest_val: serde_json::Value = serde_json::from_slice(&raw_manifest_bytes)
+        .map_err(|e| AppError::Validation(format!("解析规范化清单失败: {e}")))?;
+    let manifest_bytes = to_js_json_bytes(&manifest_val)?;
     if manifest_bytes.len() > MAX_PACK_FILE_BYTES {
         return Err(AppError::Validation(format!(
             "清单 {PET_MANIFEST_FILENAME} 超出单文件 10 MiB 上限"
@@ -1402,6 +1535,45 @@ mod tests {
         // i128 1e20 格式化与 JS Number.toString() 一致（无 `.0`）
         let pt_1e20 = PointSummary { x: 1e20, y: -0.0 };
         assert_eq!(serde_json::to_string(&pt_1e20).unwrap(), r#"{"x":100000000000000000000,"y":0}"#);
+
+        // ECMA-262 Number::toString 逐字节格式一致性测试（0.000001 / 1e-7 / 1024 / 1e20 / 1e+21）
+        assert_eq!(format_ecmascript_f64(0.000001), "0.000001");
+        assert_eq!(format_ecmascript_f64(0.0000001), "1e-7");
+        assert_eq!(format_ecmascript_f64(1024.0), "1024");
+        assert_eq!(format_ecmascript_f64(1e20), "100000000000000000000");
+        assert_eq!(format_ecmascript_f64(1e21), "1e+21");
+        assert_eq!(format_ecmascript_f64(-0.000001), "-0.000001");
+
+        // groundAnchor.x = 0.000001 必须按 "0.000001" (8B) 而非 "1e-6" (4B) 计入配额，因此 10,485,764B 固件必须被拒绝
+        let mut frac_manifest = sample_mesh_bundle("custom-frac-quota");
+        frac_manifest.manifest.stage_alignment.ground_anchor.x = 0.000001;
+        frac_manifest
+            .manifest
+            .extra
+            .insert("extraPad".into(), serde_json::json!(""));
+        let raw_empty = serde_json::to_vec(&frac_manifest.manifest).unwrap();
+        let val_empty: serde_json::Value = serde_json::from_slice(&raw_empty).unwrap();
+        let js_empty = to_js_json_bytes(&val_empty).unwrap();
+        let js_str = std::str::from_utf8(&js_empty).unwrap();
+        assert!(js_str.contains(r#""x":0.000001"#));
+        assert!(!js_str.contains("1e-6"));
+
+        let exact_pad = MAX_PACK_FILE_BYTES - js_empty.len();
+        frac_manifest
+            .manifest
+            .extra
+            .insert("extraPad".into(), serde_json::json!("a".repeat(exact_pad)));
+        assert!(validate_reapet_bundle(&frac_manifest).is_ok());
+
+        let mut over_4_bytes = frac_manifest;
+        over_4_bytes
+            .manifest
+            .extra
+            .insert("extraPad".into(), serde_json::json!("a".repeat(exact_pad + 4)));
+        let raw_over = serde_json::to_vec(&over_4_bytes.manifest).unwrap();
+        let val_over: serde_json::Value = serde_json::from_slice(&raw_over).unwrap();
+        assert_eq!(to_js_json_bytes(&val_over).unwrap().len(), 10_485_764);
+        assert!(validate_reapet_bundle(&over_4_bytes).is_err());
     }
 
     #[test]
