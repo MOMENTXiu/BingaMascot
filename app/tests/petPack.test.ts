@@ -9,7 +9,7 @@ import { CharacterStage } from "../src/abilities/character/characterStage";
 import { HandoverDirector, computeGenericPushFrame } from "../src/abilities/pet/handoverDirector";
 import type { GenericMeshRenderer } from "../src/abilities/pet/meshRenderer";
 import { MeshRigActor } from "../src/abilities/pet/meshRigActor";
-import { evaluateGenericSkeletonAndMeshes, poseToGenericPawIK } from "../src/abilities/pet/meshSkeleton";
+import { evaluateGenericSkeletonAndMeshes, poseToGenericPawIK, assetToWorldGeneric } from "../src/abilities/pet/meshSkeleton";
 import type { GenericAnimationsData, GenericAtlasData, GenericRigData, WalkingMetaData } from "../src/abilities/pet/meshTypes";
 import {
   decodeBase64ToBytes,
@@ -29,6 +29,7 @@ import {
   BUILTIN_PET_IDS,
   MAX_BUNDLE_FILES,
   MAX_BUNDLE_FILE_BYTES,
+  MAX_RELATIVE_PATH_LENGTH,
   isSafeRelativePath,
   isValidPetId,
   type PetManifestV1,
@@ -163,6 +164,16 @@ function installPublicPetsFetchAndImageStub(): () => void {
 
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const raw = typeof input === "string" ? input : input.toString();
+    if (raw.startsWith("data:")) {
+      const comma = raw.indexOf(",");
+      if (comma === -1) return new Response("Bad Data URL", { status: 400 });
+      const meta = raw.slice(5, comma);
+      const body = raw.slice(comma + 1);
+      if (meta.endsWith(";base64")) {
+        return new Response(new Uint8Array(decodeBase64ToBytes(body)).buffer, { status: 200 });
+      }
+      return new Response(decodeURIComponent(body), { status: 200 });
+    }
     const petsPrefix = "/assets/pets/";
     const bingoPrefix = "/assets/bingo/";
     let baseDir = PETS_ROOT;
@@ -922,6 +933,309 @@ describe("HandoverDirector 跨宠物交接与 PetSessionActivity 能力路由", 
       activity.dispose();
     } finally {
       adapter.dispose();
+      cleanup();
+    }
+  });
+});
+
+describe("Codex 审查回归测试", () => {
+  it("Pig 鼠标伸爪可精准触达左边界 (73, 361) 目标 (75, 355)", () => {
+    const manifest = loadPetJson<PetManifestV1>("pig", "pet.manifest.json");
+    const rig = loadPetJson<GenericRigData>("pig", "rig.json");
+    const atlas = loadPetJson<GenericAtlasData>("pig", "atlas.json");
+    const animations = loadPetJson<GenericAnimationsData>("pig", "animations.json");
+    const { renderer } = createMockMeshRenderer();
+    const actor = new MeshRigActor({ manifest, renderer });
+    actor.applyAssets({ rig, atlas, animations, image: createFakeImage() });
+
+    const mousePose = createTestPose({
+      mouseReach: 1,
+      mouse: { x: 73, y: 361 },
+    });
+    const skel = evaluateGenericSkeletonAndMeshes(rig, actor.getParameters(), {
+      ik: poseToGenericPawIK(mousePose),
+      align: actor.getAlignment(),
+    });
+    const pawAsset = skel.bonePositions.get("Paw_Left")!;
+    const pawWorld = assetToWorldGeneric(pawAsset.x, pawAsset.y, actor.getAlignment());
+    expect(Math.hypot(pawWorld.x - 75, pawWorld.y - 355)).toBeLessThan(2);
+
+    actor.dispose();
+  });
+
+  it("严格校验拦截缺少 interactions/handover、损坏 JSON 结构、超长路径及 64 文件配额边界", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    try {
+      const catBase = await buildBuiltinReapetBundle("black");
+      const pigBase = await buildBuiltinReapetBundle("pig");
+
+      // 1. 缺少 interactions 或 handover 被拒绝
+      const noInteractions = {
+        ...catBase,
+        manifest: { ...catBase.manifest, id: "no_inter" },
+      } as unknown as Record<string, unknown>;
+      noInteractions.manifest = { ...(noInteractions.manifest as Record<string, unknown>) };
+      delete (noInteractions.manifest as Record<string, unknown>).interactions;
+      expect(validateReapetBundle(noInteractions).ok).toBe(false);
+
+      const noHandover = {
+        ...catBase,
+        manifest: { ...catBase.manifest, id: "no_handover" },
+      } as unknown as Record<string, unknown>;
+      noHandover.manifest = { ...(noHandover.manifest as Record<string, unknown>) };
+      delete (noHandover.manifest as Record<string, unknown>).handover;
+      expect(validateReapetBundle(noHandover).ok).toBe(false);
+
+      // 2. 损坏的 palette.json / rig.json / atlas.json / animations.json 被拒绝
+      expect(
+        validateReapetBundle({
+          ...catBase,
+          manifest: { ...catBase.manifest, id: "bad_pal" },
+          files: {
+            ...catBase.files,
+            "palette.json": { encoding: "utf8", mime: "application/json", content: JSON.stringify({ fur: "#000" }) },
+          },
+        }).ok,
+      ).toBe(false);
+
+      expect(
+        validateReapetBundle({
+          ...pigBase,
+          manifest: { ...pigBase.manifest, id: "bad_rig" },
+          files: {
+            ...pigBase.files,
+            "rig.json": { encoding: "utf8", mime: "application/json", content: JSON.stringify({ bones: [] }) },
+          },
+        }).ok,
+      ).toBe(false);
+
+      expect(
+        validateReapetBundle({
+          ...pigBase,
+          manifest: { ...pigBase.manifest, id: "bad_atlas" },
+          files: {
+            ...pigBase.files,
+            "atlas.json": { encoding: "utf8", mime: "application/json", content: JSON.stringify({ size: { w: 1, h: 1 } }) },
+          },
+        }).ok,
+      ).toBe(false);
+
+      expect(
+        validateReapetBundle({
+          ...pigBase,
+          manifest: { ...pigBase.manifest, id: "bad_anim" },
+          files: {
+            ...pigBase.files,
+            "animations.json": { encoding: "utf8", mime: "application/json", content: JSON.stringify({ version: 1 }) },
+          },
+        }).ok,
+      ).toBe(false);
+
+      // 3. 超过 256 字符路径拒绝
+      const longPath = `${"a".repeat(MAX_RELATIVE_PATH_LENGTH - 3)}.txt`;
+      expect(isSafeRelativePath(longPath)).toBe(false);
+
+      // 4. 64 文件配额与 pet.manifest.json 一致性：
+      //    无显式 pet.manifest.json 时，63 个文件 (+1 自动生成的 pet.manifest.json = 64) 应通过，64 个文件 (= 65) 应拒绝；
+      //    显式包含 pet.manifest.json 时，64 个文件应通过
+      const makeQuotaBundle = (extraCount: number, withManifestFile: boolean): ReapetBundleV1 => {
+        const files: ReapetBundleV1["files"] = { ...catBase.files };
+        if (withManifestFile) {
+          files["pet.manifest.json"] = {
+            encoding: "utf8",
+            mime: "application/json",
+            content: JSON.stringify({ ...catBase.manifest, id: "quota_pet" }),
+          };
+        }
+        const curCount = Object.keys(files).length;
+        for (let i = 0; i < extraCount - curCount; i++) {
+          files[`extra_${i}.txt`] = { encoding: "utf8", mime: "text/plain", content: "ok" };
+        }
+        return {
+          ...catBase,
+          manifest: { ...catBase.manifest, id: "quota_pet" },
+          files,
+        };
+      };
+
+      expect(validateReapetBundle(makeQuotaBundle(MAX_BUNDLE_FILES - 1, false)).ok).toBe(true);
+      expect(validateReapetBundle(makeQuotaBundle(MAX_BUNDLE_FILES, false)).ok).toBe(false);
+      expect(validateReapetBundle(makeQuotaBundle(MAX_BUNDLE_FILES, true)).ok).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("PetRegistry 正确拦截异步加载期间的删除/销毁竞态，并允许并发初始化安全去重", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    try {
+      const catBase = await buildBuiltinReapetBundle("black");
+      const raceBundle: ReapetBundleV1 = {
+        ...catBase,
+        manifest: { ...catBase.manifest, id: "race_cat", name: "竞态猫" },
+      };
+
+      // 1. 删除竞态：bundleLoader 挂起期间 unregister("race_cat")，加载完成后不得复活该包
+      let resolveLoader!: (b: ReapetBundleV1) => void;
+      const registry1 = new PetRegistry();
+      registry1.registerSummary(
+        {
+          id: "race_cat",
+          name: "竞态猫",
+          rendererKind: "procedural-cat",
+          builtin: false,
+          manifest: raceBundle.manifest,
+        },
+        () =>
+          new Promise<ReapetBundleV1>((resolve) => {
+            resolveLoader = resolve;
+          }),
+      );
+      const pending1 = registry1.ensureActorInitialized("race_cat");
+      registry1.unregister("race_cat");
+      resolveLoader(raceBundle);
+      await expect(pending1).rejects.toThrow();
+      expect(registry1.has("race_cat")).toBe(false);
+      registry1.dispose();
+
+      // 2. 销毁竞态：bundleLoader 挂起期间 dispose()，加载完成后不得创建 actor/Blob URL
+      let resolveDisposeLoader!: (b: ReapetBundleV1) => void;
+      const registry2 = new PetRegistry();
+      registry2.registerSummary(
+        {
+          id: "race_cat",
+          name: "竞态猫",
+          rendererKind: "procedural-cat",
+          builtin: false,
+          manifest: raceBundle.manifest,
+        },
+        () =>
+          new Promise<ReapetBundleV1>((resolve) => {
+            resolveDisposeLoader = resolve;
+          }),
+      );
+      const pending2 = registry2.ensureActorInitialized("race_cat");
+      registry2.dispose();
+      resolveDisposeLoader(raceBundle);
+      await expect(pending2).rejects.toThrow();
+      expect(registry2.has("race_cat")).toBe(false);
+
+      // 3. 并发调用 ensureActorInitialized 同一未水合包时，两者应共享并同时成功解析
+      const registry3 = new PetRegistry();
+      let loaderCalls = 0;
+      registry3.registerSummary(
+        {
+          id: "race_cat",
+          name: "竞态猫",
+          rendererKind: "procedural-cat",
+          builtin: false,
+          manifest: raceBundle.manifest,
+        },
+        async () => {
+          loaderCalls += 1;
+          await new Promise((r) => setTimeout(r, 10));
+          return raceBundle;
+        },
+      );
+      const [a1, a2] = await Promise.all([
+        registry3.ensureActorInitialized("race_cat"),
+        registry3.ensureActorInitialized("race_cat"),
+      ]);
+      expect(a1).toBe(a2);
+      expect(loaderCalls).toBe(1);
+      registry3.dispose();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("CharacterStage 从 pose.flashes 推导实时 typingPulse 驱动 ProceduralCat typingFallback，且 MeshRigActor 读取 motions.*.physicsKick", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    try {
+      const catBase = await buildBuiltinReapetBundle("black");
+      const twitchBundle: ReapetBundleV1 = {
+        ...catBase,
+        manifest: {
+          ...catBase.manifest,
+          id: "twitch_cat",
+          name: "抖耳猫",
+          interactions: {
+            hitZones: [],
+            typingFallback: "ear-twitch",
+          },
+        },
+        files: {
+          ...catBase.files,
+          "palette.json": {
+            encoding: "utf8",
+            mime: "application/json",
+            content: JSON.stringify({
+              fur: "#e69f50",
+              edge: "#4a2c10",
+              iris: "#55bbee",
+              whisker: "#fff9eb",
+              tabby: true,
+              stripe: "#9b561c",
+            }),
+          },
+        },
+      };
+
+      const stage = new CharacterStage();
+      stage.getRegistry().registerBundle(twitchBundle);
+      stage.selectBreed("twitch_cat", false);
+      const catActor = await stage.getRegistry().ensureActorInitialized("twitch_cat");
+
+      // 1. Live typingPulse：注入新的 KeyA flash，验证耳部抽动与 isActiveMotion()
+      const flashPose = createTestPose({
+        flashes: new Map([["KeyA", Date.now()]]),
+        earLeft: 0,
+        earRight: 0,
+      });
+      stage.update(0.016, flashPose);
+      expect(catActor.isActiveMotion?.()).toBe(true);
+
+      // 2. Custom cat handover palette：切换回 black 时 HandoverDirector 绘制过程保留自定义色板
+      const fake = createFakeCanvasCtx();
+      stage.selectBreed("black", true, 5000);
+      stage.debugHandoverFrame("twitch_cat", "black", 0.35);
+      stage.drawBack(fake.ctx, flashPose);
+      stage.drawFront(fake.ctx, flashPose);
+      expect(fake.ops.length).toBeGreaterThan(0);
+      stage.dispose();
+
+      // 3. MeshRigActor motions.*.physicsKick：高冲击参数应产生明显更大的 CreamSwayR 响应
+      const bingoManifest = loadPetJson<PetManifestV1>("bingo", "pet.manifest.json");
+      const bingoRig = loadPetJson<GenericRigData>("bingo", "rig.json");
+      const bingoAtlas = loadPetJson<GenericAtlasData>("bingo", "atlas.json");
+      const bingoAnim = loadPetJson<GenericAnimationsData>("bingo", "animations.json");
+      const { renderer } = createMockMeshRenderer();
+
+      const customAnim: GenericAnimationsData = {
+        ...bingoAnim,
+        motions: {
+          ...(bingoAnim.motions ?? {}),
+          mega_bounce: {
+            state: "happy",
+            durationSec: 1.0,
+            physicsKick: { sway: 320, squash: 0.5 },
+          },
+        },
+      };
+      const meshActor = new MeshRigActor({ manifest: bingoManifest, renderer });
+      meshActor.applyAssets({
+        rig: bingoRig,
+        atlas: bingoAtlas,
+        animations: customAnim,
+        image: createFakeImage(),
+      });
+      meshActor.playMotion("mega_bounce");
+      for (let i = 0; i < 4; i++) {
+        meshActor.update(0.025, createZeroSignals(), createTestPose());
+      }
+      expect(Math.abs(meshActor.getParameters().CreamSwayR ?? 0)).toBeGreaterThan(1.5);
+      meshActor.dispose();
+    } finally {
       cleanup();
     }
   });
