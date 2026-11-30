@@ -36,6 +36,12 @@ impl TrayIconState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrayHealthPresentation {
+    pub icon_state: TrayIconState,
+    pub tooltip: &'static str,
+}
+
 /// 托盘菜单语义动作（隔离具体 Tauri 菜单 ID）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrayAction {

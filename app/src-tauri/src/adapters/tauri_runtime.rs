@@ -8,7 +8,7 @@ use crate::adapters::settings_window_adapter;
 use crate::adapters::window_adapter::{self, HitRegionsState};
 use crate::domain::error::AppError;
 use crate::domain::input::{HitRegion, PanelStatus};
-use crate::domain::settings::Settings;
+use crate::domain::settings::{Settings, VersionedSettings};
 use crate::providers::{AppLifecycle, SettingsNotifier, WindowController};
 
 pub(crate) struct TauriRuntime {
@@ -23,9 +23,9 @@ impl TauriRuntime {
 }
 
 impl SettingsNotifier for TauriRuntime {
-    fn emit_settings(&self, settings: &Settings) -> Result<(), AppError> {
+    fn emit_settings(&self, payload: &VersionedSettings) -> Result<(), AppError> {
         self.app
-            .emit("pet-settings", settings)
+            .emit("pet-settings", payload)
             .map_err(|e| AppError::Notification(e.to_string()))
     }
 
@@ -59,8 +59,7 @@ impl WindowController for TauriRuntime {
     }
 
     fn reset_position(&self) -> Result<(), AppError> {
-        window_adapter::apply_reset_position(&self.app);
-        Ok(())
+        window_adapter::apply_reset_position(&self.app)
     }
 
     fn reset_window_bounds(&self, width: f64, height: f64) -> Result<(), AppError> {

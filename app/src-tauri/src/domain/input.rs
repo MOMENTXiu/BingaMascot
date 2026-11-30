@@ -1,6 +1,7 @@
-//! 输入模型、权限评估、窗口命中区域及纯滚轮/触控板过滤判定逻辑。
+//! 输入模型、权限评估、窗口命中区域、Set-1 扫描码表及纯滚轮/触控板过滤判定逻辑。
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const SCROLL_MAY_BEGIN: i64 = 128;
@@ -16,6 +17,18 @@ pub(crate) const NO_CURSOR: CursorPos = CursorPos {
     x: -10000.0,
     y: -10000.0,
 };
+
+static STATUS_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// 获取并递增输入/权限状态单调版本号（严格递增，用于前端防乱序覆盖）。
+pub(crate) fn next_status_revision() -> u64 {
+    STATUS_REVISION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// 读取当前最新的输入/权限状态单调版本号。
+pub(crate) fn current_status_revision() -> u64 {
+    STATUS_REVISION.load(Ordering::Acquire)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct PulseEvent {
@@ -78,6 +91,8 @@ pub(crate) enum CapabilityState {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InputFrame {
     pub seq: u64,
+    #[serde(default)]
+    pub revision: u64,
     pub keys: Vec<String>,
     pub buttons: Vec<String>,
     pub cursor: CursorPos,
@@ -91,14 +106,43 @@ pub(crate) struct InputFrame {
     pub permissions: Permissions,
 }
 
+impl InputFrame {
+    /// 比较除 `seq` 与 `revision` 外的实际载荷是否相等，避免无变更刷帧。
+    pub fn same_payload(&self, other: &Self) -> bool {
+        self.keys == other.keys
+            && self.buttons == other.buttons
+            && self.cursor == other.cursor
+            && self.pointing_device == other.pointing_device
+            && self.pulses == other.pulses
+            && self.privacy == other.privacy
+            && self.system_privacy == other.system_privacy
+            && self.typing_active == other.typing_active
+            && self.paused == other.paused
+            && self.permissions == other.permissions
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PanelStatus {
+    #[serde(default)]
+    pub revision: u64,
     pub permissions: Permissions,
     pub privacy: bool,
     pub system_privacy: bool,
     pub paused: bool,
     pub typing_active: bool,
+}
+
+impl PanelStatus {
+    /// 比较除 `revision` 外的实质状态是否一致。
+    pub fn same_state(&self, other: &Self) -> bool {
+        self.permissions == other.permissions
+            && self.privacy == other.privacy
+            && self.system_privacy == other.system_privacy
+            && self.paused == other.paused
+            && self.typing_active == other.typing_active
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,6 +191,173 @@ pub(crate) fn evaluate_permissions(
         listener_running: running,
         message: message.into(),
     }
+}
+
+/// 纯规则：评估无单独权限弹窗平台（如 Windows 低级钩子）的监听权限状态
+#[allow(dead_code)]
+pub(crate) fn evaluate_hook_permissions(
+    enabled: bool,
+    running: bool,
+    paused: bool,
+    hook_failed: bool,
+) -> Permissions {
+    let message = match (enabled, paused, running, hook_failed) {
+        (false, ..) => "全局输入同步已关闭",
+        (true, true, ..) => "已暂停 · 休息中",
+        (true, false, true, _) => "",
+        (true, false, false, true) => "监听未启动：输入钩子安装失败，请尝试以当前桌面权限重启应用",
+        (true, false, false, false) => "正在连接输入监听",
+    };
+    Permissions {
+        input_monitoring: running,
+        accessibility: true,
+        supported: true,
+        listener_running: running,
+        message: message.into(),
+    }
+}
+
+/// 纯规则：在隐私模式、系统密码保护或暂停状态下清空瞬时按键、鼠标键及脉冲，避免快照或实时帧泄露输入。
+pub(crate) fn filter_frame_for_privacy(
+    keys: Vec<String>,
+    buttons: Vec<String>,
+    pulses: Vec<PulseEvent>,
+    privacy: bool,
+    system_privacy: bool,
+    paused: bool,
+) -> (Vec<String>, Vec<String>, Vec<PulseEvent>) {
+    if privacy || system_privacy || paused {
+        (Vec::new(), Vec::new(), Vec::new())
+    } else {
+        (keys, buttons, pulses)
+    }
+}
+
+/// 纯规则：Set-1 硬件扫描码（含 E0 扩展前缀）→ Web `KeyboardEvent.code` 显式查表映射。
+#[allow(dead_code)]
+pub(crate) fn windows_scan_to_code(scan: u32, extended: bool) -> Option<&'static str> {
+    if scan == 0 {
+        return None;
+    }
+    if extended {
+        return match scan {
+            0x1C => Some("NumpadEnter"),
+            0x1D => Some("ControlRight"),
+            0x35 => Some("NumpadDivide"),
+            0x36 => Some("ShiftRight"),
+            0x38 => Some("AltRight"),
+            0x47 => Some("Home"),
+            0x48 => Some("ArrowUp"),
+            0x49 => Some("PageUp"),
+            0x4A => Some("NumpadSubtract"),
+            0x4B => Some("ArrowLeft"),
+            0x4D => Some("ArrowRight"),
+            0x4E => Some("NumpadAdd"),
+            0x4F => Some("End"),
+            0x50 => Some("ArrowDown"),
+            0x51 => Some("PageDown"),
+            0x52 => Some("Insert"),
+            0x53 => Some("Delete"),
+            0x5B => Some("MetaLeft"),
+            0x5C => Some("MetaRight"),
+            0x5D => Some("ContextMenu"),
+            0x37 => Some("PrintScreen"),
+            _ => None,
+        };
+    }
+    let code = match scan {
+        0x01 => "Escape",
+        0x02 => "Digit1",
+        0x03 => "Digit2",
+        0x04 => "Digit3",
+        0x05 => "Digit4",
+        0x06 => "Digit5",
+        0x07 => "Digit6",
+        0x08 => "Digit7",
+        0x09 => "Digit8",
+        0x0A => "Digit9",
+        0x0B => "Digit0",
+        0x0C => "Minus",
+        0x0D => "Equal",
+        0x0E => "Backspace",
+        0x0F => "Tab",
+        // 第一字母行（QWERTYUIOP）
+        0x10 => "KeyQ",
+        0x11 => "KeyW",
+        0x12 => "KeyE",
+        0x13 => "KeyR",
+        0x14 => "KeyT",
+        0x15 => "KeyY",
+        0x16 => "KeyU",
+        0x17 => "KeyI",
+        0x18 => "KeyO",
+        0x19 => "KeyP",
+        0x1A => "BracketLeft",
+        0x1B => "BracketRight",
+        0x1C => "Enter",
+        0x1D => "ControlLeft",
+        // 第二字母行（ASDFGHJKL）
+        0x1E => "KeyA",
+        0x1F => "KeyS",
+        0x20 => "KeyD",
+        0x21 => "KeyF",
+        0x22 => "KeyG",
+        0x23 => "KeyH",
+        0x24 => "KeyJ",
+        0x25 => "KeyK",
+        0x26 => "KeyL",
+        0x27 => "Semicolon",
+        0x28 => "Quote",
+        0x29 => "Backquote",
+        0x2A => "ShiftLeft",
+        0x2B => "Backslash",
+        // 第三字母行（ZXCVBNM）
+        0x2C => "KeyZ",
+        0x2D => "KeyX",
+        0x2E => "KeyC",
+        0x2F => "KeyV",
+        0x30 => "KeyB",
+        0x31 => "KeyN",
+        0x32 => "KeyM",
+        0x33 => "Comma",
+        0x34 => "Period",
+        0x35 => "Slash",
+        0x36 => "ShiftRight",
+        0x37 => "NumpadMultiply",
+        0x38 => "AltLeft",
+        0x39 => "Space",
+        0x3A => "CapsLock",
+        0x3B => "F1",
+        0x3C => "F2",
+        0x3D => "F3",
+        0x3E => "F4",
+        0x3F => "F5",
+        0x40 => "F6",
+        0x41 => "F7",
+        0x42 => "F8",
+        0x43 => "F9",
+        0x44 => "F10",
+        0x45 => "NumLock",
+        0x46 => "ScrollLock",
+        0x47 => "Numpad7",
+        0x48 => "Numpad8",
+        0x49 => "Numpad9",
+        0x4A => "NumpadSubtract",
+        0x4B => "Numpad4",
+        0x4C => "Numpad5",
+        0x4D => "Numpad6",
+        0x4E => "NumpadAdd",
+        0x4F => "Numpad1",
+        0x50 => "Numpad2",
+        0x51 => "Numpad3",
+        0x52 => "Numpad0",
+        0x53 => "NumpadDecimal",
+        0x56 => "IntlBackslash",
+        0x57 => "F11",
+        0x58 => "F12",
+        _ => return None,
+    };
+    Some(code)
 }
 
 /// 纯规则：滚轮与触控板连续滚动/惯性过滤状态机
@@ -304,6 +515,90 @@ pub(crate) fn is_interactive_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_set1_scan_table_maps_all_az_keys_accurately() {
+        let expected = [
+            (0x10, "KeyQ"),
+            (0x11, "KeyW"),
+            (0x12, "KeyE"),
+            (0x13, "KeyR"),
+            (0x14, "KeyT"),
+            (0x15, "KeyY"),
+            (0x16, "KeyU"),
+            (0x17, "KeyI"),
+            (0x18, "KeyO"),
+            (0x19, "KeyP"),
+            (0x1E, "KeyA"),
+            (0x1F, "KeyS"),
+            (0x20, "KeyD"),
+            (0x21, "KeyF"),
+            (0x22, "KeyG"),
+            (0x23, "KeyH"),
+            (0x24, "KeyJ"),
+            (0x25, "KeyK"),
+            (0x26, "KeyL"),
+            (0x2C, "KeyZ"),
+            (0x2D, "KeyX"),
+            (0x2E, "KeyC"),
+            (0x2F, "KeyV"),
+            (0x30, "KeyB"),
+            (0x31, "KeyN"),
+            (0x32, "KeyM"),
+        ];
+        assert_eq!(expected.len(), 26);
+        for (scan, code) in expected {
+            assert_eq!(
+                windows_scan_to_code(scan, false),
+                Some(code),
+                "scan {scan:#x} mismatch"
+            );
+        }
+        assert_eq!(windows_scan_to_code(0x1C, true), Some("NumpadEnter"));
+        assert_eq!(windows_scan_to_code(0x48, true), Some("ArrowUp"));
+        assert_eq!(windows_scan_to_code(0, false), None);
+    }
+
+    #[test]
+    fn filter_frame_for_privacy_clears_keys_buttons_and_pulses() {
+        let keys = vec!["KeyA".to_string()];
+        let buttons = vec!["MouseLeft".to_string()];
+        let pulses = vec![PulseEvent {
+            id: 1,
+            code: "KeyA".to_string(),
+            at_ms: 100,
+        }];
+
+        let (k1, b1, p1) = filter_frame_for_privacy(
+            keys.clone(),
+            buttons.clone(),
+            pulses.clone(),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(k1, keys);
+        assert_eq!(b1, buttons);
+        assert_eq!(p1, pulses);
+
+        for (privacy, sys_privacy, paused) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let (k, b, p) = filter_frame_for_privacy(
+                keys.clone(),
+                buttons.clone(),
+                pulses.clone(),
+                privacy,
+                sys_privacy,
+                paused,
+            );
+            assert!(k.is_empty());
+            assert!(b.is_empty());
+            assert!(p.is_empty());
+        }
+    }
 
     #[test]
     fn trackpad_filters_momentum_and_throttles_bursts() {

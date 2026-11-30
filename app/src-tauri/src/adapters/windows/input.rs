@@ -25,8 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::domain::error::AppError;
 use crate::domain::input::{
-    now_ms, CapabilityState, CursorPos, InputCapability, InputFrame, PanelStatus, Permissions,
-    PulseEvent, NO_CURSOR,
+    current_status_revision, evaluate_hook_permissions, filter_frame_for_privacy,
+    next_status_revision, now_ms, windows_scan_to_code, CapabilityState, CursorPos,
+    InputCapability, InputFrame, PanelStatus, PulseEvent, NO_CURSOR,
 };
 use crate::domain::settings::Settings;
 use crate::providers::InputPermissionGateway;
@@ -73,10 +74,11 @@ impl InputPermissionGateway for WindowsInputAdapter {
 
 pub(crate) fn start_emitter(
     app: &AppHandle,
-    _settings: Arc<Mutex<Settings>>,
-    _on_status_change: HealthStatusCallback,
+    settings: Arc<Mutex<Settings>>,
+    on_status_change: HealthStatusCallback,
 ) {
-    InputService::start_emitter(app);
+    *HEALTH_DISPATCH.lock().unwrap() = Some((Arc::clone(&settings), Arc::clone(&on_status_change)));
+    InputService::start_emitter(app, settings, on_status_change);
 }
 
 #[derive(Default)]
@@ -92,8 +94,13 @@ static KB_HOOK: AtomicIsize = AtomicIsize::new(0);
 static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static HOOK_THREAD_ID: AtomicU64 = AtomicU64::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static HOOK_FAILED: AtomicBool = AtomicBool::new(false);
 static SHARED: Mutex<InputShared> = Mutex::new(InputShared::new());
 static PULSE_SEQ: AtomicU64 = AtomicU64::new(1);
+static STATUS: Mutex<Option<PanelStatus>> = Mutex::new(None);
+static HEALTH_DISPATCH: Mutex<Option<(Arc<Mutex<Settings>>, HealthStatusCallback)>> =
+    Mutex::new(None);
 
 static PRIVACY_MODE: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
@@ -118,100 +125,7 @@ impl InputShared {
 }
 
 pub(crate) fn scan_to_code(scan: u32, extended: bool) -> Option<String> {
-    if scan == 0 {
-        return None;
-    }
-    if extended {
-        return match scan {
-            0x1C => Some("NumpadEnter".into()),
-            0x1D => Some("ControlRight".into()),
-            0x35 => Some("NumpadDivide".into()),
-            0x36 => Some("ShiftRight".into()),
-            0x38 => Some("AltRight".into()),
-            0x47 => Some("Home".into()),
-            0x48 => Some("ArrowUp".into()),
-            0x49 => Some("PageUp".into()),
-            0x4A => Some("NumpadSubtract".into()),
-            0x4B => Some("ArrowLeft".into()),
-            0x4D => Some("ArrowRight".into()),
-            0x4E => Some("NumpadAdd".into()),
-            0x4F => Some("End".into()),
-            0x50 => Some("ArrowDown".into()),
-            0x51 => Some("PageDown".into()),
-            0x52 => Some("Insert".into()),
-            0x53 => Some("Delete".into()),
-            0x5B => Some("MetaLeft".into()),
-            0x5C => Some("MetaRight".into()),
-            0x5D => Some("ContextMenu".into()),
-            0x37 => Some("PrintScreen".into()),
-            _ => None,
-        };
-    }
-    let code = match scan {
-        0x01 => "Escape",
-        0x02..=0x0A => return Some(format!("Digit{}", scan - 1)),
-        0x0B => "Digit0",
-        0x0C => "Minus",
-        0x0D => "Equal",
-        0x0E => "Backspace",
-        0x0F => "Tab",
-        0x10..=0x19 => {
-            let ch = char::from(b'Q' + (scan - 0x10) as u8);
-            return Some(format!("Key{ch}"));
-        }
-        0x1A => "BracketLeft",
-        0x1B => "BracketRight",
-        0x1C => "Enter",
-        0x1D => "ControlLeft",
-        0x1E..=0x26 => {
-            let ch = char::from(b'A' + (scan - 0x1E) as u8);
-            return Some(format!("Key{ch}"));
-        }
-        0x27 => "Semicolon",
-        0x28 => "Quote",
-        0x29 => "Backquote",
-        0x2A => "ShiftLeft",
-        0x2B => "Backslash",
-        0x2C..=0x32 => {
-            let ch = char::from(b'Z' + (scan - 0x2C) as u8);
-            return Some(format!("Key{ch}"));
-        }
-        0x33 => "Comma",
-        0x34 => "Period",
-        0x35 => "Slash",
-        0x39 => "Space",
-        0x3A => "CapsLock",
-        0x3B => "F1",
-        0x3C => "F2",
-        0x3D => "F3",
-        0x3E => "F4",
-        0x3F => "F5",
-        0x40 => "F6",
-        0x41 => "F7",
-        0x42 => "F8",
-        0x43 => "F9",
-        0x44 => "F10",
-        0x45 => "NumLock",
-        0x46 => "ScrollLock",
-        0x47 => "Numpad7",
-        0x48 => "Numpad8",
-        0x49 => "Numpad9",
-        0x4A => "NumpadSubtract",
-        0x4B => "Numpad4",
-        0x4C => "Numpad5",
-        0x4D => "Numpad6",
-        0x4E => "NumpadAdd",
-        0x4F => "Numpad1",
-        0x50 => "Numpad2",
-        0x51 => "Numpad3",
-        0x52 => "Numpad0",
-        0x53 => "NumpadDecimal",
-        0x56 => "IntlBackslash",
-        0x57 => "F11",
-        0x58 => "F12",
-        _ => return None,
-    };
-    Some(code.into())
+    windows_scan_to_code(scan, extended).map(str::to_owned)
 }
 
 unsafe fn check_system_privacy() -> bool {
@@ -400,14 +314,18 @@ impl InputService {
         Ok(())
     }
 
-    pub fn start_emitter(app: &AppHandle) {
+    pub fn start_emitter(
+        app: &AppHandle,
+        settings: Arc<Mutex<Settings>>,
+        on_status_change: HealthStatusCallback,
+    ) {
         if EMITTER_THREAD.lock().unwrap().is_some() {
             return;
         }
         let handle = app.clone();
         let emitter = std::thread::Builder::new()
             .name("input-emit".into())
-            .spawn(move || emitter_loop(handle))
+            .spawn(move || emitter_loop(handle, settings, on_status_change))
             .map_err(|e| e.to_string())
             .expect("启动帧发射线程失败");
         EMITTER_THREAD.lock().unwrap().replace(emitter);
@@ -434,18 +352,23 @@ impl InputService {
         if let Ok(mut g) = SHARED.lock() {
             g.clear();
         }
+        let enabled = ENABLED.load(Ordering::Acquire);
+        let paused = PAUSED.load(Ordering::Relaxed);
+        let privacy = PRIVACY_MODE.load(Ordering::Relaxed);
+        let hook_failed = HOOK_FAILED.load(Ordering::Acquire);
         let frame = InputFrame {
             seq: FRAME_SEQ.fetch_add(1, Ordering::Relaxed),
+            revision: current_status_revision(),
             keys: vec![],
             buttons: vec![],
             cursor: NO_CURSOR,
             pointing_device: None,
             pulses: vec![],
-            privacy: PRIVACY_MODE.load(Ordering::Relaxed),
+            privacy,
             system_privacy: false,
             typing_active: false,
-            paused: PAUSED.load(Ordering::Relaxed),
-            permissions: current_permissions(false),
+            paused,
+            permissions: evaluate_hook_permissions(enabled, false, paused, hook_failed),
         };
         let _ = app.emit("pet-input", &frame);
         log::info!("全局输入同步已停止");
@@ -455,29 +378,37 @@ impl InputService {
 static FRAME_SEQ: AtomicU64 = AtomicU64::new(1);
 static EMITTER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
-fn current_permissions(listener_running: bool) -> Permissions {
-    Permissions {
-        input_monitoring: listener_running,
-        accessibility: true,
-        supported: true,
-        listener_running,
-        message: String::new(),
+fn record_status_if_changed(mut status: PanelStatus) -> Option<PanelStatus> {
+    let mut last = STATUS.lock().unwrap();
+    let changed = last.as_ref().map_or(true, |prev| !prev.same_state(&status));
+    if changed {
+        status.revision = next_status_revision();
+        *last = Some(status.clone());
+        Some(status)
+    } else {
+        None
     }
 }
 
-fn emitter_loop(app: AppHandle) {
+fn emitter_loop(
+    app: AppHandle,
+    settings_store: Arc<Mutex<Settings>>,
+    on_status_change: HealthStatusCallback,
+) {
     let mut last_cursor = POINT {
         x: i32::MAX,
         y: i32::MAX,
     };
-    let mut last_sig = String::new();
-    let mut last_status_sig = String::new();
+    let mut previous_frame: Option<InputFrame> = None;
     let mut privacy_check_counter: u32 = 0;
     let mut last_privacy = false;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(CURSOR_TICK_MS));
+        let settings_snapshot = settings_store.lock().unwrap().clone();
+        let enabled = ENABLED.load(Ordering::Acquire);
         let paused = PAUSED.load(Ordering::Relaxed);
         let privacy = PRIVACY_MODE.load(Ordering::Relaxed);
+        let hook_failed = HOOK_FAILED.load(Ordering::Acquire);
 
         let mut pt = POINT {
             x: i32::MAX,
@@ -507,9 +438,8 @@ fn emitter_loop(app: AppHandle) {
             last_privacy
         };
 
-        let frame;
         let running = RUNNING.load(Ordering::Acquire);
-        {
+        let (mut frame, status_candidate) = {
             let mut g = match SHARED.lock() {
                 Ok(g) => g,
                 Err(_) => continue,
@@ -527,30 +457,12 @@ fn emitter_loop(app: AppHandle) {
                 && g.last_keydown_ms > 0
                 && now.saturating_sub(g.last_keydown_ms) < TYPING_ACTIVE_MS;
 
-            let pulses = if running {
+            let raw_pulses = if running {
                 std::mem::take(&mut g.pulses)
             } else {
                 vec![]
             };
-
-            let sig = format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}",
-                running as u8,
-                if running { g.keys.len() } else { 0 },
-                if running { g.buttons.len() } else { 0 },
-                rel.x,
-                rel.y,
-                privacy as u8,
-                paused as u8,
-                sys_privacy as u8
-            );
-            if sig == last_sig && pulses.is_empty() {
-                continue;
-            }
-            last_sig = sig;
-            last_cursor = pt;
-
-            let (keys, buttons) = if running && !(privacy || paused) {
+            let (raw_keys, raw_buttons) = if running {
                 (
                     g.keys.iter().cloned().collect(),
                     g.buttons.iter().cloned().collect(),
@@ -558,14 +470,27 @@ fn emitter_loop(app: AppHandle) {
             } else {
                 (vec![], vec![])
             };
-            let pulses = if running && !(privacy || paused) {
-                pulses
-            } else {
-                vec![]
+            let (keys, buttons, pulses) = filter_frame_for_privacy(
+                raw_keys,
+                raw_buttons,
+                raw_pulses,
+                privacy,
+                sys_privacy,
+                paused,
+            );
+            let permissions = evaluate_hook_permissions(enabled, running, paused, hook_failed);
+            let status_candidate = PanelStatus {
+                revision: 0,
+                permissions: permissions.clone(),
+                privacy,
+                system_privacy: sys_privacy,
+                paused,
+                typing_active,
             };
 
-            frame = InputFrame {
-                seq: FRAME_SEQ.fetch_add(1, Ordering::Relaxed),
+            let frame = InputFrame {
+                seq: 0,
+                revision: current_status_revision(),
                 keys,
                 buttons,
                 cursor: CursorPos {
@@ -578,37 +503,63 @@ fn emitter_loop(app: AppHandle) {
                 system_privacy: sys_privacy,
                 typing_active,
                 paused,
-                permissions: current_permissions(running),
+                permissions,
             };
+            last_cursor = pt;
             last_privacy = sys_privacy;
-            let status_sig = format!(
-                "{}|{}|{}|{}|{}",
-                running as u8, privacy, paused, sys_privacy, typing_active
-            );
-            if status_sig != last_status_sig {
-                last_status_sig = status_sig;
-                let _ = app.emit_to(
-                    "settings",
-                    "panel-status",
-                    serde_json::json!({
-                        "permissions": current_permissions(true),
-                        "systemPrivacy": sys_privacy,
-                        "paused": paused,
-                        "typingActive": typing_active,
-                    }),
-                );
-            }
+            (frame, status_candidate)
+        };
+
+        if let Some(updated_status) = record_status_if_changed(status_candidate) {
+            frame.revision = updated_status.revision;
+            on_status_change(&settings_snapshot, running, &updated_status);
+        } else {
+            frame.revision = current_status_revision();
         }
-        let _ = app.emit("pet-input", &frame);
+
+        if previous_frame
+            .as_ref()
+            .map_or(true, |prev| !prev.same_payload(&frame))
+        {
+            frame.seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+            let _ = app.emit("pet-input", &frame);
+            frame.seq = 0;
+            frame.pulses.clear();
+            previous_frame = Some(frame);
+        }
     }
 }
 
 pub(crate) fn apply_enabled(app: &AppHandle, enabled: bool) {
+    ENABLED.store(enabled, Ordering::Release);
     if enabled {
-        if let Err(e) = InputService::start(app) {
-            log::error!("开启输入同步失败: {e}");
+        match InputService::start(app) {
+            Ok(()) => {
+                HOOK_FAILED.store(false, Ordering::Release);
+            }
+            Err(e) => {
+                log::error!("开启输入同步失败: {e}");
+                HOOK_FAILED.store(true, Ordering::Release);
+                let paused = PAUSED.load(Ordering::Relaxed);
+                let privacy = PRIVACY_MODE.load(Ordering::Relaxed);
+                let status = PanelStatus {
+                    revision: 0,
+                    permissions: evaluate_hook_permissions(true, false, paused, true),
+                    privacy,
+                    system_privacy: false,
+                    paused,
+                    typing_active: false,
+                };
+                if let Some(updated) = record_status_if_changed(status) {
+                    if let Some((settings_store, cb)) = HEALTH_DISPATCH.lock().unwrap().as_ref() {
+                        let snap = settings_store.lock().unwrap().clone();
+                        cb(&snap, false, &updated);
+                    }
+                }
+            }
         }
     } else {
+        HOOK_FAILED.store(false, Ordering::Release);
         InputService::stop(app);
     }
 }
@@ -619,48 +570,67 @@ pub(crate) fn apply_flags(privacy: bool, paused: bool) {
 }
 
 pub(crate) fn snapshot_frame() -> InputFrame {
-    if !RUNNING.load(Ordering::Acquire) {
+    let enabled = ENABLED.load(Ordering::Acquire);
+    let running = RUNNING.load(Ordering::Acquire);
+    let paused = PAUSED.load(Ordering::Relaxed);
+    let privacy = PRIVACY_MODE.load(Ordering::Relaxed);
+    let hook_failed = HOOK_FAILED.load(Ordering::Acquire);
+    let permissions = evaluate_hook_permissions(enabled, running, paused, hook_failed);
+    let revision = current_status_revision();
+
+    if !running {
         return InputFrame {
             seq: 0,
+            revision,
             keys: vec![],
             buttons: vec![],
             cursor: NO_CURSOR,
             pointing_device: None,
             pulses: vec![],
-            privacy: false,
+            privacy,
             system_privacy: false,
             typing_active: false,
-            paused: false,
-            permissions: current_permissions(false),
+            paused,
+            permissions,
         };
     }
     let Ok(g) = SHARED.lock() else {
         return InputFrame {
             seq: 0,
+            revision,
             keys: vec![],
             buttons: vec![],
             cursor: NO_CURSOR,
             pointing_device: None,
             pulses: vec![],
-            privacy: false,
+            privacy,
             system_privacy: false,
             typing_active: false,
-            paused: false,
-            permissions: current_permissions(false),
+            paused,
+            permissions,
         };
     };
+    let (keys, buttons, pulses) = filter_frame_for_privacy(
+        g.keys.iter().cloned().collect(),
+        g.buttons.iter().cloned().collect(),
+        vec![],
+        privacy,
+        g.system_privacy,
+        paused,
+    );
     InputFrame {
         seq: 0,
-        keys: g.keys.iter().cloned().collect(),
-        buttons: g.buttons.iter().cloned().collect(),
+        revision,
+        keys,
+        buttons,
         cursor: NO_CURSOR,
         pointing_device: None,
-        pulses: vec![],
-        privacy: PRIVACY_MODE.load(Ordering::Relaxed),
+        pulses,
+        privacy,
         system_privacy: g.system_privacy,
         typing_active: false,
-        paused: PAUSED.load(Ordering::Relaxed),
-        permissions: current_permissions(true),
+        paused,
+        permissions,
     }
 }
 

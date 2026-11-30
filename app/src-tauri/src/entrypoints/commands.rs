@@ -5,17 +5,18 @@ use tauri::State;
 
 use crate::composition::AppRuntime;
 use crate::domain::input::{HitRegion, InputFrame};
-use crate::domain::settings::{Settings, APP_VERSION};
+use crate::domain::settings::{VersionedSettings, APP_VERSION};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AppStateView {
-    pub settings: Settings,
+    pub settings: VersionedSettings,
     pub input: InputFrame,
     pub version: String,
+    pub visible: bool,
 }
 
-/// get_state: 主窗启动时拉取(设置 + 最新输入帧快照 + 版本)
+/// get_state: 主窗启动时拉取(带单调版本的设置 + 最新输入帧快照 + 版本 + 初始可见性)
 #[tauri::command]
 pub(crate) fn get_state(runtime: State<'_, AppRuntime>) -> AppStateView {
     let snap = runtime.settings.get_snapshot();
@@ -23,6 +24,7 @@ pub(crate) fn get_state(runtime: State<'_, AppRuntime>) -> AppStateView {
         settings: snap.settings,
         input: snap.input,
         version: snap.version,
+        visible: snap.visible,
     }
 }
 
@@ -37,7 +39,7 @@ pub(crate) fn get_settings_state(runtime: State<'_, AppRuntime>) -> AppStateView
 pub(crate) fn update_settings(
     runtime: State<'_, AppRuntime>,
     patch: serde_json::Value,
-) -> Result<Settings, String> {
+) -> Result<VersionedSettings, String> {
     runtime
         .settings
         .update_settings(&patch)
