@@ -1852,4 +1852,271 @@ describe("Codex 审查回归测试", () => {
       cleanup();
     }
   });
+
+  it("Round 4 回归: 拒绝缺少 tracks 与 weights:[null]，紧凑 10MiB 清单配额对齐，并发启动刷新与乱序加载不驱逐当前活跃角色", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    try {
+      const pigBase = await buildBuiltinReapetBundle("pig");
+      const rigData = JSON.parse(pigBase.files["rig.json"]!.content) as Record<string, unknown>;
+      const animData = JSON.parse(pigBase.files["animations.json"]!.content) as {
+        parameters: Record<string, unknown>;
+        states: Record<string, Record<string, unknown>>;
+      };
+
+      // 1. Missing tracks in animations.states & [null] inside rig.slots[].mesh.weights
+      const noTracksAnim = {
+        ...animData,
+        states: {
+          ...animData.states,
+          broken_state: { loop: true, duration: 1, base: {} },
+        },
+      };
+      expect(
+        validateReapetBundle({
+          ...pigBase,
+          manifest: { ...pigBase.manifest, id: "no_tracks_pig" },
+          files: {
+            ...pigBase.files,
+            "animations.json": {
+              encoding: "utf8",
+              mime: "application/json",
+              content: JSON.stringify(noTracksAnim),
+            },
+          },
+        }).ok,
+      ).toBe(false);
+
+      const slots = (rigData.slots as Array<Record<string, unknown>>).slice();
+      const firstSlot = { ...slots[0]! };
+      firstSlot.mesh = { ...(firstSlot.mesh as Record<string, unknown>), weights: [null] };
+      slots[0] = firstSlot;
+      expect(
+        validateReapetBundle({
+          ...pigBase,
+          manifest: { ...pigBase.manifest, id: "null_weights_pig" },
+          files: {
+            ...pigBase.files,
+            "rig.json": {
+              encoding: "utf8",
+              mime: "application/json",
+              content: JSON.stringify({ ...rigData, slots }),
+            },
+          },
+        }).ok,
+      ).toBe(false);
+
+      // 2. Compact 10 MiB manifest quota parity (<= 10 MiB compact JSON passes even when pretty-printed > 10 MiB)
+      const catBase = await buildBuiltinReapetBundle("black");
+      const compactProbeManifest = { ...catBase.manifest, id: "compact_10mib", subtitle: "" };
+      const overhead = new TextEncoder().encode(JSON.stringify(compactProbeManifest)).byteLength;
+      const targetSubtitleLen = MAX_BUNDLE_FILE_BYTES - overhead;
+      const compactNearCapManifest = {
+        ...compactProbeManifest,
+        subtitle: "a".repeat(targetSubtitleLen),
+      };
+      const compactBytes = new TextEncoder().encode(JSON.stringify(compactNearCapManifest)).byteLength;
+      const prettyBytes = new TextEncoder().encode(JSON.stringify(compactNearCapManifest, null, 2)).byteLength;
+      expect(compactBytes).toBeLessThanOrEqual(MAX_BUNDLE_FILE_BYTES);
+      expect(prettyBytes).toBeGreaterThan(MAX_BUNDLE_FILE_BYTES);
+      expect(
+        validateReapetBundle({
+          ...catBase,
+          manifest: compactNearCapManifest,
+        }).ok,
+      ).toBe(true);
+
+      // 3. Rapid 4-pet switches where the 4th finishes first and earlier loads finish later never evict the 4th active actor
+      const stage = new CharacterStage();
+      await stage.init();
+      const resolvers = new Map<string, (b: ReapetBundleV1) => void>();
+      const ids = ["mesh_r1", "mesh_r2", "mesh_r3", "mesh_r4"] as const;
+      await stage.syncPacks(
+        ids.map((id) => ({
+          id,
+          name: id,
+          rendererKind: "mesh-rig" as const,
+          builtin: false,
+          manifest: { ...pigBase.manifest, id, name: id },
+        })),
+        (id) =>
+          new Promise<ReapetBundleV1>((resolve) => {
+            resolvers.set(id, resolve);
+          }),
+      );
+      for (const id of ids) {
+        stage.selectBreed(id, false);
+      }
+      // 第 4 个先完成水合，随后 1..3 晚到完成
+      resolvers.get("mesh_r4")!({ ...pigBase, manifest: { ...pigBase.manifest, id: "mesh_r4", name: "mesh_r4" } });
+      await new Promise((r) => setTimeout(r, 20));
+      const activeAfter4 = stage.activeActor();
+      expect(stage.getBreed()).toBe("mesh_r4");
+      expect(activeAfter4?.isReady()).toBe(true);
+      expect(activeAfter4?.isDisposed?.()).toBe(false);
+
+      for (const id of ["mesh_r1", "mesh_r2", "mesh_r3"] as const) {
+        resolvers.get(id)!({ ...pigBase, manifest: { ...pigBase.manifest, id, name: id } });
+      }
+      await new Promise((r) => setTimeout(r, 25));
+      expect(stage.getBreed()).toBe("mesh_r4");
+      expect(stage.activeActor()).toBe(activeAfter4);
+      expect(activeAfter4?.isDisposed?.()).toBe(false);
+      stage.dispose();
+
+      // 4. Startup with saved custom breed while an overlapping onPacksChanged refresh fires still selects saved custom breed
+      const savedManifest = { ...pigBase.manifest, id: "startup_saved_pig", name: "启动保存小猪" };
+      const savedBundle: ReapetBundleV1 = { ...pigBase, manifest: savedManifest };
+      const extraManifest = { ...catBase.manifest, id: "startup_extra_cat", name: "并发新增猫" };
+      const extraBundle: ReapetBundleV1 = { ...catBase, manifest: extraManifest };
+
+      let listCall = 0;
+      let resolveStartupList!: (p: Array<{ id: string; name: string; rendererKind: "mesh-rig" | "procedural-cat"; builtin: boolean; manifest: PetManifestV1 }>) => void;
+      const onPacksCbs: Array<() => void> = [];
+      const startupRaceGateway = {
+        listPacks: () => {
+          listCall += 1;
+          if (listCall === 1) {
+            return new Promise<Array<{ id: string; name: string; rendererKind: "mesh-rig" | "procedural-cat"; builtin: boolean; manifest: PetManifestV1 }>>((resolve) => {
+              resolveStartupList = resolve;
+            });
+          }
+          return Promise.resolve([
+            { id: "startup_saved_pig", name: "启动保存小猪", rendererKind: "mesh-rig" as const, builtin: false, manifest: savedManifest },
+            { id: "startup_extra_cat", name: "并发新增猫", rendererKind: "procedural-cat" as const, builtin: false, manifest: extraManifest },
+          ]);
+        },
+        readPack: async (id: string) => (id === "startup_saved_pig" ? savedBundle : extraBundle),
+        importPack: async () => ({ id: "startup_saved_pig", name: "启动保存小猪", rendererKind: "mesh-rig" as const, builtin: false, manifest: savedManifest }),
+        exportPack: async () => savedBundle,
+        deletePack: async () => {},
+        onPacksChanged: async (cb: () => void) => {
+          onPacksCbs.push(cb);
+          return () => {};
+        },
+      };
+
+      const savedSettings = { ...DEFAULT_SETTINGS, breed: "startup_saved_pig" };
+      const activity = new PetSessionActivity({
+        gateway: {
+          isNative: false,
+          getState: async () => ({ settings: savedSettings, input: emptyInput(), version: APP_VERSION }),
+          updateSettings: async (p) => ({ ...savedSettings, ...p }),
+          onInput: async () => () => {},
+          onSettings: async () => () => {},
+          onAction: async () => () => {},
+          setHitRegions: async () => {},
+          resetWindowBounds: async () => "ok",
+          setTrayStatus: async () => {},
+          quitApp: async () => {},
+          dispose: vi.fn(),
+        },
+        dragPort: { beginDrag: async () => {}, onWindowMoved: async () => () => {} },
+        inputProvider: {
+          name: "mock",
+          start: async () => {},
+          stop: vi.fn(),
+          heldKeys: () => new Set(),
+          heldButtons: () => new Set(),
+          drainPulses: () => [],
+          cursor: () => null,
+        },
+        sound: { play: () => false, stopAll: vi.fn(), dispose: vi.fn() },
+        renderer: { setOptions: vi.fn(), setRecoveryRect: vi.fn(), resize: vi.fn(), hitRegions: () => [], draw: vi.fn() } as unknown as Renderer,
+        engine: new PoseEngine({ privacyMode: false, paused: false, reducedMotion: false, scale: 1, showKeyBubbles: true, idleSleepEnabled: true }),
+        characterStage: new CharacterStage(),
+        petPackGateway: startupRaceGateway,
+      });
+
+      const startPromise = activity.start();
+      await new Promise((r) => setTimeout(r, 15));
+      // 在启动第一次 listPacks() 返回前，触发第二轮 onPacksChanged 刷新
+      onPacksCbs.forEach((cb) => cb());
+      await new Promise((r) => setTimeout(r, 10));
+      resolveStartupList([
+        { id: "startup_saved_pig", name: "启动保存小猪", rendererKind: "mesh-rig", builtin: false, manifest: savedManifest },
+      ]);
+      await startPromise;
+      await new Promise((r) => setTimeout(r, 20));
+      expect(activity.getStageInfo().breed).toBe("startup_saved_pig");
+      activity.dispose();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("Round 4 回归: PreviewPetPackAdapter 在无持久存储时通过 BroadcastChannel 合并并发导入并与新页面握手同步", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    const prevBroadcast = (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+    const prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+
+    const channels = new Map<string, Set<MockBroadcastChannel>>();
+    class MockBroadcastChannel {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(private readonly name: string) {
+        let set = channels.get(name);
+        if (!set) {
+          set = new Set();
+          channels.set(name, set);
+        }
+        set.add(this);
+      }
+      postMessage(data: unknown): void {
+        for (const peer of channels.get(this.name) ?? []) {
+          if (peer !== this) {
+            peer.onmessage?.({ data } as MessageEvent);
+          }
+        }
+      }
+      close(): void {
+        channels.get(this.name)?.delete(this);
+      }
+    }
+    (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = MockBroadcastChannel;
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get() {
+        throw new Error("SecurityError: localStorage disabled");
+      },
+    });
+
+    const page1 = new PreviewPetPackAdapter("/assets/pets", "round4-page-1");
+    const page2 = new PreviewPetPackAdapter("/assets/pets", "round4-page-2");
+    let page3: PreviewPetPackAdapter | null = null;
+    try {
+      const catBase = await buildBuiltinReapetBundle("black");
+      // 两个隔离存储页同时导入不同 ID，双方均应合并保留两个包
+      await Promise.all([
+        page1.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "merge_cat_1", name: "Cat 1" } }),
+        page2.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "merge_cat_2", name: "Cat 2" } }),
+      ]);
+      expect((await page1.listPacks()).map((p) => p.id)).toEqual(["merge_cat_1", "merge_cat_2"]);
+      expect((await page2.listPacks()).map((p) => p.id)).toEqual(["merge_cat_1", "merge_cat_2"]);
+
+      // 之后新打开的第 3 个页面通过 sync-request / sync-state 握手拿到完整列表
+      page3 = new PreviewPetPackAdapter("/assets/pets", "round4-page-3");
+      expect((await page3.listPacks()).map((p) => p.id)).toEqual(["merge_cat_1", "merge_cat_2"]);
+
+      // 删除其中一个包时墓碑同步到其他页面，且不会误删另一个包
+      await page1.deletePack("merge_cat_1");
+      expect((await page2.listPacks()).map((p) => p.id)).toEqual(["merge_cat_2"]);
+      expect((await page3.listPacks()).map((p) => p.id)).toEqual(["merge_cat_2"]);
+    } finally {
+      await page1.deletePack("merge_cat_1").catch(() => {});
+      await page1.deletePack("merge_cat_2").catch(() => {});
+      page1.dispose();
+      page2.dispose();
+      page3?.dispose();
+      if (prevLocalStorageDesc) {
+        Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
+      } else {
+        delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+      }
+      if (prevBroadcast === undefined) {
+        delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      } else {
+        (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = prevBroadcast;
+      }
+      cleanup();
+    }
+  });
 });
