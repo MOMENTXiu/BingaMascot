@@ -350,10 +350,13 @@ export class PetSessionActivity {
     if (usingBingo && !bingo.isPointInCharacter(world.x, world.y) && !this.gateway.isNative) return false;
     if (!usingBingo && !this.gateway.isNative) return false;
 
-    this.downPos = { x: pt.clientX, y: pt.clientY, at: pt.now };
-    this.prevMove = { x: pt.clientX, y: pt.clientY, at: pt.now };
+    // 开始新按下前清理并作废遗留拖拽定时器与旧会话，防止旧定时器清除新 downPos
+    this.clearNativeDragTimers();
+    this.dragSessionId += 1;
     this.dragging = false;
     this.nativeDragSawMove = false;
+    this.downPos = { x: pt.clientX, y: pt.clientY, at: pt.now };
+    this.prevMove = { x: pt.clientX, y: pt.clientY, at: pt.now };
     return !this.gateway.isNative;
   }
 
@@ -406,19 +409,18 @@ export class PetSessionActivity {
   }
 
   handlePointerEnd(pt: { clientX: number; clientY: number; now: number }): void {
-    if (this.characterStage.isUsingBingo()) {
+    if (this.dragging) {
+      this.finishDrag(this.dragSessionId);
+      return;
+    }
+    if (this.characterStage.isUsingBingo() && this.downPos && !this.characterStage.isHandoverActive()) {
       const bingo = this.characterStage.getBingoController();
-      if (this.dragging) {
-        this.finishDrag(this.dragSessionId);
-        return;
-      } else if (this.downPos && !this.characterStage.isHandoverActive()) {
-        const elapsed = pt.now - this.downPos.at;
-        if (elapsed < 380) {
-          const world = this.clientToWorld(pt.clientX, pt.clientY);
-          const isDouble = pt.now - this.lastClickAt < 320;
-          this.lastClickAt = pt.now;
-          bingo.handleClick(world.x, world.y, isDouble);
-        }
+      const elapsed = pt.now - this.downPos.at;
+      if (elapsed < 380) {
+        const world = this.clientToWorld(pt.clientX, pt.clientY);
+        const isDouble = pt.now - this.lastClickAt < 320;
+        this.lastClickAt = pt.now;
+        bingo.handleClick(world.x, world.y, isDouble);
       }
     }
     this.downPos = null;
@@ -446,6 +448,14 @@ export class PetSessionActivity {
     }
   }
 
+  private clearNativeDragTimers(): void {
+    this.clearNativeDragFallback();
+    if (this.nativeDragSettleTimer !== null) {
+      globalThis.clearTimeout(this.nativeDragSettleTimer);
+      this.nativeDragSettleTimer = null;
+    }
+  }
+
   private scheduleNativeDragFallback(sessionId: number): void {
     this.clearNativeDragFallback();
     this.nativeDragFallbackTimer = globalThis.setTimeout(() => {
@@ -469,16 +479,12 @@ export class PetSessionActivity {
   private finishDrag(expectedSessionId?: number): void {
     if (expectedSessionId !== undefined && expectedSessionId !== this.dragSessionId) return;
     this.dragSessionId += 1;
-    this.clearNativeDragFallback();
-    if (this.nativeDragSettleTimer !== null) {
-      globalThis.clearTimeout(this.nativeDragSettleTimer);
-      this.nativeDragSettleTimer = null;
-    }
+    this.clearNativeDragTimers();
     this.dragging = false;
     this.nativeDragSawMove = false;
     this.downPos = null;
     this.prevMove = null;
-    if (!this.disposed && this.characterStage.isUsingBingo()) {
+    if (!this.disposed) {
       this.characterStage.getBingoController().endDrag();
     }
   }
@@ -742,11 +748,7 @@ export class PetSessionActivity {
     if (typeof cancelAnimationFrame === "function" && this.raf) {
       cancelAnimationFrame(this.raf);
     }
-    this.clearNativeDragFallback();
-    if (this.nativeDragSettleTimer !== null) {
-      globalThis.clearTimeout(this.nativeDragSettleTimer);
-      this.nativeDragSettleTimer = null;
-    }
+    this.clearNativeDragTimers();
     if (typeof window !== "undefined") {
       if (window.Bingo === this.characterStage.getBingoController()) {
         delete window.Bingo;
