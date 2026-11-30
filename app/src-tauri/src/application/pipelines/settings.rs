@@ -339,48 +339,52 @@ impl SettingsPipeline {
     }
 
     /// 原子提交“已删角色回落为默认角色”（仅持短锁完成状态校验与写盘，随后在锁外广播与同步）。
+    /// 若包已从磁盘删除但 `settings.json` 写盘失败，仍强制回落内存态并递增版本，防止前端与托盘继续展示已删角色。
     pub fn commit_fallback_breed_if_matches(
         &self,
         deleted_id: &str,
         fallback_breed: &str,
-    ) -> Result<(VersionedSettings, bool), AppError> {
+    ) -> (VersionedSettings, bool, Option<AppError>) {
         let _persist_guard = self.persist_lock.lock().unwrap();
         let mut guard = self.settings_state.lock().unwrap();
         if guard.breed != deleted_id {
             let rev = self.revision.load(Ordering::Acquire);
-            return Ok((
+            return (
                 VersionedSettings {
                     settings: guard.clone(),
                     revision: rev,
                 },
                 false,
-            ));
+                None,
+            );
         }
         let patch = build_breed_patch(fallback_breed);
         let (merged, changed) = merge_and_validate_settings(&guard, &patch);
         if !changed {
             let rev = self.revision.load(Ordering::Acquire);
-            return Ok((
+            return (
                 VersionedSettings {
                     settings: merged,
                     revision: rev,
                 },
                 false,
-            ));
+                None,
+            );
         }
-        if let Err(err) = self.store.save(&merged) {
-            log::error!("settings.json 写入失败: {err}");
-            return Err(AppError::Persistence(format!("设置写入磁盘失败: {err}")));
-        }
+        let save_err = self.store.save(&merged).err().map(|err| {
+            log::error!("删除宠物包后 settings.json 写入失败: {err}");
+            AppError::Persistence(format!("宠物包已删除，但设置写入磁盘失败: {err}"))
+        });
         *guard = merged.clone();
         let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
-        Ok((
+        (
             VersionedSettings {
                 settings: merged,
                 revision: rev,
             },
             true,
-        ))
+            save_err,
+        )
     }
 
     pub fn dispatch_fallback_effects(

@@ -115,6 +115,7 @@ export class PetSessionActivity {
   private attachedDebugRef: ReaDebug | null = null;
   private attachedPetRef: PetActor | null = null;
   private attachedBingoRef: BingoAPI | null = null;
+  private hasStarted = false;
   private raf = 0;
   private disposed = false;
   private visible = true;
@@ -236,6 +237,7 @@ export class PetSessionActivity {
       if (this.disposed) return;
     }
 
+    this.hasStarted = true;
     this.attachDebugHook();
     this.syncGlobalPetHooks();
     if (this.disposed) return;
@@ -401,12 +403,30 @@ export class PetSessionActivity {
     void this.gateway.updateSettings({ clickThrough: false });
   }
 
-  selectBreed(breed: Breed, animate = true): void {
+  private activateBreed(breed: Breed, animate: boolean): void {
     this.characterStage.activeActor()?.setHover?.(false);
-    this.settings = { ...this.settings, breed };
-    this.characterStage.selectBreed(breed, animate && !this.settings.reducedMotion && !this.settings.paused);
-    this.syncGlobalPetHooks();
+    this.characterStage.selectBreed(breed, animate);
+    if (this.hasStarted) this.syncGlobalPetHooks();
     this.notifyStageAndBreed();
+
+    const actorAtSwitch = this.characterStage.activeActor();
+    void this.characterStage
+      .getRegistry()
+      .ensureActorInitialized(breed)
+      .catch(() => {})
+      .finally(() => {
+        if (this.disposed || !this.hasStarted) return;
+        const currentActor = this.characterStage.activeActor();
+        if (currentActor !== actorAtSwitch || this.characterStage.getBreed() !== breed) {
+          this.syncGlobalPetHooks();
+          this.notifyStageAndBreed();
+        }
+      });
+  }
+
+  selectBreed(breed: Breed, animate = true): void {
+    this.settings = { ...this.settings, breed };
+    this.activateBreed(breed, animate && !this.settings.reducedMotion && !this.settings.paused);
   }
 
   switchBreedDemo(): void {
@@ -764,13 +784,10 @@ export class PetSessionActivity {
       animationEnabled: normalized.animationEnabled,
     });
     if (breedChanged) {
-      this.characterStage.activeActor()?.setHover?.(false);
-      this.characterStage.selectBreed(
+      this.activateBreed(
         normalized.breed,
         normalized.handoverAnimation && !normalized.reducedMotion && !normalized.paused,
       );
-      this.syncGlobalPetHooks();
-      this.notifyStageAndBreed();
     }
   }
 
@@ -861,6 +878,10 @@ export class PetSessionActivity {
     const pose: Pose = this.engine.update(dt, now);
     const shown: Pose = this.debugPose ?? pose;
     this.characterStage.update(dt, shown);
+    if (this.hasStarted && this.characterStage.activeActor() !== this.attachedPetRef) {
+      this.syncGlobalPetHooks();
+      this.notifyStageAndBreed();
+    }
 
     if (!render) return;
     const actorActive = this.characterStage.isActiveMotion();

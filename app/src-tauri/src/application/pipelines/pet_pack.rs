@@ -74,15 +74,14 @@ impl PetPackPipeline {
     }
 
     pub fn delete_pet_pack(&self, id: &str) -> Result<(), AppError> {
-        let (fallback_versioned, fallback_changed, packs, pack_rev) = {
+        let (fallback_versioned, fallback_changed, save_err, packs, pack_rev) = {
             let _op_guard = self.op_lock.lock().unwrap();
             self.store.delete(id)?;
-            let (versioned, changed) = self
-                .settings
-                .commit_fallback_breed_if_matches(id, "bingo")?;
+            let (versioned, changed, save_err) =
+                self.settings.commit_fallback_breed_if_matches(id, "bingo");
             let packs = self.store.list();
             let pack_rev = self.pack_revision.fetch_add(1, Ordering::AcqRel) + 1;
-            (versioned, changed, packs, pack_rev)
+            (versioned, changed, save_err, packs, pack_rev)
         };
 
         let dispatch_res = if fallback_changed {
@@ -105,6 +104,9 @@ impl PetPackPipeline {
             log::warn!("广播 pet-packs-changed 失败: {err}");
         }
 
+        if let Some(err) = save_err {
+            return Err(err);
+        }
         dispatch_res.map(|_| ())
     }
 }
@@ -218,9 +220,18 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
     struct MemSettingsStore {
+        fail_save: std::sync::atomic::AtomicBool,
         saved: Mutex<Vec<Settings>>,
+    }
+
+    impl Default for MemSettingsStore {
+        fn default() -> Self {
+            Self {
+                fail_save: std::sync::atomic::AtomicBool::new(false),
+                saved: Mutex::new(Vec::new()),
+            }
+        }
     }
 
     impl SettingsStore for MemSettingsStore {
@@ -228,6 +239,9 @@ mod tests {
             Settings::default()
         }
         fn save(&self, settings: &Settings) -> Result<(), AppError> {
+            if self.fail_save.load(Ordering::Relaxed) {
+                return Err(AppError::Persistence("disk full".into()));
+            }
             self.saved.lock().unwrap().push(settings.clone());
             Ok(())
         }
@@ -562,5 +576,65 @@ mod tests {
         };
         assert!(sanitize_startup_breed(&mut missing, &installed));
         assert_eq!(missing.breed, "bingo");
+    }
+
+    #[test]
+    fn delete_active_pack_still_falls_back_refreshes_tray_and_emits_when_settings_save_fails() {
+        let pack_store = Arc::new(MemPackStore::new());
+        let settings_store = Arc::new(MemSettingsStore::default());
+        let notifier = Arc::new(MemNotifier::default());
+        let window = Arc::new(MemWindow);
+        let tray = Arc::new(MemTray::default());
+        let input = Arc::new(MemInput);
+        let state = Arc::new(Mutex::new(Settings::default()));
+
+        let settings_pipeline = Arc::new(
+            SettingsPipeline::new(
+                state,
+                settings_store.clone(),
+                notifier.clone(),
+                window,
+                tray.clone(),
+                input,
+            )
+            .with_pet_pack_store(pack_store.clone()),
+        );
+        let pipeline = PetPackPipeline::new(
+            pack_store,
+            settings_pipeline.clone(),
+            tray.clone(),
+            notifier.clone(),
+        );
+
+        let bundle = make_bundle("custom-fail-save");
+        pipeline.import_pet_pack(&bundle).unwrap();
+        settings_pipeline.select_breed("custom-fail-save").unwrap();
+        assert_eq!(settings_pipeline.current_settings().breed, "custom-fail-save");
+
+        settings_store.fail_save.store(true, Ordering::Relaxed);
+        let err = pipeline
+            .delete_pet_pack("custom-fail-save")
+            .expect_err("settings save failure must still be surfaced");
+        assert!(matches!(err, AppError::Persistence(_)));
+
+        // 即使 settings.json 持久化失败，内存状态、pet-settings、托盘菜单与 pet-packs-changed 也必须已完成回落与刷新
+        assert!(pipeline.list_pet_packs().is_empty());
+        assert_eq!(settings_pipeline.current_settings().breed, "bingo");
+        assert_eq!(notifier.packs_changed_count.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            notifier
+                .settings_events
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .settings
+                .breed,
+            "bingo"
+        );
+        assert_eq!(
+            tray.refreshed_packs.lock().unwrap().last().unwrap(),
+            &(3, 3, vec![])
+        );
     }
 }

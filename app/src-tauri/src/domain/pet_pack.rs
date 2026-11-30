@@ -403,12 +403,9 @@ pub(crate) fn validate_reapet_bundle(
 
     let mut decoded_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(total_disk_files);
     let mut seen_paths = HashSet::with_capacity(bundle.files.len() + 1);
-    let mut total_bytes: usize = manifest_bytes.len();
-    if total_bytes > MAX_PACK_TOTAL_BYTES {
-        return Err(AppError::Validation(
-            "宠物包解码总大小超出 25 MiB 上限".into(),
-        ));
-    }
+    let mut seen_lower_paths = HashSet::with_capacity(bundle.files.len() + 1);
+    let mut non_manifest_bytes: usize = 0;
+    let mut explicit_manifest_bytes: usize = 0;
 
     for (rel_path, entry) in &bundle.files {
         if !is_safe_relative_path(rel_path) {
@@ -419,6 +416,17 @@ pub(crate) fn validate_reapet_bundle(
         if !seen_paths.insert(rel_path.as_str()) {
             return Err(AppError::Validation(format!(
                 "重复的包内文件路径: \"{rel_path}\""
+            )));
+        }
+        let lower = rel_path.to_ascii_lowercase();
+        if !seen_lower_paths.insert(lower.clone()) {
+            return Err(AppError::Validation(format!(
+                "包内存在大小写冲突路径: \"{rel_path}\""
+            )));
+        }
+        if rel_path != PET_MANIFEST_FILENAME && lower == PET_MANIFEST_FILENAME {
+            return Err(AppError::Validation(format!(
+                "包内路径与 {PET_MANIFEST_FILENAME} 大小写冲突: \"{rel_path}\""
             )));
         }
 
@@ -441,15 +449,25 @@ pub(crate) fn validate_reapet_bundle(
             }
         };
 
-        if rel_path != PET_MANIFEST_FILENAME {
-            total_bytes = total_bytes.saturating_add(bytes.len());
-            if total_bytes > MAX_PACK_TOTAL_BYTES {
-                return Err(AppError::Validation(
-                    "宠物包解码总大小（含 pet.manifest.json）超出 25 MiB 上限".into(),
-                ));
-            }
+        if rel_path == PET_MANIFEST_FILENAME {
+            explicit_manifest_bytes = bytes.len();
+        } else {
+            non_manifest_bytes = non_manifest_bytes.saturating_add(bytes.len());
             decoded_files.push((rel_path.clone(), bytes));
         }
+
+        let accounted_manifest = manifest_bytes.len().max(explicit_manifest_bytes);
+        if non_manifest_bytes.saturating_add(accounted_manifest) > MAX_PACK_TOTAL_BYTES {
+            return Err(AppError::Validation(
+                "宠物包解码总大小（含 pet.manifest.json）超出 25 MiB 上限".into(),
+            ));
+        }
+    }
+
+    if non_manifest_bytes.saturating_add(manifest_bytes.len()) > MAX_PACK_TOTAL_BYTES {
+        return Err(AppError::Validation(
+            "宠物包解码总大小（含 pet.manifest.json）超出 25 MiB 上限".into(),
+        ));
     }
 
     let file_map: HashMap<&str, &[u8]> = decoded_files
@@ -530,28 +548,104 @@ fn validate_manifest_asset_refs_and_json(
         let (anim_rel, anim_bytes) = require_asset_bytes("animations")?;
 
         let rig_json = parse_json_object(rig_rel, rig_bytes)?;
-        if !rig_json.get("bones").is_some_and(|v| v.is_array())
-            || !rig_json.get("slots").is_some_and(|v| v.is_array())
-        {
-            return Err(AppError::Validation(format!(
-                "{rig_rel} 必须包含 bones 与 slots 数组"
-            )));
+        let bones = rig_json
+            .get("bones")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| AppError::Validation(format!("{rig_rel} 必须包含 bones 数组")))?;
+        for (idx, bone) in bones.iter().enumerate() {
+            let obj = bone.as_object().ok_or_else(|| {
+                AppError::Validation(format!("{rig_rel}.bones[{idx}] 必须为对象"))
+            })?;
+            let valid_name = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let valid_x = obj
+                .get("x")
+                .and_then(|v| v.as_f64())
+                .is_some_and(f64::is_finite);
+            let valid_y = obj
+                .get("y")
+                .and_then(|v| v.as_f64())
+                .is_some_and(f64::is_finite);
+            if !valid_name || !valid_x || !valid_y {
+                return Err(AppError::Validation(format!(
+                    "{rig_rel}.bones[{idx}] 缺少有效 name 或有限坐标 x/y"
+                )));
+            }
+        }
+
+        let slots = rig_json
+            .get("slots")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| AppError::Validation(format!("{rig_rel} 必须包含 slots 数组")))?;
+        for (idx, slot) in slots.iter().enumerate() {
+            let obj = slot.as_object().ok_or_else(|| {
+                AppError::Validation(format!("{rig_rel}.slots[{idx}] 必须为对象"))
+            })?;
+            for key in ["name", "frame", "bone"] {
+                let valid = obj
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !valid {
+                    return Err(AppError::Validation(format!(
+                        "{rig_rel}.slots[{idx}].{key} 必须为非空字符串"
+                    )));
+                }
+            }
+            let mesh = obj
+                .get("mesh")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| {
+                    AppError::Validation(format!("{rig_rel}.slots[{idx}].mesh 必须为对象"))
+                })?;
+            for arr_key in ["vertices", "uvs", "indices", "weights"] {
+                if !mesh.get(arr_key).is_some_and(|v| v.is_array()) {
+                    return Err(AppError::Validation(format!(
+                        "{rig_rel}.slots[{idx}].mesh.{arr_key} 必须为数组"
+                    )));
+                }
+            }
         }
 
         let atlas_json = parse_json_object(atlas_rel, atlas_bytes)?;
-        if !atlas_json.get("frames").is_some_and(|v| v.is_object()) {
-            return Err(AppError::Validation(format!(
-                "{atlas_rel} 必须包含 frames 对象"
-            )));
+        let frames = atlas_json
+            .get("frames")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| AppError::Validation(format!("{atlas_rel} 必须包含 frames 对象")))?;
+        for (frame_key, frame_val) in frames {
+            if !frame_val.is_object() {
+                return Err(AppError::Validation(format!(
+                    "{atlas_rel}.frames[\"{frame_key}\"] 必须为对象"
+                )));
+            }
         }
 
         let anim_json = parse_json_object(anim_rel, anim_bytes)?;
-        if !anim_json.get("states").is_some_and(|v| v.is_object())
-            || !anim_json.get("parameters").is_some_and(|v| v.is_object())
-        {
-            return Err(AppError::Validation(format!(
-                "{anim_rel} 必须包含 states 与 parameters 对象"
-            )));
+        let states = anim_json
+            .get("states")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| AppError::Validation(format!("{anim_rel} 必须包含 states 对象")))?;
+        for (state_key, state_val) in states {
+            if !state_val.is_object() {
+                return Err(AppError::Validation(format!(
+                    "{anim_rel}.states[\"{state_key}\"] 必须为对象"
+                )));
+            }
+        }
+        let parameters = anim_json
+            .get("parameters")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| {
+                AppError::Validation(format!("{anim_rel} 必须包含 parameters 对象"))
+            })?;
+        for (param_key, param_val) in parameters {
+            if !param_val.is_object() {
+                return Err(AppError::Validation(format!(
+                    "{anim_rel}.parameters[\"{param_key}\"] 必须为对象"
+                )));
+            }
         }
 
         if let Some(meta_val) = assets_obj.get("walkingMeta") {
@@ -567,7 +661,18 @@ fn validate_manifest_asset_refs_and_json(
                 let bytes = files.get(rel).copied().ok_or_else(|| {
                     AppError::Validation(format!("缺少 walkingMeta 资源文件: \"{rel}\""))
                 })?;
-                let _ = parse_json_object(rel, bytes)?;
+                let walk_json = parse_json_object(rel, bytes)?;
+                let walk_frames = walk_json
+                    .get("frames")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        AppError::Validation(format!("{rel} 必须包含 frames 数组"))
+                    })?;
+                if !walk_frames.iter().all(|f| f.is_string()) {
+                    return Err(AppError::Validation(format!(
+                        "{rel}.frames 元素必须为字符串"
+                    )));
+                }
             }
         }
 
@@ -885,6 +990,41 @@ mod tests {
             utf8_entry(r##"{"fur":"#111","edge":"#222"}"##, "application/json"),
         );
         assert!(validate_reapet_bundle(&bad_cat).is_err());
+
+        // 元素级校验：bones: [null] / 缺字段 slot / 非对象 atlas frame / 非对象 animation state 必须拒绝
+        let mut null_bone = sample_mesh_bundle("custom-null-bone");
+        null_bone.files.insert(
+            "rig.json".into(),
+            utf8_entry(r#"{"bones":[null],"slots":[]}"#, "application/json"),
+        );
+        assert!(validate_reapet_bundle(&null_bone).is_err());
+
+        let mut bad_slot = sample_mesh_bundle("custom-bad-slot");
+        bad_slot.files.insert(
+            "rig.json".into(),
+            utf8_entry(
+                r#"{"bones":[{"name":"Root","x":0,"y":0}],"slots":[{"name":"S","frame":"S","bone":"Root","mesh":{"vertices":[]}}]}"#,
+                "application/json",
+            ),
+        );
+        assert!(validate_reapet_bundle(&bad_slot).is_err());
+
+        let mut bad_atlas_entry = sample_mesh_bundle("custom-bad-atlas-entry");
+        bad_atlas_entry.files.insert(
+            "atlas.json".into(),
+            utf8_entry(r#"{"frames":{"Body":null}}"#, "application/json"),
+        );
+        assert!(validate_reapet_bundle(&bad_atlas_entry).is_err());
+
+        let mut bad_anim_entry = sample_mesh_bundle("custom-bad-anim-entry");
+        bad_anim_entry.files.insert(
+            "animations.json".into(),
+            utf8_entry(
+                r#"{"parameters":{"P":null},"states":{"idle":{}}}"#,
+                "application/json",
+            ),
+        );
+        assert!(validate_reapet_bundle(&bad_anim_entry).is_err());
     }
 
     #[test]
@@ -934,5 +1074,19 @@ mod tests {
             .files
             .insert("blob3.bin".into(), utf8_entry(&chunk, "text/plain"));
         assert!(validate_reapet_bundle(&oversized_total).is_err());
+
+        // 显式携带过大 pet.manifest.json 条目也不得绕过 25 MiB 总配额
+        let mut padded_manifest = sample_mesh_bundle("custom-padded");
+        padded_manifest.files.insert(
+            "pet.manifest.json".into(),
+            utf8_entry(&"m".repeat(9 * 1024 * 1024), "application/json"),
+        );
+        padded_manifest
+            .files
+            .insert("blob1.bin".into(), utf8_entry(&chunk, "text/plain"));
+        padded_manifest
+            .files
+            .insert("blob2.bin".into(), utf8_entry(&chunk, "text/plain"));
+        assert!(validate_reapet_bundle(&padded_manifest).is_err());
     }
 }

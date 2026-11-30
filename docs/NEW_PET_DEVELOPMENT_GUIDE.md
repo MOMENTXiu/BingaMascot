@@ -94,8 +94,8 @@
      - 默认 `ParamMouthState = 0` 时两者均隐藏。
    - **状态特效图层**：`Typing_Effect`、`Sleep_Effect`、`Interaction_Effect` 使用 `state` 规则（配合 `signal` / `signalThreshold` 兜底，例如 `typingActivity >= 0.25`、`privacy >= 0.5`），实现显式切换状态与实时键鼠输入双触发。
    - 在 `pet.manifest.json` 中对应声明 `"mouthMode": "discrete"`。
-5. **物理链转换（`Physics3` → `physicsChains`）**：
-   - 将 `Pig_Live2D.physics3.json` 的 6 组 `PhysicsSettings`（`PhysicsSetting_EarL` / `EarR` → `ParamEarL` / `ParamEarR`、`PhysicsSetting_Tail` → `ParamTailAngle`、`PhysicsSetting_HeadFollow` → `ParamAngleZ`、`PhysicsSetting_ArmL` / `ArmR` → `ParamArmLAngle` / `ParamArmRAngle`）映射到 `rig.json` 的 `physicsChains`，为每条链配置二阶弹簧阻尼参数（`omega`、`zeta`、`clampAmp`、`impulseScale`/`impulseKind`）以及驱动源 `inputs` 的目标随动权重 `targetScale` 与速度导数惯性权重 `derivativeScale`（如转头加速度与身体横向位移导数驱动耳朵和卷尾摆动）。
+5. **物理链转换（参考 `Physics3` 生成 `physicsChains`）**：
+   - `convert_pig_pet.mjs` 以 `Pig_Live2D.physics3.json` 的 6 组摆动定义为参考，为 `rig.json` 生成校准后的二阶阻尼弹簧 `physicsChains`（`PhysicsSetting_EarL` / `EarR` → `ParamEarL` / `ParamEarR`、`PhysicsSetting_Tail` → `ParamTailAngle`、`PhysicsSetting_HeadFollow` → `ParamAngleZ`、`PhysicsSetting_ArmL` / `ArmR` → `ParamArmLAngle` / `ParamArmRAngle`），使用等效角频率 `omega`、阻尼比 `zeta`、幅值上限 `clampAmp`、`impulseScale`/`impulseKind` 及驱动输入权重 `targetScale` / `derivativeScale`（替代原版 Cubism 顶点半径积分），使小猪在转头、打字或被拖拽时自然回弹。
 6. **标准化信号映射（`signalMap`）与动作转换（`Motion3` / `Exp3`）**：
    - 在 `signalMap` 中把 `gazeX/Y` 映射到 `ParamEyeBallX/Y` 与 `ParamAngleX/Y`，把 `breath` 映射到 `ParamBreath` / `ParamBodyBreath` / `ParamNoseScale`，把 `typingActivity` / `sleeping` 映射到 `ParamMouthState` 与闭眼参数。
    - 将 `.motion3.json` 的贝塞尔采样与 `.exp3.json` 展平写入 `animations.json`，并补充 `hover`、`happy`、`wave`、`thinking`、`talking`、`surprised`、`dragging`、`landing` 片段，使预览状态栏与点击反应全部可用。
