@@ -33,6 +33,16 @@ pub(crate) struct Settings {
     pub input_sync_enabled: bool, // 全局输入同步授权,默认 false
 }
 
+/// 仅供 IPC 线路传输的带单调版本号设置载荷；磁盘 `settings.json` 仍保持纯净 `Settings` 结构。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VersionedSettings {
+    #[serde(flatten)]
+    pub settings: Settings,
+    #[serde(default)]
+    pub revision: u64,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -62,7 +72,7 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// 用 JSON 补丁合并:未知字段忽略、类型不符回落现值、数值越界钳制。
+    /// 用 JSON 补丁合并:未知字段忽略、类型不符逐字段回落现值、数值越界钳制。
     /// 返回新对象;`changed` 指示是否有字段实际变化。
     pub fn merged_with(&self, patch: &serde_json::Value) -> (Settings, bool) {
         merge_patch(self, patch)
@@ -74,25 +84,32 @@ impl Settings {
     }
 }
 
-/// 纯函数：将 JSON 补丁合并到当前设置并执行范围钳制与枚举回落。
+/// 纯函数：逐字段校验并合并 JSON 补丁，再执行范围钳制与枚举回落；单个坏字段不会连累同补丁内的合法字段。
 pub(crate) fn merge_patch(current: &Settings, patch: &serde_json::Value) -> (Settings, bool) {
     let mut out = current.clone();
-    let mut changed = false;
-    if !patch.is_object() {
+    let Some(pat) = patch.as_object() else {
         return (out, false);
+    };
+    let Ok(serde_json::Value::Object(mut cur)) = serde_json::to_value(current) else {
+        return (out, false);
+    };
+
+    for (k, v) in pat {
+        if !cur.contains_key(k) {
+            continue;
+        }
+        let mut probe = cur.clone();
+        probe.insert(k.clone(), v.clone());
+        if serde_json::from_value::<Settings>(serde_json::Value::Object(probe)).is_ok() {
+            cur.insert(k.clone(), v.clone());
+        }
     }
-    // 借助 serde 往返做类型校验:先合并到临时 Value 再解析,失败的键整体保留现值
-    let mut base = serde_json::to_value(current).unwrap_or(serde_json::Value::Null);
-    if let (Some(cur), Some(pat)) = (base.as_object_mut(), patch.as_object()) {
-        for (k, v) in pat {
-            if cur.contains_key(k) {
-                cur.insert(k.clone(), v.clone());
-            }
-        }
-        if let Ok(parsed) = serde_json::from_value::<Settings>(base) {
-            changed = parsed != *current;
-            out = sanitize(parsed);
-        }
+
+    let mut changed = false;
+    if let Ok(parsed) = serde_json::from_value::<Settings>(serde_json::Value::Object(cur)) {
+        let sanitized = sanitize(parsed);
+        changed = sanitized != *current;
+        out = sanitized;
     }
     (out, changed)
 }
@@ -101,6 +118,9 @@ pub(crate) fn merge_patch(current: &Settings, patch: &serde_json::Value) -> (Set
 pub(crate) fn sanitize(mut s: Settings) -> Settings {
     s.keyboard_volume = s.keyboard_volume.clamp(0, 100);
     s.mouse_volume = s.mouse_volume.clamp(0, 100);
+    if !s.scale.is_finite() {
+        s.scale = 1.0;
+    }
     s.scale = s.scale.clamp(0.65, 1.40);
     if !matches!(s.keyboard_tone.as_str(), "mx-clear" | "mx-blue") {
         s.keyboard_tone = "mx-clear".into();
@@ -156,5 +176,20 @@ mod tests {
         assert!(!changed);
         assert_eq!(merged.scale, 1.0);
         assert!(!merged.paused);
+    }
+
+    #[test]
+    fn merge_bad_field_does_not_reject_valid_siblings() {
+        let base = Settings::default();
+        let patch = serde_json::json!({
+            "paused": true,
+            "keyboardVolume": 50.5,
+            "breed": "black"
+        });
+        let (merged, changed) = base.merged_with(&patch);
+        assert!(changed);
+        assert!(merged.paused);
+        assert_eq!(merged.breed, "black");
+        assert_eq!(merged.keyboard_volume, 50);
     }
 }

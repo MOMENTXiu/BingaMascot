@@ -1,8 +1,8 @@
-//! 窗口行为适配器：拖动 / 重置位置 / 尺寸校准 / 命中区域白名单穿透 watcher。
+//! 窗口行为适配器：拖动 / 主屏物理坐标居中重置 / 尺寸校准 / 命中区域白名单穿透 watcher。
 
 use std::sync::{Arc, Mutex};
 
-use tauri::{AppHandle, Emitter, LogicalPosition, Manager, PhysicalSize, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
 use crate::domain::error::AppError;
 use crate::domain::input::{is_interactive_at, CursorPos, HitRegion};
@@ -55,24 +55,50 @@ pub(crate) fn begin_drag(app: &AppHandle) -> Result<(), AppError> {
         .map_err(|e| AppError::Window(e.to_string()))
 }
 
-pub(crate) fn apply_reset_position(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let centered = win.current_monitor().ok().flatten().map(|m| {
-            let msize = m.size();
-            let mscale = m.scale_factor();
-            let logical_w = msize.width as f64 / mscale;
-            let logical_h = msize.height as f64 / mscale;
-            LogicalPosition::new((logical_w - WINDOW_W) / 2.0, (logical_h - WINDOW_H) / 2.0)
+/// 纯函数：根据显示器物理原点、物理尺寸与窗口物理尺寸，计算同一物理坐标系下的居中坐标。
+pub(crate) fn compute_primary_center_pos(
+    monitor_pos: (i32, i32),
+    monitor_size: (u32, u32),
+    window_size: (u32, u32),
+) -> (i32, i32) {
+    let mx = i64::from(monitor_pos.0);
+    let my = i64::from(monitor_pos.1);
+    let mw = i64::from(monitor_size.0);
+    let mh = i64::from(monitor_size.1);
+    let ww = i64::from(window_size.0);
+    let wh = i64::from(window_size.1);
+    ((mx + (mw - ww) / 2) as i32, (my + (mh - wh) / 2) as i32)
+}
+
+pub(crate) fn apply_reset_position(app: &AppHandle) -> Result<(), AppError> {
+    let win = app
+        .get_webview_window("main")
+        .ok_or_else(|| AppError::Window("main 窗口不存在".into()))?;
+
+    let monitor = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.current_monitor().ok().flatten());
+
+    if let Some(m) = monitor {
+        let mpos = m.position();
+        let msize = m.size();
+        let wsize = win.outer_size().unwrap_or_else(|_| {
+            let s = m.scale_factor();
+            PhysicalSize::new((WINDOW_W * s).round() as u32, (WINDOW_H * s).round() as u32)
         });
-        match centered {
-            Some(pos) => {
-                let _ = win.set_position(pos);
-            }
-            None => {
-                let _ = win.center();
-            }
-        }
+        let (x, y) = compute_primary_center_pos(
+            (mpos.x, mpos.y),
+            (msize.width, msize.height),
+            (wsize.width, wsize.height),
+        );
+        win.set_position(PhysicalPosition::new(x, y))
+            .map_err(|e| AppError::Window(e.to_string()))?;
+    } else {
+        win.center().map_err(|e| AppError::Window(e.to_string()))?;
     }
+    Ok(())
 }
 
 pub(crate) fn reset_window_bounds(
@@ -131,4 +157,32 @@ pub(crate) fn spawn_clickthrough_watcher(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_primary_center_pos_handles_origin_and_multi_monitor_offsets() {
+        // 标准主屏 (0,0), 1920x1080, 窗口 564x480
+        assert_eq!(
+            compute_primary_center_pos((0, 0), (1920, 1080), (564, 480)),
+            (678, 300)
+        );
+
+        // Retina 2x 主屏 (0,0), 2880x1800, 窗口 1128x960
+        assert_eq!(
+            compute_primary_center_pos((0, 0), (2880, 1800), (1128, 960)),
+            (876, 420)
+        );
+
+        // 副屏在主屏左侧（负坐标），主屏本身位于 (2560, 0) 而非 (0,0) 时居中到主屏内部而非跨屏接缝
+        let pos = compute_primary_center_pos((2560, 120), (1920, 1080), (564, 480));
+        assert_eq!(pos, (2560 + 678, 120 + 300));
+
+        // 若使用副屏位于负坐标 (-2560, 0) 的绝对物理原点，同样落在副屏居中而不偏移到接缝
+        let neg = compute_primary_center_pos((-2560, 0), (2560, 1440), (564, 480));
+        assert_eq!(neg, (-2560 + 998, 480));
+    }
 }

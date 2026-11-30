@@ -15,9 +15,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::adapters::window_adapter::cursor_in_window;
 use crate::domain::error::AppError;
 use crate::domain::input::{
-    evaluate_permissions, now_ms, stabilize_trackpad_cursor, CapabilityState, CursorPos,
-    InputCapability, InputFrame, PanelStatus, PointingDevice, PulseEvent, ScrollTracker, NO_CURSOR,
-    SCROLL_MAY_BEGIN,
+    current_status_revision, evaluate_permissions, filter_frame_for_privacy, next_status_revision,
+    now_ms, stabilize_trackpad_cursor, CapabilityState, CursorPos, InputCapability, InputFrame,
+    PanelStatus, PointingDevice, PulseEvent, ScrollTracker, NO_CURSOR, SCROLL_MAY_BEGIN,
 };
 use crate::domain::settings::Settings;
 use crate::providers::InputPermissionGateway;
@@ -125,6 +125,19 @@ pub(crate) fn request_input_monitoring() {
             CGRequestListenEventAccess();
         }
     }
+    let input_mon = unsafe { CGPreflightListenEventAccess() };
+    let ax_trusted = unsafe { AXIsProcessTrusted() };
+    if let Ok(mut guard) = STATUS.lock() {
+        if let Some(status) = guard.as_mut() {
+            if status.permissions.input_monitoring != input_mon
+                || status.permissions.accessibility != ax_trusted
+            {
+                status.permissions.input_monitoring = input_mon;
+                status.permissions.accessibility = ax_trusted;
+                status.revision = next_status_revision();
+            }
+        }
+    }
 }
 
 pub(crate) fn open_privacy_settings() -> Result<(), AppError> {
@@ -190,19 +203,29 @@ impl InputService {
 
 pub(crate) fn snapshot_frame() -> InputFrame {
     let status = STATUS.lock().unwrap().clone().unwrap_or(PanelStatus {
+        revision: current_status_revision(),
         permissions: evaluate_permissions(false, false, false, false, false, false),
         privacy: false,
         system_privacy: false,
         paused: false,
         typing_active: false,
     });
+    let (keys, buttons, pulses) = filter_frame_for_privacy(
+        vec![],
+        vec![],
+        vec![],
+        status.privacy,
+        status.system_privacy,
+        status.paused,
+    );
     InputFrame {
         seq: 0,
-        keys: vec![],
-        buttons: vec![],
+        revision: status.revision,
+        keys,
+        buttons,
         cursor: NO_CURSOR,
         pointing_device: Some(PointingDevice::Mouse),
-        pulses: vec![],
+        pulses,
         privacy: status.privacy,
         system_privacy: status.system_privacy,
         typing_active: status.typing_active,
@@ -444,7 +467,7 @@ fn input_loop(
     let mut tap_fail_count: u32 = 0;
     let mut next_permission_check = Instant::now();
     let mut next_retry = Instant::now();
-    let mut previous_frame = None;
+    let mut previous_frame: Option<InputFrame> = None;
     let mut last_emitted_cursor: Option<CursorPos> = None;
     let mut pointing_device = PointingDevice::Mouse;
     let mut seq = 1;
@@ -504,7 +527,8 @@ fn input_loop(
         if let Some(device) = state.pointing_device.take() {
             pointing_device = device;
         }
-        let status = PanelStatus {
+        let mut status = PanelStatus {
+            revision: 0,
             permissions: evaluate_permissions(
                 enabled,
                 input_mon,
@@ -521,13 +545,22 @@ fn input_loop(
                     .last_keydown
                     .is_some_and(|at| at.elapsed() < TYPING_ACTIVE),
         };
+        let (keys, buttons, pulses) = filter_frame_for_privacy(
+            state.keys.iter().copied().map(str::to_owned).collect(),
+            state.buttons.iter().copied().map(str::to_owned).collect(),
+            std::mem::take(&mut state.pulses),
+            privacy,
+            secure,
+            paused,
+        );
         let mut frame = InputFrame {
             seq: 0,
-            keys: state.keys.iter().copied().map(str::to_owned).collect(),
-            buttons: state.buttons.iter().copied().map(str::to_owned).collect(),
+            revision: 0,
+            keys,
+            buttons,
             cursor: NO_CURSOR,
             pointing_device: Some(pointing_device),
-            pulses: std::mem::take(&mut state.pulses),
+            pulses,
             privacy,
             system_privacy: secure,
             typing_active: status.typing_active,
@@ -558,16 +591,23 @@ fn input_loop(
         }
         let status_changed = {
             let mut last = STATUS.lock().unwrap();
-            let changed = last.as_ref() != Some(&status);
+            let changed = last.as_ref().map_or(true, |prev| !prev.same_state(&status));
             if changed {
+                status.revision = next_status_revision();
                 *last = Some(status.clone());
+            } else if let Some(prev) = last.as_ref() {
+                status.revision = prev.revision;
             }
             changed
         };
         if status_changed {
             on_status_change(&settings_snapshot, running, &status);
         }
-        if previous_frame.as_ref() != Some(&frame) {
+        frame.revision = status.revision;
+        if previous_frame
+            .as_ref()
+            .map_or(true, |prev| !prev.same_payload(&frame))
+        {
             frame.seq = seq;
             let _ = app.emit_to("main", "pet-input", &frame);
             seq += 1;

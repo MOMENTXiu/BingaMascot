@@ -69,12 +69,10 @@ impl PermissionPipeline {
         listener_running: bool,
         panel_status: Option<&PanelStatus>,
     ) {
-        self.tray.set_listener_running(listener_running);
         let health = compute_tray_health(settings, listener_running, self.tray.is_mono_mode());
-        if let Err(err) = self.tray.apply_icon(health.icon_state) {
+        if let Err(err) = self.tray.sync_health(settings, listener_running, health) {
             log::warn!("同步输入监听托盘图标失败: {err}");
         }
-        self.tray.set_tooltip(health.tooltip);
         if let Some(status) = panel_status {
             let _ = self.notifier.emit_panel_status(status);
         }
@@ -85,7 +83,8 @@ impl PermissionPipeline {
 mod tests {
     use super::*;
     use crate::domain::input::{Permissions, NO_CURSOR};
-    use crate::domain::tray::TrayIconState;
+    use crate::domain::settings::VersionedSettings;
+    use crate::domain::tray::{TrayHealthPresentation, TrayIconState};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
@@ -134,6 +133,7 @@ mod tests {
             let supported = current != CapabilityState::Unsupported;
             InputFrame {
                 seq: 0,
+                revision: 1,
                 keys: vec![],
                 buttons: vec![],
                 cursor: NO_CURSOR,
@@ -194,21 +194,35 @@ mod tests {
 
     impl TrayGateway for MockTray {
         fn sync_menu_checks(&self, _settings: &Settings) {}
-        fn apply_icon(&self, state: TrayIconState) -> Result<(), AppError> {
-            self.icons.lock().unwrap().push(state);
+        fn sync_for_settings(&self, _settings: &Settings) -> Result<(), AppError> {
             Ok(())
         }
-        fn set_tooltip(&self, tooltip: &str) {
-            self.tooltips.lock().unwrap().push(tooltip.to_string());
+        fn sync_health(
+            &self,
+            _settings: &Settings,
+            listener_running: bool,
+            health: TrayHealthPresentation,
+        ) -> Result<(), AppError> {
+            self.running.store(listener_running, Ordering::Relaxed);
+            self.icons.lock().unwrap().push(health.icon_state);
+            self.tooltips
+                .lock()
+                .unwrap()
+                .push(health.tooltip.to_string());
+            Ok(())
         }
-        fn set_mono_mode(&self, enabled: bool) {
-            self.mono.store(enabled, Ordering::Relaxed);
+        fn toggle_mono_mode(&self, _settings: &Settings) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn apply_status_override(
+            &self,
+            _state: TrayIconState,
+            _settings: &Settings,
+        ) -> Result<(), AppError> {
+            Ok(())
         }
         fn is_mono_mode(&self) -> bool {
             self.mono.load(Ordering::Relaxed)
-        }
-        fn set_listener_running(&self, running: bool) {
-            self.running.store(running, Ordering::Relaxed);
         }
         fn is_listener_running(&self) -> bool {
             self.running.load(Ordering::Relaxed)
@@ -221,7 +235,7 @@ mod tests {
     }
 
     impl SettingsNotifier for MockNotifier {
-        fn emit_settings(&self, _settings: &Settings) -> Result<(), AppError> {
+        fn emit_settings(&self, _payload: &VersionedSettings) -> Result<(), AppError> {
             Ok(())
         }
         fn emit_panel_status(&self, status: &PanelStatus) -> Result<(), AppError> {
@@ -287,7 +301,6 @@ mod tests {
         assert_eq!(input.open_calls.load(Ordering::Relaxed), 0);
         assert!(!frame.permissions.supported);
 
-        // Unsupported 平台调用 open_privacy_settings 应自然降级成功且不触发系统命令
         assert!(pipeline.open_privacy_settings().is_ok());
         assert_eq!(input.open_calls.load(Ordering::Relaxed), 0);
     }
@@ -327,6 +340,7 @@ mod tests {
             ..Settings::default()
         };
         let status = PanelStatus {
+            revision: 1,
             permissions: Permissions {
                 input_monitoring: false,
                 accessibility: false,

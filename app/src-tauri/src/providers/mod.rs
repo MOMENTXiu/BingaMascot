@@ -2,8 +2,8 @@
 
 use crate::domain::error::AppError;
 use crate::domain::input::{CapabilityState, HitRegion, InputCapability, InputFrame, PanelStatus};
-use crate::domain::settings::Settings;
-use crate::domain::tray::TrayIconState;
+use crate::domain::settings::{Settings, VersionedSettings};
+use crate::domain::tray::{TrayHealthPresentation, TrayIconState};
 
 /// 设置持久化存储契约：负责从持久介质加载与原子写盘。
 pub(crate) trait SettingsStore: Send + Sync {
@@ -13,10 +13,10 @@ pub(crate) trait SettingsStore: Send + Sync {
     fn save(&self, settings: &Settings) -> Result<(), AppError>;
 }
 
-/// 设置与面板状态广播契约：向前端视图通知配置或监听状态变化。
+/// 设置与面板状态广播契约：向前端视图通知带单调版本号的配置或监听状态变化。
 pub(crate) trait SettingsNotifier: Send + Sync {
     /// 广播完整设置快照（`pet-settings`）。
-    fn emit_settings(&self, settings: &Settings) -> Result<(), AppError>;
+    fn emit_settings(&self, payload: &VersionedSettings) -> Result<(), AppError>;
     /// 向设置面板推送权限与隐私状态（`panel-status`）。
     fn emit_panel_status(&self, status: &PanelStatus) -> Result<(), AppError>;
 }
@@ -44,14 +44,23 @@ pub(crate) trait InputPermissionGateway: Send + Sync {
     fn open_privacy_settings(&self) -> Result<(), AppError>;
 }
 
-/// 系统托盘网关契约：封装菜单勾选状态、图标切换与悬停提示。
+/// 系统托盘网关契约：封装菜单勾选状态、图标切换与悬停提示（需保证并发/主线程时序安全）。
 pub(crate) trait TrayGateway: Send + Sync {
     fn sync_menu_checks(&self, settings: &Settings);
-    fn apply_icon(&self, state: TrayIconState) -> Result<(), AppError>;
-    fn set_tooltip(&self, tooltip: &str);
-    fn set_mono_mode(&self, enabled: bool);
+    fn sync_for_settings(&self, settings: &Settings) -> Result<(), AppError>;
+    fn sync_health(
+        &self,
+        settings: &Settings,
+        listener_running: bool,
+        health: TrayHealthPresentation,
+    ) -> Result<(), AppError>;
+    fn toggle_mono_mode(&self, settings: &Settings) -> Result<(), AppError>;
+    fn apply_status_override(
+        &self,
+        state: TrayIconState,
+        settings: &Settings,
+    ) -> Result<(), AppError>;
     fn is_mono_mode(&self) -> bool;
-    fn set_listener_running(&self, running: bool);
     fn is_listener_running(&self) -> bool;
 }
 

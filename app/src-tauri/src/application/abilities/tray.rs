@@ -2,13 +2,9 @@
 
 use crate::domain::error::AppError;
 use crate::domain::settings::Settings;
-use crate::domain::tray::{tray_state_for_mode, tray_tooltip, TrayIconState};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TrayHealthPresentation {
-    pub icon_state: TrayIconState,
-    pub tooltip: &'static str,
-}
+use crate::domain::tray::{
+    tray_state_for_mode, tray_tooltip, TrayHealthPresentation, TrayIconState,
+};
 
 /// 计算给定设置与单色模式下的托盘图标状态。
 pub(crate) fn compute_tray_state(
