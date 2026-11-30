@@ -123,8 +123,8 @@ export function validateManifest(manifest) {
     } else {
       assertFiniteNum(sa.sourceSize.w, "stageAlignment.sourceSize.w", errors);
       assertFiniteNum(sa.sourceSize.h, "stageAlignment.sourceSize.h", errors);
-      if (sa.sourceSize.w <= 0 || sa.sourceSize.h <= 0) {
-        errors.push("stageAlignment.sourceSize.w and h must be > 0");
+      if (sa.sourceSize.w <= 0 || sa.sourceSize.w > 16384 || sa.sourceSize.h <= 0 || sa.sourceSize.h > 16384) {
+        errors.push("stageAlignment.sourceSize.w and h must be in (0, 16384]");
       }
     }
     if (!sa.groundAnchor || typeof sa.groundAnchor !== "object") {
@@ -132,14 +132,38 @@ export function validateManifest(manifest) {
     } else {
       assertFiniteNum(sa.groundAnchor.x, "stageAlignment.groundAnchor.x", errors);
       assertFiniteNum(sa.groundAnchor.y, "stageAlignment.groundAnchor.y", errors);
+      if (Math.abs(sa.groundAnchor.x) > 100000 || Math.abs(sa.groundAnchor.y) > 100000) {
+        errors.push("stageAlignment.groundAnchor coordinates must be in [-100000, 100000]");
+      }
+    }
+    if (sa.worldAnchor !== undefined) {
+      if (!sa.worldAnchor || typeof sa.worldAnchor !== "object") {
+        errors.push("stageAlignment.worldAnchor must be an object");
+      } else {
+        assertFiniteNum(sa.worldAnchor.x, "stageAlignment.worldAnchor.x", errors);
+        assertFiniteNum(sa.worldAnchor.y, "stageAlignment.worldAnchor.y", errors);
+        if (Math.abs(sa.worldAnchor.x) > 100000 || Math.abs(sa.worldAnchor.y) > 100000) {
+          errors.push("stageAlignment.worldAnchor coordinates must be in [-100000, 100000]");
+        }
+      }
     }
     if (sa.targetWorldHeight !== undefined) {
       assertFiniteNum(sa.targetWorldHeight, "stageAlignment.targetWorldHeight", errors);
-      if (sa.targetWorldHeight <= 0) errors.push("stageAlignment.targetWorldHeight must be > 0");
+      if (sa.targetWorldHeight <= 0 || sa.targetWorldHeight > 10000) {
+        errors.push("stageAlignment.targetWorldHeight must be in (0, 10000]");
+      }
     }
     if (sa.assetToWorld !== undefined) {
       assertFiniteNum(sa.assetToWorld, "stageAlignment.assetToWorld", errors);
-      if (sa.assetToWorld <= 0) errors.push("stageAlignment.assetToWorld must be > 0");
+      if (sa.assetToWorld <= 0 || sa.assetToWorld > 100) {
+        errors.push("stageAlignment.assetToWorld must be in (0, 100]");
+      }
+    }
+    if (sa.renderMargin !== undefined) {
+      assertFiniteNum(sa.renderMargin, "stageAlignment.renderMargin", errors);
+      if (sa.renderMargin < 0 || sa.renderMargin > 4096) {
+        errors.push("stageAlignment.renderMargin must be in [0, 4096]");
+      }
     }
   }
 
@@ -336,9 +360,9 @@ function validateAssetJsonStructure(field, relPath, parsed, errors) {
         if (
           s.mesh.vertices.some((n) => typeof n !== "number" || !Number.isFinite(n)) ||
           s.mesh.uvs.some((n) => typeof n !== "number" || !Number.isFinite(n)) ||
-          s.mesh.normalized.some((n) => typeof n !== "number" || !Number.isFinite(n))
+          s.mesh.normalized.some((n) => typeof n !== "number" || !Number.isFinite(n) || n < 0 || n > 1)
         ) {
-          errors.push(`rig (${relPath}) slots[${idx}].mesh vertices/uvs/normalized must be finite numbers`);
+          errors.push(`rig (${relPath}) slots[${idx}].mesh vertices/uvs must be finite numbers and normalized in [0, 1]`);
         }
         if (
           s.mesh.indices.some(

@@ -114,6 +114,68 @@ function normalizeDeleteVersion(
   };
 }
 
+type PersistedPackEntry =
+  | {
+      id: string;
+      kind: "upsert";
+      version: MutationVersion;
+      record: StoredPackRecord;
+    }
+  | {
+      id: string;
+      kind: "delete";
+      version: MutationVersion;
+    };
+
+function makeUpsertEntry(record: StoredPackRecord): PersistedPackEntry {
+  const version = versionOfRecord(record);
+  return {
+    id: record.id,
+    kind: "upsert",
+    version,
+    record: record.version ? record : { ...record, version },
+  };
+}
+
+function makeDeleteEntry(id: string, version: MutationVersion): PersistedPackEntry {
+  return {
+    id,
+    kind: "delete",
+    version,
+  };
+}
+
+function normalizePersistedEntry(raw: unknown): PersistedPackEntry | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.id !== "string" || !obj.id) return null;
+  if (obj.kind === "delete" && obj.version && typeof obj.version === "object") {
+    return {
+      id: obj.id,
+      kind: "delete",
+      version: obj.version as MutationVersion,
+    };
+  }
+  if (obj.kind === "upsert" && obj.record && typeof obj.record === "object") {
+    const record = obj.record as StoredPackRecord;
+    const version =
+      obj.version && typeof obj.version === "object"
+        ? (obj.version as MutationVersion)
+        : versionOfRecord(record);
+    return {
+      id: obj.id,
+      kind: "upsert",
+      version,
+      record: record.version ? record : { ...record, version },
+    };
+  }
+  if (obj.summary && obj.bundle) {
+    const record = obj as unknown as StoredPackRecord;
+    return makeUpsertEntry(record);
+  }
+  return null;
+}
+
 function guessMimeAndEncoding(relPath: string): { encoding: "utf8" | "base64"; mime: string } {
   const lower = relPath.toLowerCase();
   if (lower.endsWith(".json")) return { encoding: "utf8", mime: "application/json" };
@@ -214,9 +276,11 @@ export class PreviewPetPackAdapter implements PetPackGateway {
   private readonly clientId = createClientId();
   private lamportClock = 0;
   private opSeq = 0;
+  private disposed = false;
   private channel: BroadcastChannel | null = null;
   private storageHandler: ((ev: StorageEvent) => void) | null = null;
   private dbPromise: Promise<IDBDatabase | null> | null = null;
+  private readonly hydratePromise: Promise<void>;
 
   constructor(
     private readonly basePetsUrl = "/assets/pets",
@@ -224,6 +288,7 @@ export class PreviewPetPackAdapter implements PetPackGateway {
   ) {
     this.shared = getSharedFallbackStore(storageKey);
     this.setupCrossTabSync();
+    this.hydratePromise = this.hydrateFromPersistence();
   }
 
   private nextVersion(kind: MutationKind): MutationVersion {
@@ -273,6 +338,7 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       this.storageHandler = (ev: StorageEvent) => {
         if (ev.key === this.storageKey) {
+          this.readLocalStorageEntries();
           this.emitOwnListeners();
         }
       };
@@ -311,6 +377,13 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     return true;
   }
 
+  private applyPersistedEntryToShared(entry: PersistedPackEntry): boolean {
+    if (entry.kind === "delete") {
+      return this.applyIncomingDelete(entry.id, entry.version);
+    }
+    return this.applyIncomingRecord(entry.record);
+  }
+
   private handleChannelMessage(raw: unknown): void {
     const data = raw as
       | {
@@ -345,39 +418,57 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     }
 
     let changed = false;
+    const incomingEntries: PersistedPackEntry[] = [];
     if (data.type === "upsert" && data.record) {
-      changed = this.applyIncomingRecord(data.record);
+      const entry = makeUpsertEntry(data.record);
+      if (this.applyPersistedEntryToShared(entry)) {
+        changed = true;
+        incomingEntries.push(entry);
+      }
     } else if (data.type === "delete" && typeof data.id === "string") {
       const ver = normalizeDeleteVersion(
         data.version ?? data.deletedAt,
         Date.now(),
       );
-      changed = this.applyIncomingDelete(data.id, ver);
+      const entry = makeDeleteEntry(data.id, ver);
+      if (this.applyPersistedEntryToShared(entry)) {
+        changed = true;
+        incomingEntries.push(entry);
+      }
     } else if (data.type === "sync-state") {
       if (Array.isArray(data.tombstones)) {
         for (const [id, verOrTs] of data.tombstones) {
-          if (this.applyIncomingDelete(id, normalizeDeleteVersion(verOrTs, Date.now()))) {
+          const entry = makeDeleteEntry(id, normalizeDeleteVersion(verOrTs, Date.now()));
+          if (this.applyPersistedEntryToShared(entry)) {
             changed = true;
+            incomingEntries.push(entry);
           }
         }
       }
       if (Array.isArray(data.records)) {
         for (const [, rec] of data.records) {
-          if (this.applyIncomingRecord(rec)) {
+          const entry = makeUpsertEntry(rec);
+          if (this.applyPersistedEntryToShared(entry)) {
             changed = true;
+            incomingEntries.push(entry);
           }
         }
       }
     } else if (data.type === "sync" && Array.isArray(data.records)) {
       for (const [, rec] of data.records) {
-        if (this.applyIncomingRecord(rec)) {
+        const entry = makeUpsertEntry(rec);
+        if (this.applyPersistedEntryToShared(entry)) {
           changed = true;
+          incomingEntries.push(entry);
         }
       }
     }
 
     if (changed) {
       this.emitOwnListeners();
+      if (incomingEntries.length > 0 && !this.disposed) {
+        void this.persistEntries(incomingEntries).catch(() => {});
+      }
     }
   }
 
@@ -434,32 +525,80 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     return this.dbPromise;
   }
 
-  private readLocalStorageMap(): Map<string, StoredPackRecord> {
-    const storage = getSafeLocalStorage();
-    if (!storage || this.shared.degraded) {
-      return new Map(this.shared.records);
-    }
-    try {
-      const raw = storage.getItem(this.storageKey);
-      if (!raw) return new Map(this.shared.records);
-      const parsed = JSON.parse(raw) as Record<string, StoredPackRecord>;
-      for (const rec of Object.values(parsed)) {
-        this.applyIncomingRecord(rec);
+  private async hydrateFromPersistence(): Promise<void> {
+    if (this.disposed) return;
+    let changed = this.readLocalStorageEntries();
+    const db = await this.openDb();
+    if (!db || this.disposed) {
+      if (changed && !this.disposed) {
+        this.emitOwnListeners();
       }
-      return new Map(this.shared.records);
-    } catch {
-      return new Map(this.shared.records);
+      return;
+    }
+    const entries = await this.readAllIdbEntries(db);
+    if (entries) {
+      for (const entry of entries) {
+        if (this.applyPersistedEntryToShared(entry)) {
+          changed = true;
+        }
+      }
+    }
+    if (changed && !this.disposed) {
+      this.emitOwnListeners();
     }
   }
 
-  private writeLocalStorageMap(map: Map<string, StoredPackRecord>): void {
-    const snapshot = Array.from(map.entries());
-    this.shared.records.clear();
-    for (const [k, v] of snapshot) this.shared.records.set(k, v);
+  private readLocalStorageEntries(): boolean {
     const storage = getSafeLocalStorage();
-    if (!storage) return;
+    if (!storage || this.shared.degraded) {
+      return false;
+    }
     try {
-      storage.setItem(this.storageKey, JSON.stringify(Object.fromEntries(snapshot)));
+      const raw = storage.getItem(this.storageKey);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      let changed = false;
+      for (const val of Object.values(parsed)) {
+        const entry = normalizePersistedEntry(val);
+        if (entry && this.applyPersistedEntryToShared(entry)) {
+          changed = true;
+        }
+      }
+      return changed;
+    } catch {
+      return false;
+    }
+  }
+
+  private persistLocalStorageEntries(entries: PersistedPackEntry[]): void {
+    const storage = getSafeLocalStorage();
+    if (!storage) {
+      this.shared.degraded = true;
+      return;
+    }
+    try {
+      const raw = storage.getItem(this.storageKey);
+      const merged = new Map<string, PersistedPackEntry>();
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        for (const val of Object.values(parsed)) {
+          const existing = normalizePersistedEntry(val);
+          if (!existing) continue;
+          const cur = merged.get(existing.id);
+          if (!cur || compareMutationVersion(existing.version, cur.version) > 0) {
+            merged.set(existing.id, existing);
+          }
+        }
+      }
+      for (const incoming of entries) {
+        const existing = merged.get(incoming.id);
+        if (!existing || compareMutationVersion(incoming.version, existing.version) > 0) {
+          merged.set(incoming.id, incoming);
+        } else if (compareMutationVersion(incoming.version, existing.version) < 0) {
+          this.applyPersistedEntryToShared(existing);
+        }
+      }
+      storage.setItem(this.storageKey, JSON.stringify(Object.fromEntries(merged.entries())));
       this.shared.degraded = false;
     } catch {
       // 超过 localStorage 配额或被安全策略阻止时切换为跨实例共享内存权威视图
@@ -467,81 +606,140 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     }
   }
 
-  private async getAllRecords(): Promise<StoredPackRecord[]> {
-    const db = await this.openDb();
-    if (!db) {
-      return Array.from(this.readLocalStorageMap().values());
-    }
+  private readAllIdbEntries(db: IDBDatabase): Promise<PersistedPackEntry[] | null> {
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(STORE_NAME, "readonly");
         const store = tx.objectStore(STORE_NAME);
         const req = store.getAll();
-        req.onsuccess = () => resolve((req.result as StoredPackRecord[]) ?? []);
-        req.onerror = () => resolve(Array.from(this.readLocalStorageMap().values()));
+        req.onsuccess = () => {
+          const rawList = Array.isArray(req.result) ? (req.result as unknown[]) : [];
+          const out: PersistedPackEntry[] = [];
+          for (const item of rawList) {
+            const entry = normalizePersistedEntry(item);
+            if (entry) out.push(entry);
+          }
+          resolve(out);
+        };
+        req.onerror = () => resolve(null);
       } catch {
-        resolve(Array.from(this.readLocalStorageMap().values()));
+        resolve(null);
       }
     });
   }
 
-  private async getRecord(id: string): Promise<StoredPackRecord | undefined> {
-    const db = await this.openDb();
-    if (!db) {
-      return this.readLocalStorageMap().get(id);
-    }
+  private readIdbEntry(
+    db: IDBDatabase,
+    id: string,
+  ): Promise<PersistedPackEntry | null | "error"> {
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(STORE_NAME, "readonly");
         const req = tx.objectStore(STORE_NAME).get(id);
-        req.onsuccess = () => resolve((req.result as StoredPackRecord | undefined) ?? undefined);
-        req.onerror = () => resolve(this.readLocalStorageMap().get(id));
+        req.onsuccess = () => resolve(normalizePersistedEntry(req.result));
+        req.onerror = () => resolve("error");
       } catch {
-        resolve(this.readLocalStorageMap().get(id));
+        resolve("error");
       }
     });
   }
 
-  private async putRecord(record: StoredPackRecord): Promise<void> {
-    const db = await this.openDb();
-    if (!db) {
-      const map = this.readLocalStorageMap();
-      map.set(record.id, record);
-      this.writeLocalStorageMap(map);
-      return;
-    }
-    this.shared.records.set(record.id, record);
-    await new Promise<void>((resolve, reject) => {
+  private persistIdbEntries(
+    db: IDBDatabase,
+    entries: PersistedPackEntry[],
+  ): Promise<PersistedPackEntry[]> {
+    return new Promise((resolve, reject) => {
       try {
         const tx = db.transaction(STORE_NAME, "readwrite");
-        tx.objectStore(STORE_NAME).put(record);
-        tx.oncomplete = () => resolve();
+        const store = tx.objectStore(STORE_NAME);
+        const winnersToApply: PersistedPackEntry[] = [];
+        for (const incoming of entries) {
+          const getReq = store.get(incoming.id);
+          getReq.onsuccess = () => {
+            const existing = normalizePersistedEntry(getReq.result);
+            if (existing && compareMutationVersion(incoming.version, existing.version) <= 0) {
+              if (compareMutationVersion(incoming.version, existing.version) < 0) {
+                winnersToApply.push(existing);
+              }
+              return;
+            }
+            try {
+              store.put(incoming);
+            } catch (err) {
+              try {
+                tx.abort();
+              } catch {
+                // ignore abort errors
+              }
+              reject(err);
+            }
+          };
+        }
+        tx.oncomplete = () => resolve(winnersToApply);
         tx.onerror = () => reject(tx.error ?? new Error("IndexedDB 写入失败"));
+        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB 事务中止"));
       } catch (err) {
         reject(err);
       }
     });
   }
 
-  private async removeRecord(id: string): Promise<void> {
+  private async persistEntries(entries: PersistedPackEntry[]): Promise<void> {
+    if (entries.length === 0 || this.disposed) return;
+    const deduped = new Map<string, PersistedPackEntry>();
+    for (const entry of entries) {
+      const cur = deduped.get(entry.id);
+      if (!cur || compareMutationVersion(entry.version, cur.version) > 0) {
+        deduped.set(entry.id, entry);
+      }
+    }
+    const batch = Array.from(deduped.values());
     const db = await this.openDb();
+    if (this.disposed) return;
     if (!db) {
-      const map = this.readLocalStorageMap();
-      map.delete(id);
-      this.writeLocalStorageMap(map);
+      this.persistLocalStorageEntries(batch);
       return;
     }
-    this.shared.records.delete(id);
-    await new Promise<void>((resolve, reject) => {
-      try {
-        const tx = db.transaction(STORE_NAME, "readwrite");
-        tx.objectStore(STORE_NAME).delete(id);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error ?? new Error("IndexedDB 删除失败"));
-      } catch (err) {
-        reject(err);
-      }
-    });
+    const winnersToApply = await this.persistIdbEntries(db, batch);
+    for (const winner of winnersToApply) {
+      this.applyPersistedEntryToShared(winner);
+    }
+  }
+
+  private async getAllRecords(): Promise<StoredPackRecord[]> {
+    await this.hydratePromise;
+    const db = await this.openDb();
+    if (!db) {
+      this.readLocalStorageEntries();
+      return Array.from(this.shared.records.values());
+    }
+    const entries = await this.readAllIdbEntries(db);
+    if (!entries) {
+      this.readLocalStorageEntries();
+      return Array.from(this.shared.records.values());
+    }
+    for (const entry of entries) {
+      this.applyPersistedEntryToShared(entry);
+    }
+    return Array.from(this.shared.records.values());
+  }
+
+  private async getRecord(id: string): Promise<StoredPackRecord | undefined> {
+    await this.hydratePromise;
+    const db = await this.openDb();
+    if (!db) {
+      this.readLocalStorageEntries();
+      return this.shared.records.get(id);
+    }
+    const entry = await this.readIdbEntry(db, id);
+    if (entry === "error") {
+      this.readLocalStorageEntries();
+      return this.shared.records.get(id);
+    }
+    if (entry) {
+      this.applyPersistedEntryToShared(entry);
+    }
+    return this.shared.records.get(id);
   }
 
   async listPacks(): Promise<PetPackSummary[]> {
@@ -569,6 +767,7 @@ export class PreviewPetPackAdapter implements PetPackGateway {
       throw new Error(`内置角色 ID "${manifest.id}" 受保护，请修改 manifest.id 后再导入`);
     }
 
+    await this.hydratePromise;
     const summary = toSummary(bundle);
     const version = this.nextVersion("upsert");
     const record: StoredPackRecord = {
@@ -578,8 +777,9 @@ export class PreviewPetPackAdapter implements PetPackGateway {
       updatedAt: version.ts,
       version,
     };
-    this.applyIncomingRecord(record);
-    await this.putRecord(record);
+    const entry = makeUpsertEntry(record);
+    this.applyPersistedEntryToShared(entry);
+    await this.persistEntries([entry]);
     this.notifyUpsert(record);
     return summary;
   }
@@ -599,9 +799,11 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     if (isBuiltinPetId(id)) {
       throw new Error(`内置角色 "${id}" 不可删除`);
     }
+    await this.hydratePromise;
     const version = this.nextVersion("delete");
-    this.applyIncomingDelete(id, version);
-    await this.removeRecord(id);
+    const entry = makeDeleteEntry(id, version);
+    this.applyPersistedEntryToShared(entry);
+    await this.persistEntries([entry]);
     this.notifyDelete(id, version);
   }
 
@@ -615,6 +817,7 @@ export class PreviewPetPackAdapter implements PetPackGateway {
   }
 
   dispose(): void {
+    this.disposed = true;
     for (const cb of this.ownListeners) {
       this.shared.listeners.delete(cb);
     }

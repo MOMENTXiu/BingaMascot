@@ -24,13 +24,9 @@ fn serialize_js_f64<S>(val: &f64, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
-    if val.is_finite()
-        && val.fract() == 0.0
-        && *val >= (i64::MIN as f64)
-        && *val <= (i64::MAX as f64)
-    {
-        let int_val = if *val == 0.0 { 0i64 } else { *val as i64 };
-        serializer.serialize_i64(int_val)
+    if val.is_finite() && val.fract() == 0.0 && val.abs() < 1e21 {
+        let int_val = if *val == 0.0 { 0i128 } else { *val as i128 };
+        serializer.serialize_i128(int_val)
     } else {
         serializer.serialize_f64(*val)
     }
@@ -416,10 +412,11 @@ pub(crate) fn validate_reapet_bundle(
     }
     if manifest.renderer_kind != "mesh-rig" && manifest.renderer_kind != "procedural-cat" {
         return Err(AppError::Validation(format!(
-            "不支持的渲染器类型 rendererKind=\"{}\"（仅支持 mesh-rig 或 procedural-cat）",
+            "不支持的 rendererKind=\"{}\"（仅支持 mesh-rig 或 procedural-cat）",
             manifest.renderer_kind
         )));
     }
+    validate_stage_alignment(&manifest.stage_alignment)?;
     validate_manifest_interactions_and_handover(manifest)?;
 
     // 计算最终落盘文件总数（含自动生成的规范化 pet.manifest.json），与 read_bundle 一致按 <= 64 校验
@@ -524,6 +521,50 @@ pub(crate) fn validate_reapet_bundle(
         manifest: manifest.clone(),
         files: decoded_files,
     })
+}
+
+fn validate_stage_alignment(sa: &StageAlignmentSummary) -> Result<(), AppError> {
+    let valid_dim = |v: f64| v.is_finite() && v > 0.0 && v <= 16384.0;
+    if !valid_dim(sa.source_size.w) || !valid_dim(sa.source_size.h) {
+        return Err(AppError::Validation(
+            "manifest.stageAlignment.sourceSize 宽高必须为 (0, 16384] 内的有限数字".into(),
+        ));
+    }
+    let valid_anchor = |v: f64| v.is_finite() && (-100_000.0..=100_000.0).contains(&v);
+    if !valid_anchor(sa.ground_anchor.x) || !valid_anchor(sa.ground_anchor.y) {
+        return Err(AppError::Validation(
+            "manifest.stageAlignment.groundAnchor 坐标必须在 [-100000, 100000] 内".into(),
+        ));
+    }
+    if let Some(wa) = &sa.world_anchor {
+        if !valid_anchor(wa.x) || !valid_anchor(wa.y) {
+            return Err(AppError::Validation(
+                "manifest.stageAlignment.worldAnchor 坐标必须在 [-100000, 100000] 内".into(),
+            ));
+        }
+    }
+    if let Some(h) = sa.target_world_height {
+        if !(h.is_finite() && h > 0.0 && h <= 10_000.0) {
+            return Err(AppError::Validation(
+                "manifest.stageAlignment.targetWorldHeight 必须在 (0, 10000] 内".into(),
+            ));
+        }
+    }
+    if let Some(s) = sa.asset_to_world {
+        if !(s.is_finite() && s > 0.0 && s <= 100.0) {
+            return Err(AppError::Validation(
+                "manifest.stageAlignment.assetToWorld 必须在 (0, 100] 内".into(),
+            ));
+        }
+    }
+    if let Some(m) = sa.render_margin {
+        if !(m.is_finite() && (0.0..=4096.0).contains(&m)) {
+            return Err(AppError::Validation(
+                "manifest.stageAlignment.renderMargin 必须在 [0, 4096] 内".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_manifest_interactions_and_handover(
@@ -678,9 +719,11 @@ fn validate_manifest_asset_refs_and_json(
                     "{rig_rel}.slots[{idx}].mesh.uvs 长度必须等于 vertices 长度"
                 )));
             }
-            if normalized.len() != vertices.len() {
+            if normalized.len() != vertices.len()
+                || normalized.iter().any(|&v| !(0.0..=1.0).contains(&v))
+            {
                 return Err(AppError::Validation(format!(
-                    "{rig_rel}.slots[{idx}].mesh.normalized 长度必须等于 vertices 长度"
+                    "{rig_rel}.slots[{idx}].mesh.normalized 长度必须等于 vertices 且值须在 [0, 1] 内"
                 )));
             }
             let vertex_count = vertices.len() / 2;
@@ -1331,6 +1374,34 @@ mod tests {
             ),
         );
         assert!(validate_reapet_bundle(&valid_weights).is_ok());
+
+        // mesh.normalized 越界 ([0, 1] 之外或 1e308) 必须拒绝
+        for bad_norm in ["1.5", "-0.1", "1e308"] {
+            let mut bad_norm_bundle = sample_mesh_bundle("custom-bad-norm");
+            bad_norm_bundle.files.insert(
+                "rig.json".into(),
+                utf8_entry(
+                    &format!(
+                        r#"{{"bones":[{{"name":"Root","x":0,"y":0}}],"slots":[{{"name":"S","frame":"S","bone":"Root","mesh":{{"vertices":[0,0,10,0,0,10],"uvs":[0,0,1,0,0,1],"normalized":[{bad_norm},0,1,0,0,1],"indices":[0,1,2],"weights":[[["Root",1]],[["Root",1]],[["Root",1]]]}}}}]}}"#
+                    ),
+                    "application/json",
+                ),
+            );
+            assert!(validate_reapet_bundle(&bad_norm_bundle).is_err());
+        }
+
+        // stageAlignment 超出范围（如 targetWorldHeight: 1e20）必须拒绝
+        let mut bad_stage = sample_mesh_bundle("custom-bad-stage");
+        bad_stage.manifest.stage_alignment.target_world_height = Some(1e20);
+        assert!(validate_reapet_bundle(&bad_stage).is_err());
+
+        let mut bad_dim = sample_mesh_bundle("custom-bad-dim");
+        bad_dim.manifest.stage_alignment.source_size.w = 0.0;
+        assert!(validate_reapet_bundle(&bad_dim).is_err());
+
+        // i128 1e20 格式化与 JS Number.toString() 一致（无 `.0`）
+        let pt_1e20 = PointSummary { x: 1e20, y: -0.0 };
+        assert_eq!(serde_json::to_string(&pt_1e20).unwrap(), r#"{"x":100000000000000000000,"y":0}"#);
     }
 
     #[test]
