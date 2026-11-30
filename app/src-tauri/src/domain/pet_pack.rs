@@ -623,30 +623,7 @@ fn validate_manifest_asset_refs_and_json(
         }
 
         let anim_json = parse_json_object(anim_rel, anim_bytes)?;
-        let states = anim_json
-            .get("states")
-            .and_then(|v| v.as_object())
-            .ok_or_else(|| AppError::Validation(format!("{anim_rel} 必须包含 states 对象")))?;
-        for (state_key, state_val) in states {
-            if !state_val.is_object() {
-                return Err(AppError::Validation(format!(
-                    "{anim_rel}.states[\"{state_key}\"] 必须为对象"
-                )));
-            }
-        }
-        let parameters = anim_json
-            .get("parameters")
-            .and_then(|v| v.as_object())
-            .ok_or_else(|| {
-                AppError::Validation(format!("{anim_rel} 必须包含 parameters 对象"))
-            })?;
-        for (param_key, param_val) in parameters {
-            if !param_val.is_object() {
-                return Err(AppError::Validation(format!(
-                    "{anim_rel}.parameters[\"{param_key}\"] 必须为对象"
-                )));
-            }
-        }
+        validate_animations_json(anim_rel, &anim_json)?;
 
         if let Some(meta_val) = assets_obj.get("walkingMeta") {
             if !meta_val.is_null() {
@@ -732,6 +709,120 @@ fn validate_manifest_asset_refs_and_json(
                 return Err(AppError::Validation(format!(
                     "缺少 manifest.avatar 指定文件: \"{avatar}\""
                 )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_animations_json(
+    anim_rel: &str,
+    anim_json: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), AppError> {
+    let states = anim_json
+        .get("states")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| AppError::Validation(format!("{anim_rel} 必须包含 states 对象")))?;
+    for (state_key, state_val) in states {
+        let state_obj = state_val.as_object().ok_or_else(|| {
+            AppError::Validation(format!("{anim_rel}.states[\"{state_key}\"] 必须为对象"))
+        })?;
+        if let Some(base_val) = state_obj.get("base") {
+            let base_obj = base_val.as_object().ok_or_else(|| {
+                AppError::Validation(format!(
+                    "{anim_rel}.states[\"{state_key}\"].base 必须为对象"
+                ))
+            })?;
+            for (param_key, val) in base_obj {
+                if !val.as_f64().is_some_and(f64::is_finite) {
+                    return Err(AppError::Validation(format!(
+                        "{anim_rel}.states[\"{state_key}\"].base[\"{param_key}\"] 必须为有限数字"
+                    )));
+                }
+            }
+        }
+        if let Some(tracks_val) = state_obj.get("tracks") {
+            let tracks_obj = tracks_val.as_object().ok_or_else(|| {
+                AppError::Validation(format!(
+                    "{anim_rel}.states[\"{state_key}\"].tracks 必须为对象"
+                ))
+            })?;
+            for (track_key, track_val) in tracks_obj {
+                let keyframes = track_val.as_array().ok_or_else(|| {
+                    AppError::Validation(format!(
+                        "{anim_rel}.states[\"{state_key}\"].tracks[\"{track_key}\"] 必须为数组"
+                    ))
+                })?;
+                for (kf_idx, kf) in keyframes.iter().enumerate() {
+                    let kf_obj = kf.as_object().ok_or_else(|| {
+                        AppError::Validation(format!(
+                            "{anim_rel}.states[\"{state_key}\"].tracks[\"{track_key}\"][{kf_idx}] 必须为对象"
+                        ))
+                    })?;
+                    let valid_t = kf_obj
+                        .get("t")
+                        .and_then(|v| v.as_f64())
+                        .is_some_and(f64::is_finite);
+                    let valid_v = kf_obj
+                        .get("v")
+                        .and_then(|v| v.as_f64())
+                        .is_some_and(f64::is_finite);
+                    if !valid_t || !valid_v {
+                        return Err(AppError::Validation(format!(
+                            "{anim_rel}.states[\"{state_key}\"].tracks[\"{track_key}\"][{kf_idx}] 缺少有限数字 t 或 v"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    let parameters = anim_json
+        .get("parameters")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| AppError::Validation(format!("{anim_rel} 必须包含 parameters 对象")))?;
+    for (param_key, param_val) in parameters {
+        if !param_val.is_object() {
+            return Err(AppError::Validation(format!(
+                "{anim_rel}.parameters[\"{param_key}\"] 必须为对象"
+            )));
+        }
+    }
+
+    if let Some(expressions_val) = anim_json.get("expressions") {
+        if !expressions_val.is_null() {
+            let expressions_obj = expressions_val.as_object().ok_or_else(|| {
+                AppError::Validation(format!("{anim_rel}.expressions 必须为对象"))
+            })?;
+            for (expr_key, expr_val) in expressions_obj {
+                let expr_obj = expr_val.as_object().ok_or_else(|| {
+                    AppError::Validation(format!(
+                        "{anim_rel}.expressions[\"{expr_key}\"] 必须为对象"
+                    ))
+                })?;
+                for (param_key, val) in expr_obj {
+                    let valid = if let Some(num) = val.as_f64() {
+                        num.is_finite()
+                    } else if let Some(obj) = val.as_object() {
+                        let valid_val = obj
+                            .get("value")
+                            .and_then(|v| v.as_f64())
+                            .is_some_and(f64::is_finite);
+                        let valid_blend = obj.get("blend").is_none_or(|b| {
+                            b.as_str()
+                                .is_some_and(|s| matches!(s, "overwrite" | "add" | "multiply"))
+                        });
+                        valid_val && valid_blend
+                    } else {
+                        false
+                    };
+                    if !valid {
+                        return Err(AppError::Validation(format!(
+                            "{anim_rel}.expressions[\"{expr_key}\"][\"{param_key}\"] 必须为有限数字或有效的 {{ value, blend }} 对象"
+                        )));
+                    }
+                }
             }
         }
     }
@@ -1025,6 +1116,48 @@ mod tests {
             ),
         );
         assert!(validate_reapet_bundle(&bad_anim_entry).is_err());
+
+        // 拒绝 null 动画关键帧、非数字 base、以及非数字/非法 expression
+        let mut null_keyframe = sample_mesh_bundle("custom-null-kf");
+        null_keyframe.files.insert(
+            "animations.json".into(),
+            utf8_entry(
+                r#"{"parameters":{},"states":{"idle":{"base":{"BodyY":0},"tracks":{"BodyY":[null]}}}}"#,
+                "application/json",
+            ),
+        );
+        assert!(validate_reapet_bundle(&null_keyframe).is_err());
+
+        let mut bad_base = sample_mesh_bundle("custom-bad-base");
+        bad_base.files.insert(
+            "animations.json".into(),
+            utf8_entry(
+                r#"{"parameters":{},"states":{"idle":{"base":{"BodyY":"bad"}}}}"#,
+                "application/json",
+            ),
+        );
+        assert!(validate_reapet_bundle(&bad_base).is_err());
+
+        let mut bad_expr = sample_mesh_bundle("custom-bad-expr");
+        bad_expr.files.insert(
+            "animations.json".into(),
+            utf8_entry(
+                r#"{"parameters":{},"states":{"idle":{}},"expressions":{"happy":{"MouthOpen":null}}}"#,
+                "application/json",
+            ),
+        );
+        assert!(validate_reapet_bundle(&bad_expr).is_err());
+
+        // 合法的数值 expression 与 { value, blend } expression（如 Pig_Live2D）均必须通过
+        let mut valid_expr = sample_mesh_bundle("custom-valid-expr");
+        valid_expr.files.insert(
+            "animations.json".into(),
+            utf8_entry(
+                r#"{"parameters":{"P":{"min":0,"max":1,"default":0}},"states":{"idle":{"base":{"P":0},"tracks":{"P":[{"t":0,"v":0},{"t":0.5,"v":1}]}}},"expressions":{"happy":{"P":1},"normal":{"P":{"value":1,"blend":"multiply"}}}}"#,
+                "application/json",
+            ),
+        );
+        assert!(validate_reapet_bundle(&valid_expr).is_ok());
     }
 
     #[test]

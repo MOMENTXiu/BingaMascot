@@ -74,14 +74,26 @@ impl PetPackPipeline {
     }
 
     pub fn delete_pet_pack(&self, id: &str) -> Result<(), AppError> {
-        let (fallback_versioned, fallback_changed, save_err, packs, pack_rev) = {
+        let (delete_err, fallback_versioned, fallback_changed, save_err, packs, pack_rev) = {
             let _op_guard = self.op_lock.lock().unwrap();
-            self.store.delete(id)?;
-            let (versioned, changed, save_err) =
-                self.settings.commit_fallback_breed_if_matches(id, "bingo");
-            let packs = self.store.list();
-            let pack_rev = self.pack_revision.fetch_add(1, Ordering::AcqRel) + 1;
-            (versioned, changed, save_err, packs, pack_rev)
+            let delete_res = self.store.delete(id);
+            if let Err(err) = delete_res {
+                if self.store.exists(id) {
+                    return Err(err);
+                }
+                // 若返回错误但包已从存储中消失（例如部分删除后不可读），仍须完整对账并通知托盘与前端
+                let (versioned, changed, save_err) =
+                    self.settings.commit_fallback_breed_if_matches(id, "bingo");
+                let packs = self.store.list();
+                let pack_rev = self.pack_revision.fetch_add(1, Ordering::AcqRel) + 1;
+                (Some(err), versioned, changed, save_err, packs, pack_rev)
+            } else {
+                let (versioned, changed, save_err) =
+                    self.settings.commit_fallback_breed_if_matches(id, "bingo");
+                let packs = self.store.list();
+                let pack_rev = self.pack_revision.fetch_add(1, Ordering::AcqRel) + 1;
+                (None, versioned, changed, save_err, packs, pack_rev)
+            }
         };
 
         let dispatch_res = if fallback_changed {
@@ -104,6 +116,9 @@ impl PetPackPipeline {
             log::warn!("广播 pet-packs-changed 失败: {err}");
         }
 
+        if let Some(err) = delete_err {
+            return Err(err);
+        }
         if let Some(err) = save_err {
             return Err(err);
         }
@@ -143,12 +158,14 @@ mod tests {
 
     struct MemPackStore {
         packs: Mutex<HashMap<String, ValidatedReapetBundle>>,
+        fail_delete_after_remove: std::sync::atomic::AtomicBool,
     }
 
     impl MemPackStore {
         fn new() -> Self {
             Self {
                 packs: Mutex::new(HashMap::new()),
+                fail_delete_after_remove: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -211,10 +228,11 @@ mod tests {
             if is_builtin_pet_id(id) {
                 return Err(AppError::Validation("builtin cannot delete".into()));
             }
-            self.packs
-                .lock()
-                .unwrap()
-                .remove(id)
+            let removed = self.packs.lock().unwrap().remove(id);
+            if self.fail_delete_after_remove.load(Ordering::Relaxed) {
+                return Err(AppError::Persistence("cleanup partial failure".into()));
+            }
+            removed
                 .map(|_| ())
                 .ok_or_else(|| AppError::InvalidInput(format!("not found: {id}")))
         }
@@ -632,6 +650,56 @@ mod tests {
                 .breed,
             "bingo"
         );
+        assert_eq!(
+            tray.refreshed_packs.lock().unwrap().last().unwrap(),
+            &(3, 3, vec![])
+        );
+    }
+
+    #[test]
+    fn delete_reconciles_breed_tray_and_broadcast_when_store_delete_errors_after_removal() {
+        let pack_store = Arc::new(MemPackStore::new());
+        let settings_store = Arc::new(MemSettingsStore::default());
+        let notifier = Arc::new(MemNotifier::default());
+        let window = Arc::new(MemWindow);
+        let tray = Arc::new(MemTray::default());
+        let input = Arc::new(MemInput);
+        let state = Arc::new(Mutex::new(Settings::default()));
+
+        let settings_pipeline = Arc::new(
+            SettingsPipeline::new(
+                state,
+                settings_store,
+                notifier.clone(),
+                window,
+                tray.clone(),
+                input,
+            )
+            .with_pet_pack_store(pack_store.clone()),
+        );
+        let pipeline = PetPackPipeline::new(
+            pack_store.clone(),
+            settings_pipeline.clone(),
+            tray.clone(),
+            notifier.clone(),
+        );
+
+        pipeline
+            .import_pet_pack(&make_bundle("custom-partial-del"))
+            .unwrap();
+        settings_pipeline.select_breed("custom-partial-del").unwrap();
+
+        pack_store
+            .fail_delete_after_remove
+            .store(true, Ordering::Relaxed);
+        let err = pipeline
+            .delete_pet_pack("custom-partial-del")
+            .expect_err("partial delete error must still propagate");
+        assert!(matches!(err, AppError::Persistence(_)));
+
+        assert!(pipeline.list_pet_packs().is_empty());
+        assert_eq!(settings_pipeline.current_settings().breed, "bingo");
+        assert_eq!(notifier.packs_changed_count.load(Ordering::Relaxed), 2);
         assert_eq!(
             tray.refreshed_packs.lock().unwrap().last().unwrap(),
             &(3, 3, vec![])
