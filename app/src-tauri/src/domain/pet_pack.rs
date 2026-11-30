@@ -393,7 +393,7 @@ pub(crate) fn validate_reapet_bundle(
         )));
     }
 
-    let manifest_bytes = serde_json::to_vec_pretty(manifest)
+    let manifest_bytes = serde_json::to_vec(manifest)
         .map_err(|e| AppError::Validation(format!("序列化清单失败: {e}")))?;
     if manifest_bytes.len() > MAX_PACK_FILE_BYTES {
         return Err(AppError::Validation(format!(
@@ -600,11 +600,51 @@ fn validate_manifest_asset_refs_and_json(
                 .ok_or_else(|| {
                     AppError::Validation(format!("{rig_rel}.slots[{idx}].mesh 必须为对象"))
                 })?;
-            for arr_key in ["vertices", "uvs", "indices", "weights"] {
-                if !mesh.get(arr_key).is_some_and(|v| v.is_array()) {
+            for arr_key in ["vertices", "uvs", "indices"] {
+                let arr = mesh
+                    .get(arr_key)
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        AppError::Validation(format!("{rig_rel}.slots[{idx}].mesh.{arr_key} 必须为数组"))
+                    })?;
+                if !arr.iter().all(|n| n.as_f64().is_some_and(f64::is_finite)) {
                     return Err(AppError::Validation(format!(
-                        "{rig_rel}.slots[{idx}].mesh.{arr_key} 必须为数组"
+                        "{rig_rel}.slots[{idx}].mesh.{arr_key} 元素必须为有限数字"
                     )));
+                }
+            }
+            let weights = mesh
+                .get("weights")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    AppError::Validation(format!("{rig_rel}.slots[{idx}].mesh.weights 必须为数组"))
+                })?;
+            for (v_idx, vertex_weights) in weights.iter().enumerate() {
+                let pairs = vertex_weights.as_array().ok_or_else(|| {
+                    AppError::Validation(format!(
+                        "{rig_rel}.slots[{idx}].mesh.weights[{v_idx}] 必须为权重对数组"
+                    ))
+                })?;
+                for (p_idx, pair) in pairs.iter().enumerate() {
+                    let pair_arr = pair.as_array().ok_or_else(|| {
+                        AppError::Validation(format!(
+                            "{rig_rel}.slots[{idx}].mesh.weights[{v_idx}][{p_idx}] 必须为 [bone, weight] 数组"
+                        ))
+                    })?;
+                    let valid_bone = pair_arr
+                        .first()
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let valid_weight = pair_arr.len() == 2
+                        && pair_arr
+                            .get(1)
+                            .and_then(|v| v.as_f64())
+                            .is_some_and(f64::is_finite);
+                    if !valid_bone || !valid_weight {
+                        return Err(AppError::Validation(format!(
+                            "{rig_rel}.slots[{idx}].mesh.weights[{v_idx}][{p_idx}] 必须为 [非空骨骼名, 有限数字]"
+                        )));
+                    }
                 }
             }
         }
@@ -742,37 +782,38 @@ fn validate_animations_json(
                 }
             }
         }
-        if let Some(tracks_val) = state_obj.get("tracks") {
-            let tracks_obj = tracks_val.as_object().ok_or_else(|| {
+        let tracks_obj = state_obj
+            .get("tracks")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| {
                 AppError::Validation(format!(
                     "{anim_rel}.states[\"{state_key}\"].tracks 必须为对象"
                 ))
             })?;
-            for (track_key, track_val) in tracks_obj {
-                let keyframes = track_val.as_array().ok_or_else(|| {
+        for (track_key, track_val) in tracks_obj {
+            let keyframes = track_val.as_array().ok_or_else(|| {
+                AppError::Validation(format!(
+                    "{anim_rel}.states[\"{state_key}\"].tracks[\"{track_key}\"] 必须为数组"
+                ))
+            })?;
+            for (kf_idx, kf) in keyframes.iter().enumerate() {
+                let kf_obj = kf.as_object().ok_or_else(|| {
                     AppError::Validation(format!(
-                        "{anim_rel}.states[\"{state_key}\"].tracks[\"{track_key}\"] 必须为数组"
+                        "{anim_rel}.states[\"{state_key}\"].tracks[\"{track_key}\"][{kf_idx}] 必须为对象"
                     ))
                 })?;
-                for (kf_idx, kf) in keyframes.iter().enumerate() {
-                    let kf_obj = kf.as_object().ok_or_else(|| {
-                        AppError::Validation(format!(
-                            "{anim_rel}.states[\"{state_key}\"].tracks[\"{track_key}\"][{kf_idx}] 必须为对象"
-                        ))
-                    })?;
-                    let valid_t = kf_obj
-                        .get("t")
-                        .and_then(|v| v.as_f64())
-                        .is_some_and(f64::is_finite);
-                    let valid_v = kf_obj
-                        .get("v")
-                        .and_then(|v| v.as_f64())
-                        .is_some_and(f64::is_finite);
-                    if !valid_t || !valid_v {
-                        return Err(AppError::Validation(format!(
-                            "{anim_rel}.states[\"{state_key}\"].tracks[\"{track_key}\"][{kf_idx}] 缺少有限数字 t 或 v"
-                        )));
-                    }
+                let valid_t = kf_obj
+                    .get("t")
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(f64::is_finite);
+                let valid_v = kf_obj
+                    .get("v")
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(f64::is_finite);
+                if !valid_t || !valid_v {
+                    return Err(AppError::Validation(format!(
+                        "{anim_rel}.states[\"{state_key}\"].tracks[\"{track_key}\"][{kf_idx}] 缺少有限数字 t 或 v"
+                    )));
                 }
             }
         }
@@ -1158,6 +1199,48 @@ mod tests {
             ),
         );
         assert!(validate_reapet_bundle(&valid_expr).is_ok());
+
+        // 缺少或 null tracks 必须被拒绝
+        let mut missing_tracks = sample_mesh_bundle("custom-missing-tracks");
+        missing_tracks.files.insert(
+            "animations.json".into(),
+            utf8_entry(
+                r#"{"parameters":{},"states":{"idle":{"base":{}}}}"#,
+                "application/json",
+            ),
+        );
+        assert!(validate_reapet_bundle(&missing_tracks).is_err());
+
+        let mut null_tracks = sample_mesh_bundle("custom-null-tracks");
+        null_tracks.files.insert(
+            "animations.json".into(),
+            utf8_entry(
+                r#"{"parameters":{},"states":{"idle":{"tracks":null}}}"#,
+                "application/json",
+            ),
+        );
+        assert!(validate_reapet_bundle(&null_tracks).is_err());
+
+        // slot.mesh.weights 中含 null 元素或非法权重对必须被拒绝，合法权重对通过
+        let mut null_weights = sample_mesh_bundle("custom-null-weights");
+        null_weights.files.insert(
+            "rig.json".into(),
+            utf8_entry(
+                r#"{"bones":[{"name":"Root","x":0,"y":0}],"slots":[{"name":"S","frame":"S","bone":"Root","mesh":{"vertices":[0,0],"uvs":[0,0],"indices":[],"weights":[null]}}]}"#,
+                "application/json",
+            ),
+        );
+        assert!(validate_reapet_bundle(&null_weights).is_err());
+
+        let mut valid_weights = sample_mesh_bundle("custom-valid-weights");
+        valid_weights.files.insert(
+            "rig.json".into(),
+            utf8_entry(
+                r#"{"bones":[{"name":"Root","x":0,"y":0}],"slots":[{"name":"S","frame":"S","bone":"Root","mesh":{"vertices":[0,0],"uvs":[0,0],"indices":[],"weights":[[["Root",1]]]}}]}"#,
+                "application/json",
+            ),
+        );
+        assert!(validate_reapet_bundle(&valid_weights).is_ok());
     }
 
     #[test]
@@ -1221,5 +1304,34 @@ mod tests {
             .files
             .insert("blob2.bin".into(), utf8_entry(&chunk, "text/plain"));
         assert!(validate_reapet_bundle(&padded_manifest).is_err());
+
+        // 紧凑序列化 manifestBytes 恰好 <= 10 MiB 时通过，超出 10 MiB 时拒绝
+        let mut near_10mib = sample_mesh_bundle("custom-compact-10mib");
+        near_10mib
+            .manifest
+            .extra
+            .insert("extraPad".into(), serde_json::json!(""));
+        let empty_pad_len = serde_json::to_vec(&near_10mib.manifest).unwrap().len();
+        let pad_len = MAX_PACK_FILE_BYTES - empty_pad_len;
+        near_10mib
+            .manifest
+            .extra
+            .insert("extraPad".into(), serde_json::json!("a".repeat(pad_len)));
+        assert_eq!(
+            serde_json::to_vec(&near_10mib.manifest).unwrap().len(),
+            MAX_PACK_FILE_BYTES
+        );
+        assert!(validate_reapet_bundle(&near_10mib).is_ok());
+
+        let mut over_10mib = near_10mib;
+        over_10mib
+            .manifest
+            .extra
+            .insert("extraPad".into(), serde_json::json!("a".repeat(pad_len + 1)));
+        assert_eq!(
+            serde_json::to_vec(&over_10mib.manifest).unwrap().len(),
+            MAX_PACK_FILE_BYTES + 1
+        );
+        assert!(validate_reapet_bundle(&over_10mib).is_err());
     }
 }

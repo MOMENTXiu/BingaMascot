@@ -40,10 +40,12 @@ interface StoredPackRecord {
   id: string;
   summary: PetPackSummary;
   bundle: ReapetBundleV1;
+  updatedAt?: number;
 }
 
 interface SharedFallbackStore {
   records: Map<string, StoredPackRecord>;
+  tombstones: Map<string, number>;
   degraded: boolean;
   listeners: Set<() => void>;
 }
@@ -55,12 +57,20 @@ function getSharedFallbackStore(namespace: string): SharedFallbackStore {
   if (!store) {
     store = {
       records: new Map<string, StoredPackRecord>(),
+      tombstones: new Map<string, number>(),
       degraded: false,
       listeners: new Set<() => void>(),
     };
     SHARED_FALLBACK_STORES.set(namespace, store);
   }
   return store;
+}
+
+let lastMutationTs = 0;
+function nextMutationTimestamp(): number {
+  const now = Date.now();
+  lastMutationTs = now > lastMutationTs ? now : lastMutationTs + 1;
+  return lastMutationTs;
 }
 
 function guessMimeAndEncoding(relPath: string): { encoding: "utf8" | "base64"; mime: string } {
@@ -177,29 +187,12 @@ export class PreviewPetPackAdapter implements PetPackGateway {
       try {
         this.channel = new BroadcastChannel(BROADCAST_CHANNEL);
         this.channel.onmessage = (ev: MessageEvent) => {
-          const data = ev?.data as
-            | {
-                type?: string;
-                storageKey?: string;
-                degraded?: boolean;
-                records?: Array<[string, StoredPackRecord]>;
-              }
-            | undefined;
-          if (
-            data?.type === "sync" &&
-            (!data.storageKey || data.storageKey === this.storageKey) &&
-            Array.isArray(data.records)
-          ) {
-            this.shared.records.clear();
-            for (const [k, v] of data.records) {
-              this.shared.records.set(k, v);
-            }
-            if (data.degraded || !getSafeLocalStorage()) {
-              this.shared.degraded = true;
-            }
-          }
-          this.emitOwnListeners();
+          this.handleChannelMessage(ev?.data);
         };
+        this.postChannelMessage({
+          type: "sync-request",
+          storageKey: this.storageKey,
+        });
       } catch {
         this.channel = null;
       }
@@ -214,22 +207,115 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     }
   }
 
+  private postChannelMessage(payload: Record<string, unknown>): void {
+    try {
+      this.channel?.postMessage(payload);
+    } catch {
+      // 忽略关闭后的通道异常
+    }
+  }
+
+  private mergeRecord(rec: StoredPackRecord): void {
+    const recTs = rec.updatedAt ?? 0;
+    const deletedAt = this.shared.tombstones.get(rec.id) ?? 0;
+    if (deletedAt > recTs) return;
+    const existing = this.shared.records.get(rec.id);
+    if (!existing || (existing.updatedAt ?? 0) <= recTs) {
+      this.shared.records.set(rec.id, rec);
+    }
+  }
+
+  private applyDelete(id: string, deletedAt: number): void {
+    const prevTombstone = this.shared.tombstones.get(id) ?? 0;
+    if (deletedAt > prevTombstone) {
+      this.shared.tombstones.set(id, deletedAt);
+    }
+    const existing = this.shared.records.get(id);
+    if (existing && (existing.updatedAt ?? 0) <= deletedAt) {
+      this.shared.records.delete(id);
+    }
+  }
+
+  private handleChannelMessage(raw: unknown): void {
+    const data = raw as
+      | {
+          type?: string;
+          storageKey?: string;
+          degraded?: boolean;
+          id?: string;
+          record?: StoredPackRecord;
+          deletedAt?: number;
+          records?: Array<[string, StoredPackRecord]>;
+          tombstones?: Array<[string, number]>;
+        }
+      | undefined;
+    if (!data) return;
+
+    if (data.type === "sync-request") {
+      if (this.shared.records.size > 0 || this.shared.tombstones.size > 0) {
+        this.postChannelMessage({
+          type: "sync-state",
+          storageKey: this.storageKey,
+          degraded: this.shared.degraded || !getSafeLocalStorage(),
+          records: Array.from(this.shared.records.entries()),
+          tombstones: Array.from(this.shared.tombstones.entries()),
+        });
+      }
+      return;
+    }
+
+    if (data.degraded || !getSafeLocalStorage()) {
+      this.shared.degraded = true;
+    }
+
+    if (data.type === "upsert" && data.record) {
+      this.mergeRecord(data.record);
+    } else if (data.type === "delete" && typeof data.id === "string") {
+      this.applyDelete(data.id, data.deletedAt ?? nextMutationTimestamp());
+    } else if (data.type === "sync-state") {
+      if (Array.isArray(data.tombstones)) {
+        for (const [id, ts] of data.tombstones) {
+          this.applyDelete(id, ts);
+        }
+      }
+      if (Array.isArray(data.records)) {
+        for (const [, rec] of data.records) {
+          this.mergeRecord(rec);
+        }
+      }
+    } else if (data.type === "sync" && Array.isArray(data.records)) {
+      for (const [, rec] of data.records) {
+        this.mergeRecord(rec);
+      }
+    }
+
+    this.emitOwnListeners();
+  }
+
   private emitOwnListeners(): void {
     for (const cb of this.ownListeners) cb();
   }
 
-  private broadcastChanged(): void {
+  private notifyUpsert(record: StoredPackRecord): void {
     for (const cb of this.shared.listeners) cb();
-    try {
-      this.channel?.postMessage({
-        type: "sync",
-        storageKey: this.storageKey,
-        degraded: this.shared.degraded || !getSafeLocalStorage(),
-        records: Array.from(this.shared.records.entries()),
-      });
-    } catch {
-      // 忽略关闭后的通道异常
-    }
+    this.postChannelMessage({
+      type: "upsert",
+      storageKey: this.storageKey,
+      degraded: this.shared.degraded || !getSafeLocalStorage(),
+      id: record.id,
+      record,
+    });
+  }
+
+  private notifyDelete(id: string, deletedAt: number): void {
+    for (const cb of this.shared.listeners) cb();
+    this.postChannelMessage({
+      type: "delete",
+      storageKey: this.storageKey,
+      degraded: this.shared.degraded || !getSafeLocalStorage(),
+      id,
+      deletedAt,
+    });
   }
 
   private openDb(): Promise<IDBDatabase | null> {
@@ -393,12 +479,16 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     }
 
     const summary = toSummary(bundle);
-    await this.putRecord({
+    const updatedAt = nextMutationTimestamp();
+    this.shared.tombstones.delete(manifest.id);
+    const record: StoredPackRecord = {
       id: manifest.id,
       summary,
       bundle,
-    });
-    this.broadcastChanged();
+      updatedAt,
+    };
+    await this.putRecord(record);
+    this.notifyUpsert(record);
     return summary;
   }
 
@@ -417,8 +507,10 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     if (isBuiltinPetId(id)) {
       throw new Error(`内置角色 "${id}" 不可删除`);
     }
+    const deletedAt = nextMutationTimestamp();
+    this.shared.tombstones.set(id, deletedAt);
     await this.removeRecord(id);
-    this.broadcastChanged();
+    this.notifyDelete(id, deletedAt);
   }
 
   async onPacksChanged(cb: () => void): Promise<() => void> {

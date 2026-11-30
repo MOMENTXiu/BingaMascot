@@ -117,6 +117,7 @@ export class PetSessionActivity {
   private attachedBingoRef: BingoAPI | null = null;
   private hasStarted = false;
   private syncPacksGen = 0;
+  private latestSyncPromise: Promise<void> | null = null;
   private raf = 0;
   private disposed = false;
   private visible = true;
@@ -210,15 +211,15 @@ export class PetSessionActivity {
 
     if (this.petPackGateway) {
       await this.syncInstalledPacks();
+      while (this.latestSyncPromise && !this.disposed) {
+        await this.latestSyncPromise;
+      }
       if (this.disposed) return;
     }
 
     const initialBreed = this.characterStage.getRegistry().has(this.settings.breed)
       ? this.settings.breed
       : "bingo";
-    if (initialBreed !== this.settings.breed) {
-      this.settings = { ...this.settings, breed: initialBreed };
-    }
 
     this.characterStage.selectBreed(initialBreed, false);
     this.characterStage.configure({
@@ -268,24 +269,39 @@ export class PetSessionActivity {
     }
   }
 
-  private async syncInstalledPacks(): Promise<void> {
-    if (!this.petPackGateway || this.disposed) return;
+  private syncInstalledPacks(): Promise<void> {
+    if (!this.petPackGateway || this.disposed) return Promise.resolve();
     const gen = ++this.syncPacksGen;
-    try {
-      const packs = await this.petPackGateway.listPacks();
-      if (this.disposed || gen !== this.syncPacksGen) return;
-      await this.characterStage.syncPacks(packs, (id) => this.petPackGateway!.readPack(id));
-      if (this.disposed || gen !== this.syncPacksGen) return;
-      const curBreed = this.characterStage.getBreed();
-      if (!this.characterStage.getRegistry().has(curBreed)) {
-        this.settings = { ...this.settings, breed: "bingo" };
-        this.characterStage.selectBreed("bingo", false);
+    const run = (async () => {
+      try {
+        const packs = await this.petPackGateway!.listPacks();
+        if (this.disposed || gen !== this.syncPacksGen) return;
+        await this.characterStage.syncPacks(packs, (id) => this.petPackGateway!.readPack(id));
+        if (this.disposed || gen !== this.syncPacksGen) return;
+
+        const registry = this.characterStage.getRegistry();
+        const curBreed = this.characterStage.getBreed();
+        const desiredBreed = this.settings.breed;
+        if (curBreed !== desiredBreed && registry.has(desiredBreed)) {
+          this.activateBreed(desiredBreed, false);
+          return;
+        }
+        if (!registry.has(curBreed)) {
+          this.settings = { ...this.settings, breed: "bingo" };
+          this.characterStage.selectBreed("bingo", false);
+        }
+        if (this.hasStarted) this.syncGlobalPetHooks();
+        this.notifyStageAndBreed();
+      } catch (err) {
+        console.warn("同步宠物包注册表失败", err);
+      } finally {
+        if (gen === this.syncPacksGen) {
+          this.latestSyncPromise = null;
+        }
       }
-      if (this.hasStarted) this.syncGlobalPetHooks();
-      this.notifyStageAndBreed();
-    } catch (err) {
-      console.warn("同步宠物包注册表失败", err);
-    }
+    })();
+    this.latestSyncPromise = run;
+    return run;
   }
 
   private notifyStageAndBreed(): void {
