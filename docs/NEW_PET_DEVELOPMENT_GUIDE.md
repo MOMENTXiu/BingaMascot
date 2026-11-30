@@ -95,13 +95,13 @@
    - **状态特效图层**：`Typing_Effect`、`Sleep_Effect`、`Interaction_Effect` 使用 `state` 规则（配合 `signal` / `signalThreshold` 兜底，例如 `typingActivity >= 0.25`、`privacy >= 0.5`），实现显式切换状态与实时键鼠输入双触发。
    - 在 `pet.manifest.json` 中对应声明 `"mouthMode": "discrete"`。
 5. **物理链转换（`Physics3` → `physicsChains`）**：
-   - 将 `Pig_Live2D.physics3.json` 的 6 组 `PhysicsSettings` 映射为 `rig.json` 的 `physicsChains`，使小猪在转头、打字或被拖拽时，双耳、卷尾和手臂自动产生二阶阻尼滞后回弹。
+   - 将 `Pig_Live2D.physics3.json` 的 6 组 `PhysicsSettings`（`PhysicsSetting_EarL` / `EarR` → `ParamEarL` / `ParamEarR`、`PhysicsSetting_Tail` → `ParamTailAngle`、`PhysicsSetting_HeadFollow` → `ParamAngleZ`、`PhysicsSetting_ArmL` / `ArmR` → `ParamArmLAngle` / `ParamArmRAngle`）映射到 `rig.json` 的 `physicsChains`，为每条链配置二阶弹簧阻尼参数（`omega`、`zeta`、`clampAmp`、`impulseScale`/`impulseKind`）以及驱动源 `inputs` 的目标随动权重 `targetScale` 与速度导数惯性权重 `derivativeScale`（如转头加速度与身体横向位移导数驱动耳朵和卷尾摆动）。
 6. **标准化信号映射（`signalMap`）与动作转换（`Motion3` / `Exp3`）**：
    - 在 `signalMap` 中把 `gazeX/Y` 映射到 `ParamEyeBallX/Y` 与 `ParamAngleX/Y`，把 `breath` 映射到 `ParamBreath` / `ParamBodyBreath` / `ParamNoseScale`，把 `typingActivity` / `sleeping` 映射到 `ParamMouthState` 与闭眼参数。
    - 将 `.motion3.json` 的贝塞尔采样与 `.exp3.json` 展平写入 `animations.json`，并补充 `hover`、`happy`、`wave`、`thinking`、`talking`、`surprised`、`dragging`、`landing` 片段，使预览状态栏与点击反应全部可用。
 7. **运行转换脚本**：
    ```bash
-   node app/tools/convert_pig_pet.mjs
+   node app/tools/convert_pig_pet.mjs --src <path/to/Pig_Live2D> [--out <out_dir>]
    ```
 
 ---
@@ -151,8 +151,13 @@ REA-Clack 的世界画布固定为 `564 × 480`，虚拟键盘后方的角色标
 ### 5.2 `pawIK` 与 `typingFallback`
 
 - **启用 `pawIK`**：适用于有独立 `Arm` 和 `Hand/Paw` 骨骼的角色（如 Bingo、Pig）。打字时左右手会主动追踪按下的虚拟键帽中心；移动鼠标时爪部会自动伸向虚拟鼠标或触控板位置。
-  - 注意在 `rig.json` 中配置 `pawIK.maxReach`（推荐 `360`）与 `stretchLimit`（推荐 `4.6`），防止极远键位把手臂拉断。
-- **关闭 `pawIK` + 配置 `typingFallback`**：若你的角色是 Q 版无长臂或单图立绘，可将 `capabilities.pawIK` 设为 `false`，并将 `interactions.typingFallback` 设为 `"bounce"`（轻弹）、`"nod"`（点头）、`"ear-twitch"`（抖耳）或 `"none"`，依然能获得清晰的打字伴随动画。
+  - 注意在 `rig.json` 中合理校准 `pawIK.maxReach`（Bingo 为 `360`，Pig 需根据肩距鼠标区域校准如 `520`）与 `stretchLimit`（推荐 `4.6`），防止极远键位把手臂拉断或够不到最左侧鼠标边界。
+- **关闭 `pawIK` + 配置 `typingFallback`**：若你的角色是 Q 版无长臂或自定义程序化猫咪，可将 `capabilities.pawIK` 设为 `false`，并配置 `interactions.typingFallback`：
+  - 每次按键敲击时，`CharacterStage` 与 `SignalNormalizer` 会实时从 `pose.flashes` 时间戳派生瞬时脉冲 `typingPulse`，驱动 `ProceduralCatActor`（或无 IK 的 `MeshRigActor`）即时响应：
+    - `"bounce"`：躯干垂直轻弹；
+    - `"nod"`：头部随敲击轻点；
+    - `"ear-twitch"`：双耳对称微抖；
+    - `"none"`：仅保留键盘/手臂基础动画，不附加额外律动。
 
 ### 5.3 `hitZones` 点击反应与 `handover` 切换风格
 

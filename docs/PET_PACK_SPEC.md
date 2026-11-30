@@ -92,19 +92,19 @@
 
 `files` 的每个键与 `manifest` 引用的所有相对资产路径必须同时满足：
 
-- 非空字符串；
-- 正则匹配：`^[a-zA-Z0-9][a-zA-Z0-9._/-]*$`（必须以字母或数字开头）；
-- **禁止**以 `/` 或 `\` 开头（禁止绝对路径）；
+- 非空且总长度不超过 **256 个字符**（`1 ~ 256`）；
+- 正则匹配：`^[a-zA-Z0-9][a-zA-Z0-9._/-]*$`（仅允许 ASCII 字母 `a-z` / `A-Z`、数字 `0-9`、`.`、`_`、`/`、`-`，且必须以字母或数字开头）；
+- **禁止**以 `/` 或 `\` 开头（禁止绝对路径）、**禁止**以 `/` 结尾、**禁止**出现连续斜杠 `//`；
 - **禁止**包含 `..`（禁止路径穿越）、`\`（统一使用 POSIX `/`）、`:`（禁止 Windows 盘符或协议前缀）以及 NUL 字节 `\0`。
 
 ### 2.3 包体与文件配额限制
 
 | 限制项 | 上限 | 说明 |
 |---|---|---|
-| 单包文件总数 | **64 个文件** | 含清单引用资产与可选贴图/头像/行走帧 |
+| 单包文件总数 | **64 个文件** | 含 `pet.manifest.json` 在内的总文件数上限（`files` 映射不含 `pet.manifest.json` 时最多 63 个资产文件） |
 | 单文件解码后体积 | **10 MiB**（`10 * 1024 * 1024` 字节） | 针对解码后的原始字节计算 |
-| 全包解码后总体积 | **25 MiB**（`25 * 1024 * 1024` 字节） | 所有文件解码后字节数总和上限 |
-| 必需文件完整性 | 强校验 | `manifest.assets` 中声明的所有必需文件与可选 `walkingFrames` 必须存在于 `files` 中，且均通过路径安全检查 |
+| 全包解码后总体积 | **25 MiB**（`25 * 1024 * 1024` 字节） | 所有文件解码后字节数与 `pet.manifest.json` 序列化字节之和上限（网页端读取 `.reapet` 原始 JSON 外壳同步设有 `36 MiB` 上限） |
+| 必需文件与结构完整性 | 强校验 | `manifest.interactions`、`manifest.handover` 与 `manifest.assets` 声明的所有必需文件必须齐全；且 `rig.json`（含 `bones`/`slots` 数组）、`atlas.json`（含 `frames` 对象）、`animations.json`（含 `parameters`/`states` 对象）、`palette.json`（含 `fur`/`edge`/`iris`/`whisker` 字符串）必须通过结构校验 |
 
 ---
 
@@ -471,16 +471,16 @@ interface SignalMapRule {
 }
 ```
 
-- `parameters`: 列出所有合法参数及其 `[min, max, default]` 范围。
+- `parameters`: 必填对象，列出所有合法参数及其 `[min, max, default]` 范围。
 - `expressions`: 表情名到目标参数覆盖值，支持纯数字或 `{ value, blend?: "overwrite" | "add" | "multiply" }`。
-- `states`: 状态名到动画片段（`loop`、`duration`、`nextState`、`transitionSec`、`base`、`tracks`）。
-- `motions`: 可选动作别名映射，可将 `playMotion(name)` 映射到指定状态并附带 `physicsKick` 物理冲击。
+- `states`: 必填对象，状态名到动画片段（`loop`、`duration`、`nextState`、`transitionSec`、`base`、`tracks`）。
+- `motions`: 可选动作映射对象（`Record<string, { state: string, durationSec?: number, physicsKick?: { sway?: number, squash?: number } }>`），调用 `playMotion(name)` 时会切换到对应 `state`，并按 `physicsKick` 为角色的阻尼物理链注入瞬时摆动/挤压冲击。
 
 ---
 
 ## 6. `palette.json`（程序化猫咪调色板规范）
 
-当 `rendererKind === "procedural-cat"` 时，角色无需任何位图纹理，通过 `palette.json` 驱动共享的矢量猫咪渲染器：
+当 `rendererKind === "procedural-cat"` 时，角色无需任何位图纹理，通过 `palette.json`（必须包含 `fur`、`edge`、`iris`、`whisker` 字符串字段）驱动共享的矢量猫咪渲染器：
 
 ```json
 {
