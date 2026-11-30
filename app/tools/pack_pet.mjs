@@ -254,32 +254,109 @@ function walkDirectory(rootDir, currentDir = rootDir, out = []) {
   return out;
 }
 
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+function lstatOrNull(targetPath) {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return null;
+    throw err;
+  }
+}
+
 function validateAssetJsonStructure(field, relPath, parsed, errors) {
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  if (!isPlainObject(parsed)) {
     errors.push(`${field} (${relPath}) must be a JSON object`);
     return;
   }
   if (field === "assets.rig") {
     if (!Array.isArray(parsed.bones) || parsed.bones.length === 0) {
       errors.push(`rig (${relPath}) must contain a non-empty bones array`);
+    } else {
+      parsed.bones.forEach((b, idx) => {
+        if (
+          !isPlainObject(b) ||
+          typeof b.name !== "string" ||
+          b.name.trim().length === 0 ||
+          typeof b.x !== "number" ||
+          !Number.isFinite(b.x) ||
+          typeof b.y !== "number" ||
+          !Number.isFinite(b.y)
+        ) {
+          errors.push(`rig (${relPath}) bones[${idx}] must be an object with name, x, y`);
+        }
+      });
     }
     if (!Array.isArray(parsed.slots) || parsed.slots.length === 0) {
       errors.push(`rig (${relPath}) must contain a non-empty slots array`);
+    } else {
+      parsed.slots.forEach((s, idx) => {
+        if (
+          !isPlainObject(s) ||
+          typeof s.name !== "string" ||
+          s.name.trim().length === 0 ||
+          typeof s.frame !== "string" ||
+          s.frame.trim().length === 0 ||
+          typeof s.bone !== "string" ||
+          s.bone.trim().length === 0 ||
+          !isPlainObject(s.mesh) ||
+          !Array.isArray(s.mesh.vertices) ||
+          !Array.isArray(s.mesh.uvs) ||
+          !Array.isArray(s.mesh.indices) ||
+          !Array.isArray(s.mesh.weights)
+        ) {
+          errors.push(`rig (${relPath}) slots[${idx}] must have name, frame, bone, and mesh arrays`);
+        }
+      });
     }
   } else if (field === "assets.atlas") {
-    if (!parsed.frames || typeof parsed.frames !== "object" || Array.isArray(parsed.frames)) {
+    if (!isPlainObject(parsed.frames)) {
       errors.push(`atlas (${relPath}) must contain a frames object`);
+    } else {
+      for (const [frameName, frameVal] of Object.entries(parsed.frames)) {
+        if (!isPlainObject(frameVal)) {
+          errors.push(`atlas (${relPath}) frames["${frameName}"] must be an object`);
+        }
+      }
     }
   } else if (field === "assets.animations") {
-    if (!parsed.states || typeof parsed.states !== "object" || Array.isArray(parsed.states)) {
+    if (!isPlainObject(parsed.states)) {
       errors.push(`animations (${relPath}) must contain a states object`);
+    } else {
+      for (const [stateName, stateVal] of Object.entries(parsed.states)) {
+        if (
+          !isPlainObject(stateVal) ||
+          typeof stateVal.duration !== "number" ||
+          !Number.isFinite(stateVal.duration) ||
+          !isPlainObject(stateVal.tracks)
+        ) {
+          errors.push(`animations (${relPath}) states["${stateName}"] must be an object with duration and tracks`);
+        }
+      }
     }
-    if (!parsed.parameters || typeof parsed.parameters !== "object" || Array.isArray(parsed.parameters)) {
+    if (!isPlainObject(parsed.parameters)) {
       errors.push(`animations (${relPath}) must contain a parameters object`);
+    } else {
+      for (const [paramName, paramVal] of Object.entries(parsed.parameters)) {
+        if (
+          !isPlainObject(paramVal) ||
+          typeof paramVal.min !== "number" ||
+          !Number.isFinite(paramVal.min) ||
+          typeof paramVal.max !== "number" ||
+          !Number.isFinite(paramVal.max) ||
+          typeof paramVal.default !== "number" ||
+          !Number.isFinite(paramVal.default)
+        ) {
+          errors.push(`animations (${relPath}) parameters["${paramName}"] must be an object with min, max, default`);
+        }
+      }
     }
   } else if (field === "assets.walkingMeta") {
-    if (!Array.isArray(parsed.frames)) {
-      errors.push(`walkingMeta (${relPath}) must contain a frames array`);
+    if (!Array.isArray(parsed.frames) || parsed.frames.some((f) => typeof f !== "string" || f.length === 0)) {
+      errors.push(`walkingMeta (${relPath}) must contain a frames string array`);
     }
   } else if (field === "assets.palette") {
     for (const key of ["fur", "edge", "iris", "whisker"]) {
@@ -292,14 +369,16 @@ function validateAssetJsonStructure(field, relPath, parsed, errors) {
 
 export function validatePetDirectory(dirPath) {
   const absDir = path.resolve(dirPath);
-  if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
-    throw new Error(`Pet directory not found: ${dirPath}`);
+  const dirLstat = lstatOrNull(absDir);
+  if (!dirLstat || dirLstat.isSymbolicLink() || !dirLstat.isDirectory()) {
+    throw new Error(`Pet directory not found or invalid: ${dirPath}`);
   }
   const manifestPath = path.join(absDir, "pet.manifest.json");
-  if (!fs.existsSync(manifestPath) || fs.lstatSync(manifestPath).isSymbolicLink()) {
+  const manifestLstat = lstatOrNull(manifestPath);
+  if (!manifestLstat || manifestLstat.isSymbolicLink() || !manifestLstat.isFile()) {
     throw new Error(`Missing or invalid pet.manifest.json in ${dirPath}`);
   }
-  const manifestStat = fs.statSync(manifestPath);
+  const manifestStat = manifestLstat;
   if (manifestStat.size > MAX_FILE_BYTES) {
     throw new Error(`pet.manifest.json exceeds max 10 MiB (${manifestStat.size} bytes)`);
   }
@@ -404,13 +483,20 @@ export function validateReapetBundle(bundle, sourceLabel = "<bundle>") {
       errors.push(`Too many files in bundle including pet.manifest.json (${totalFileCount} > ${MAX_FILES})`);
     }
 
-    let totalBytes = hasManifestEntry ? 0 : manifestBytes;
+    let totalBytes = manifestBytes;
     const decoded = new Map();
-    const seenLower = new Set(hasManifestEntry ? [] : ["pet.manifest.json"]);
+    const seenLower = new Set(["pet.manifest.json"]);
 
     for (const [relPath, entry] of entries) {
       if (!isSafeRelativePath(relPath)) {
         errors.push(`Unsafe bundle file path: ${JSON.stringify(relPath)}`);
+        continue;
+      }
+      if (relPath === "pet.manifest.json") {
+        // Authoritative manifest comes from bundle.manifest; still validate entry shape & size without double-counting
+        if (!entry || typeof entry !== "object" || (entry.encoding !== "utf8" && entry.encoding !== "base64") || typeof entry.content !== "string") {
+          errors.push("Invalid pet.manifest.json entry in bundle.files");
+        }
         continue;
       }
       const lower = relPath.toLowerCase();
@@ -564,8 +650,8 @@ function assertSafeUnpackDestination(canonicalOut, relPath) {
     const seg = segments[i];
     current = path.join(current, seg);
     const isFinal = i === segments.length - 1;
-    if (fs.existsSync(current)) {
-      const lstat = fs.lstatSync(current);
+    const lstat = lstatOrNull(current);
+    if (lstat !== null) {
       if (lstat.isSymbolicLink()) {
         throw new Error(`Refusing to unpack through symlink at "${path.relative(canonicalOut, current)}"`);
       }
@@ -600,9 +686,9 @@ export function unpackPet(inPath, outDir) {
   const info = validateReapetBundle(bundle, inPath);
 
   const absOut = path.resolve(outDir);
-  if (fs.existsSync(absOut)) {
-    const lstat = fs.lstatSync(absOut);
-    if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+  const outLstat = lstatOrNull(absOut);
+  if (outLstat !== null) {
+    if (outLstat.isSymbolicLink() || !outLstat.isDirectory()) {
       throw new Error(`Destination must be a real directory (not a symlink or file): ${outDir}`);
     }
   } else {
