@@ -72,6 +72,8 @@ struct TrayMenuHandles {
 struct TrayStateInner {
     latest_settings: Settings,
     settings_revision: u64,
+    latest_packs: Vec<PetPackSummary>,
+    packs_revision: u64,
     health_revision: u64,
     listener_running: bool,
     can_open_privacy_settings: bool,
@@ -90,6 +92,8 @@ impl Default for TrayStateInner {
         Self {
             latest_settings: Settings::default(),
             settings_revision: 0,
+            latest_packs: Vec::new(),
+            packs_revision: 0,
             health_revision: 0,
             listener_running: true,
             can_open_privacy_settings: true,
@@ -114,12 +118,38 @@ impl TrayStateInner {
     }
 
     fn record_settings(&mut self, settings: &Settings, revision: u64) {
-        if revision == 0 || revision >= self.settings_revision {
+        if (revision == 0 && self.settings_revision == 0)
+            || (revision > 0 && revision >= self.settings_revision)
+        {
             self.latest_settings = settings.clone();
             self.settings_revision = revision.max(1);
         }
         self.status_override = None;
         self.desired_generation += 1;
+    }
+
+    /// 记录宠物包列表刷新；拒绝低于已记录 `packs_revision` 的过期刷新，且不让过期 `settings_revision` 覆盖较新角色选择。
+    fn record_packs_refresh(
+        &mut self,
+        settings: &Settings,
+        settings_revision: u64,
+        packs: &[PetPackSummary],
+        packs_revision: u64,
+    ) -> bool {
+        if packs_revision > 0 && packs_revision < self.packs_revision {
+            return false;
+        }
+        if packs_revision > 0 {
+            self.packs_revision = packs_revision;
+            self.latest_packs = packs.to_vec();
+        }
+        if (settings_revision == 0 && self.settings_revision == 0)
+            || (settings_revision > 0 && settings_revision >= self.settings_revision)
+        {
+            self.latest_settings = settings.clone();
+            self.settings_revision = settings_revision.max(1);
+        }
+        true
     }
 
     /// 记录健康回调；若 `health_revision` 低于已记录版本则拒绝（返回 `false`）。
@@ -226,8 +256,20 @@ impl TauriTrayGateway {
         }
     }
 
-    fn set_handles(&self, handles: TrayMenuHandles) {
+    fn set_initial_state(
+        &self,
+        init_settings: &Settings,
+        init_packs: &[PetPackSummary],
+        handles: TrayMenuHandles,
+    ) {
         if let Ok(mut guard) = self.shared.lock() {
+            if guard.settings_revision == 0 {
+                guard.latest_settings = init_settings.clone();
+            }
+            if guard.packs_revision == 0 {
+                guard.latest_packs = init_packs.to_vec();
+                guard.packs_revision = 1;
+            }
             guard.handles = Some(handles);
         }
     }
@@ -293,18 +335,24 @@ impl TauriTrayGateway {
         }
     }
 
-    fn sync_menu_checks_inner(&self, s: &Settings, mono_mode: bool) {
-        let handles = {
-            let Ok(guard) = self.shared.lock() else {
-                return;
-            };
-            guard.handles.clone()
-        };
-        let Some(h) = handles else {
-            return;
-        };
-        let settings = s.clone();
+    fn sync_menu_checks_inner(&self, fallback_settings: &Settings, _mono_mode: bool) {
+        let shared = Arc::clone(&self.shared);
+        let fallback = fallback_settings.clone();
         let update_checks = move || {
+            let (h, settings, mono_mode) = {
+                let Ok(guard) = shared.lock() else {
+                    return;
+                };
+                let Some(h) = guard.handles.clone() else {
+                    return;
+                };
+                let effective = if guard.settings_revision > 0 {
+                    guard.latest_settings.clone()
+                } else {
+                    fallback
+                };
+                (h, effective, guard.mono_mode)
+            };
             let breed = settings.breed.as_str();
             for (id, item) in &h.char_items {
                 let _ = item.set_checked(is_breed_checked(id, breed));
@@ -464,26 +512,37 @@ impl TrayGateway for TauriTrayGateway {
     fn refresh_breeds(
         &self,
         settings: &Settings,
+        settings_revision: u64,
         packs: &[PetPackSummary],
+        packs_revision: u64,
     ) -> Result<(), AppError> {
         let char_menu = {
-            let guard = self.shared.lock().unwrap();
+            let mut guard = self.shared.lock().unwrap();
+            if !guard.record_packs_refresh(settings, settings_revision, packs, packs_revision) {
+                return Ok(());
+            }
             guard.handles.as_ref().map(|h| h.char_menu.clone())
         };
         let Some(char_menu) = char_menu else {
             return Ok(());
         };
 
-        let breed = settings.breed.clone();
-        let packs_owned = packs.to_vec();
-        if std::thread::current().id() == self.main_thread_id {
-            let new_items = populate_char_submenu(&self.app, &char_menu, &breed, &packs_owned)
+        let apply_submenu = |app: &AppHandle, shared: &Arc<Mutex<TrayStateInner>>| -> Result<(), AppError> {
+            let (breed, latest_packs) = {
+                let guard = shared.lock().unwrap();
+                (guard.latest_settings.breed.clone(), guard.latest_packs.clone())
+            };
+            let new_items = populate_char_submenu(app, &char_menu, &breed, &latest_packs)
                 .map_err(|e| AppError::Tray(e.to_string()))?;
-            let mut guard = self.shared.lock().unwrap();
+            let mut guard = shared.lock().unwrap();
             if let Some(handles) = guard.handles.as_mut() {
                 handles.char_items = new_items;
             }
-            return Ok(());
+            Ok(())
+        };
+
+        if std::thread::current().id() == self.main_thread_id {
+            return apply_submenu(&self.app, &self.shared);
         }
 
         let app_cloned = self.app.clone();
@@ -491,7 +550,11 @@ impl TrayGateway for TauriTrayGateway {
         let (tx, rx) = mpsc::sync_channel::<Result<(), AppError>>(1);
         self.app
             .run_on_main_thread(move || {
-                let res = populate_char_submenu(&app_cloned, &char_menu, &breed, &packs_owned)
+                let (breed, latest_packs) = {
+                    let guard = shared_cloned.lock().unwrap();
+                    (guard.latest_settings.breed.clone(), guard.latest_packs.clone())
+                };
+                let res = populate_char_submenu(&app_cloned, &char_menu, &breed, &latest_packs)
                     .map_err(|e| AppError::Tray(e.to_string()))
                     .map(|new_items| {
                         let mut guard = shared_cloned.lock().unwrap();
@@ -851,15 +914,19 @@ pub(crate) fn setup(
         ],
     )?;
 
-    gateway.set_handles(TrayMenuHandles {
-        char_menu,
-        char_items,
-        pause,
-        privacy,
-        clickthrough,
-        input_sync,
-        tray_mono,
-    });
+    gateway.set_initial_state(
+        init_settings,
+        init_packs,
+        TrayMenuHandles {
+            char_menu,
+            char_items,
+            pause,
+            privacy,
+            clickthrough,
+            input_sync,
+            tray_mono,
+        },
+    );
 
     let icon = load_icon(init_state)?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
@@ -1242,5 +1309,99 @@ mod tests {
         assert!(is_breed_checked("siamese", "huangzongzi"));
         assert!(is_breed_checked("pig", "pig"));
         assert!(!is_breed_checked("bingo", "pig"));
+    }
+
+    #[test]
+    fn tray_refresh_breeds_ignores_stale_pack_and_settings_revisions() {
+        use crate::domain::pet_pack::{
+            CapabilitiesSummary, DimensionsSummary, PetManifestSummary, PointSummary,
+            StageAlignmentSummary,
+        };
+        use std::collections::BTreeMap;
+
+        let make_summary = |id: &str| PetPackSummary {
+            id: id.into(),
+            name: id.into(),
+            subtitle: None,
+            renderer_kind: "procedural-cat".into(),
+            builtin: false,
+            avatar_data_url: None,
+            manifest: PetManifestSummary {
+                schema_version: 1,
+                id: id.into(),
+                name: id.into(),
+                subtitle: None,
+                author: None,
+                version: None,
+                renderer_kind: "procedural-cat".into(),
+                avatar: None,
+                assets: serde_json::json!({ "palette": "palette.json" }),
+                stage_alignment: StageAlignmentSummary {
+                    source_size: DimensionsSummary { w: 564.0, h: 480.0 },
+                    ground_anchor: PointSummary { x: 230.0, y: 330.0 },
+                    target_world_height: None,
+                    asset_to_world: Some(1.0),
+                    world_anchor: None,
+                    render_margin: None,
+                    provides_own_shadow: Some(false),
+                    extra: BTreeMap::new(),
+                },
+                capabilities: CapabilitiesSummary {
+                    paw_ik: None,
+                    gaze_tracking: true,
+                    mouth_mode: "none".into(),
+                    lip_sync: false,
+                    drag_physics: false,
+                    click_reactions: false,
+                    wireframe_debug: false,
+                    walking_sprite: None,
+                    states: vec!["idle".into()],
+                    expressions: vec![],
+                    motions: vec![],
+                    extra: BTreeMap::new(),
+                },
+                interactions: serde_json::json!({ "hitZones": [] }),
+                handover: serde_json::json!({ "style": "cat-duel" }),
+                extra: BTreeMap::new(),
+            },
+        };
+
+        let mut inner = TrayStateInner::default();
+        let pig_settings = Settings {
+            breed: "pig".into(),
+            ..Settings::default()
+        };
+        inner.record_settings(&pig_settings, 5);
+
+        // 较新的 packs_revision=3 到达
+        assert!(inner.record_packs_refresh(
+            &pig_settings,
+            5,
+            &[make_summary("custom-new")],
+            3,
+        ));
+        assert_eq!(inner.packs_revision, 3);
+        assert_eq!(inner.latest_packs.len(), 1);
+        assert_eq!(inner.latest_packs[0].id, "custom-new");
+
+        // 迟到的旧 packs_revision=2 必须被拒绝
+        let stale_settings = Settings {
+            breed: "bingo".into(),
+            ..Settings::default()
+        };
+        assert!(!inner.record_packs_refresh(&stale_settings, 2, &[], 2));
+        assert_eq!(inner.packs_revision, 3);
+        assert_eq!(inner.latest_packs.len(), 1);
+        assert_eq!(inner.latest_settings.breed, "pig");
+
+        // 较新的 packs_revision=4 但携带较旧 settings_revision=2：保留最新 breed="pig"
+        assert!(inner.record_packs_refresh(&stale_settings, 2, &[], 4));
+        assert_eq!(inner.packs_revision, 4);
+        assert!(inner.latest_packs.is_empty());
+        assert_eq!(inner.latest_settings.breed, "pig");
+
+        // rev=0 不会覆盖已建立的 settings_revision=5
+        inner.record_settings(&stale_settings, 0);
+        assert_eq!(inner.latest_settings.breed, "pig");
     }
 }

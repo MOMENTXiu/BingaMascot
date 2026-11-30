@@ -1,4 +1,4 @@
-//! 文件系统宠物包存储适配器：用户导入包存储于 `app_data_dir/pets/<id>/`，带路径规范化防护与原子替换写盘。
+//! 文件系统宠物包存储适配器：用户导入包存储于 `app_data_dir/pets/<id>/`，专注路径规范化防护与原子替换写盘。
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -13,13 +13,12 @@ use tauri::{AppHandle, Manager};
 use crate::domain::error::AppError;
 use crate::domain::pet_pack::{
     encode_base64, is_builtin_pet_id, is_safe_relative_path, is_valid_pet_id,
-    validate_reapet_bundle, PetManifestSummary, PetPackSummary, ReapetBundleV1, ReapetFileEntry,
-    MAX_PACK_FILES, MAX_PACK_FILE_BYTES, MAX_PACK_TOTAL_BYTES, PET_MANIFEST_SCHEMA_VERSION,
-    REAPET_BUNDLE_FORMAT,
+    PetManifestSummary, PetPackSummary, ReapetBundleV1, ReapetFileEntry, ValidatedReapetBundle,
+    MAX_PACK_FILES, MAX_PACK_FILE_BYTES, MAX_PACK_TOTAL_BYTES, PET_MANIFEST_FILENAME,
+    PET_MANIFEST_SCHEMA_VERSION, REAPET_BUNDLE_FORMAT,
 };
 use crate::providers::PetPackStore;
 
-const MANIFEST_FILENAME: &str = "pet.manifest.json";
 const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -54,16 +53,29 @@ impl PetPackStore for FsPetPackStore {
         list_packs_in_dir(&root)
     }
 
+    fn exists(&self, id: &str) -> bool {
+        if !is_valid_pet_id(id) || is_builtin_pet_id(id) {
+            return false;
+        }
+        let _guard = self.io_lock.lock().unwrap();
+        let Ok(root) = self.pets_root() else {
+            return false;
+        };
+        resolve_existing_pack_dir(&root, id)
+            .and_then(|pack_dir| read_manifest_file(&pack_dir, id))
+            .is_ok()
+    }
+
     fn read_bundle(&self, id: &str) -> Result<ReapetBundleV1, AppError> {
         let _guard = self.io_lock.lock().unwrap();
         let root = self.pets_root()?;
         read_bundle_from_dir(&root, id)
     }
 
-    fn save_bundle(&self, bundle: &ReapetBundleV1) -> Result<PetPackSummary, AppError> {
+    fn save_bundle(&self, bundle: &ValidatedReapetBundle) -> Result<PetPackSummary, AppError> {
         let _guard = self.io_lock.lock().unwrap();
         let root = self.pets_root()?;
-        save_bundle_to_dir(&root, bundle)
+        save_validated_bundle_to_dir(&root, bundle)
     }
 
     fn delete(&self, id: &str) -> Result<(), AppError> {
@@ -141,12 +153,7 @@ pub(crate) fn read_bundle_from_dir(root: &Path, id: &str) -> Result<ReapetBundle
     let mut files = BTreeMap::new();
     let mut total_bytes: usize = 0;
 
-    collect_pack_files_recursive(
-        &pack_dir,
-        &pack_dir,
-        &mut files,
-        &mut total_bytes,
-    )?;
+    collect_pack_files_recursive(&pack_dir, &pack_dir, &mut files, &mut total_bytes)?;
 
     Ok(ReapetBundleV1 {
         format: REAPET_BUNDLE_FORMAT.into(),
@@ -156,12 +163,14 @@ pub(crate) fn read_bundle_from_dir(root: &Path, id: &str) -> Result<ReapetBundle
     })
 }
 
-pub(crate) fn save_bundle_to_dir(
+pub(crate) fn save_validated_bundle_to_dir(
     root: &Path,
-    bundle: &ReapetBundleV1,
+    bundle: &ValidatedReapetBundle,
 ) -> Result<PetPackSummary, AppError> {
-    let decoded_files = validate_reapet_bundle(bundle)?;
     let id = &bundle.manifest.id;
+    if !is_valid_pet_id(id) || is_builtin_pet_id(id) {
+        return Err(AppError::Validation(format!("不允许写入角色目录: \"{id}\"")));
+    }
 
     fs::create_dir_all(root).map_err(|e| AppError::Persistence(e.to_string()))?;
     let root_meta =
@@ -185,16 +194,9 @@ pub(crate) fn save_bundle_to_dir(
         let canonical_staging =
             fs::canonicalize(&staging_dir).map_err(|e| AppError::Persistence(e.to_string()))?;
 
-        for (rel_path, bytes) in &decoded_files {
-            if rel_path == MANIFEST_FILENAME {
-                continue;
-            }
+        for (rel_path, bytes) in &bundle.files {
             write_guarded_file(&canonical_staging, rel_path, bytes)?;
         }
-
-        let manifest_json = serde_json::to_string_pretty(&bundle.manifest)
-            .map_err(|e| AppError::Persistence(e.to_string()))?;
-        write_guarded_file(&canonical_staging, MANIFEST_FILENAME, manifest_json.as_bytes())?;
         Ok(())
     })();
 
@@ -301,7 +303,7 @@ fn read_manifest_file(
     canonical_pack: &Path,
     expected_id: &str,
 ) -> Result<PetManifestSummary, AppError> {
-    let manifest_path = canonical_pack.join(MANIFEST_FILENAME);
+    let manifest_path = canonical_pack.join(PET_MANIFEST_FILENAME);
     let meta = fs::symlink_metadata(&manifest_path)
         .map_err(|e| AppError::Persistence(format!("读取 pet.manifest.json 失败: {e}")))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -528,7 +530,8 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use crate::domain::pet_pack::{
-        CapabilitiesSummary, DimensionsSummary, PointSummary, StageAlignmentSummary,
+        validate_reapet_bundle, CapabilitiesSummary, DimensionsSummary, PointSummary,
+        StageAlignmentSummary,
     };
 
     fn temp_root(name: &str) -> PathBuf {
@@ -550,7 +553,7 @@ mod tests {
             ReapetFileEntry {
                 encoding: "utf8".into(),
                 mime: "application/json".into(),
-                content: r#"{"bones":[]}"#.into(),
+                content: r#"{"bones":[],"slots":[]}"#.into(),
             },
         );
         files.insert(
@@ -574,7 +577,7 @@ mod tests {
             ReapetFileEntry {
                 encoding: "utf8".into(),
                 mime: "application/json".into(),
-                content: r#"{"clips":{}}"#.into(),
+                content: r#"{"parameters":{},"states":{}}"#.into(),
             },
         );
         files.insert(
@@ -637,8 +640,8 @@ mod tests {
                     motions: vec![],
                     extra: BTreeMap::new(),
                 },
-                interactions: Some(serde_json::json!({ "hitZones": [] })),
-                handover: Some(serde_json::json!({ "style": "push-squish" })),
+                interactions: serde_json::json!({ "hitZones": [] }),
+                handover: serde_json::json!({ "style": "push-squish" }),
                 extra: BTreeMap::new(),
             },
             files,
@@ -652,7 +655,8 @@ mod tests {
         assert!(list_packs_in_dir(&root).is_empty());
 
         let bundle = make_bundle("shiba-inu", "柴犬");
-        let saved = save_bundle_to_dir(&root, &bundle).expect("save_bundle must succeed");
+        let validated = validate_reapet_bundle(&bundle).unwrap();
+        let saved = save_validated_bundle_to_dir(&root, &validated).expect("save must succeed");
         assert_eq!(saved.id, "shiba-inu");
         assert_eq!(saved.name, "柴犬");
         assert!(!saved.builtin);
@@ -673,11 +677,13 @@ mod tests {
             read_back.files["walking/walk_01.png"].encoding,
             "base64"
         );
-        assert!(read_back.files.contains_key("pet.manifest.json"));
+        assert!(read_back.files.contains_key(PET_MANIFEST_FILENAME));
 
         // 覆盖更新已有包
         let updated_bundle = make_bundle("shiba-inu", "柴犬二代");
-        let updated = save_bundle_to_dir(&root, &updated_bundle).expect("overwrite must succeed");
+        let validated_updated = validate_reapet_bundle(&updated_bundle).unwrap();
+        let updated =
+            save_validated_bundle_to_dir(&root, &validated_updated).expect("overwrite must succeed");
         assert_eq!(updated.name, "柴犬二代");
         assert_eq!(list_packs_in_dir(&root).len(), 1);
 
@@ -688,6 +694,33 @@ mod tests {
         delete_pack_in_dir(&root, "shiba-inu").expect("delete must succeed");
         assert!(list_packs_in_dir(&root).is_empty());
         assert!(read_bundle_from_dir(&root, "shiba-inu").is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exact_64_file_pack_roundtrips_between_import_and_read() {
+        let root = temp_root("exact_64");
+        let mut bundle = make_bundle("pack-64", "满配额包");
+        // make_bundle 已有 6 个文件，再添 57 个 -> 共 63 非清单文件 + pet.manifest.json = 64
+        for idx in 0..57 {
+            bundle.files.insert(
+                format!("extra/f_{idx}.txt"),
+                ReapetFileEntry {
+                    encoding: "utf8".into(),
+                    mime: "text/plain".into(),
+                    content: "ok".into(),
+                },
+            );
+        }
+        assert_eq!(bundle.files.len(), 63);
+        let validated = validate_reapet_bundle(&bundle).expect("64 total files must validate");
+        assert_eq!(validated.files.len(), 64);
+
+        save_validated_bundle_to_dir(&root, &validated).expect("save 64-file pack must succeed");
+        let read_back = read_bundle_from_dir(&root, "pack-64")
+            .expect("read_bundle on 64-file pack must succeed without quota mismatch");
+        assert_eq!(read_back.files.len(), 64);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -705,11 +738,10 @@ mod tests {
                 content: "boom".into(),
             },
         );
-        assert!(save_bundle_to_dir(&root, &traversal).is_err());
-        assert!(!root.join("safe-id").exists());
+        assert!(validate_reapet_bundle(&traversal).is_err());
 
         let builtin = make_bundle("pig", "冒充小猪");
-        assert!(save_bundle_to_dir(&root, &builtin).is_err());
+        assert!(validate_reapet_bundle(&builtin).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

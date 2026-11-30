@@ -1,10 +1,13 @@
-//! 宠物包管理编排管线：协调存储校验、默认角色回落、托盘菜单刷新与前端事件广播。
+//! 宠物包管理编排管线：显式触发领域校验、串行化导入/删除与默认角色回落，并在锁外刷新托盘与广播事件。
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::application::pipelines::settings::SettingsPipeline;
 use crate::domain::error::AppError;
-use crate::domain::pet_pack::{is_builtin_pet_id, PetPackSummary, ReapetBundleV1};
+use crate::domain::pet_pack::{
+    is_builtin_pet_id, validate_reapet_bundle, PetPackSummary, ReapetBundleV1,
+};
 use crate::domain::settings::Settings;
 use crate::providers::{PetPackStore, SettingsNotifier, TrayGateway};
 
@@ -13,6 +16,8 @@ pub(crate) struct PetPackPipeline {
     settings: Arc<SettingsPipeline>,
     tray: Arc<dyn TrayGateway>,
     notifier: Arc<dyn SettingsNotifier>,
+    op_lock: Mutex<()>,
+    pack_revision: AtomicU64,
 }
 
 impl PetPackPipeline {
@@ -27,6 +32,8 @@ impl PetPackPipeline {
             settings,
             tray,
             notifier,
+            op_lock: Mutex::new(()),
+            pack_revision: AtomicU64::new(1),
         }
     }
 
@@ -43,10 +50,21 @@ impl PetPackPipeline {
     }
 
     pub fn import_pet_pack(&self, bundle: &ReapetBundleV1) -> Result<PetPackSummary, AppError> {
-        let summary = self.store.save_bundle(bundle)?;
-        let packs = self.store.list();
-        let current = self.settings.current_settings();
-        if let Err(err) = self.tray.refresh_breeds(&current, &packs) {
+        let validated = validate_reapet_bundle(bundle)?;
+
+        let (summary, packs, pack_rev, versioned) = {
+            let _op_guard = self.op_lock.lock().unwrap();
+            let summary = self.store.save_bundle(&validated)?;
+            let packs = self.store.list();
+            let pack_rev = self.pack_revision.fetch_add(1, Ordering::AcqRel) + 1;
+            let versioned = self.settings.current_versioned_settings();
+            (summary, packs, pack_rev, versioned)
+        };
+
+        if let Err(err) =
+            self.tray
+                .refresh_breeds(&versioned.settings, versioned.revision, &packs, pack_rev)
+        {
             log::warn!("导入宠物包后刷新托盘菜单失败: {err}");
         }
         if let Err(err) = self.notifier.emit_pet_packs_changed() {
@@ -56,27 +74,38 @@ impl PetPackPipeline {
     }
 
     pub fn delete_pet_pack(&self, id: &str) -> Result<(), AppError> {
-        self.store.delete(id)?;
-
-        let reset_res = if self.settings.current_settings().breed == id {
-            Some(self.settings.select_breed("bingo"))
-        } else {
-            None
+        let (fallback_versioned, fallback_changed, packs, pack_rev) = {
+            let _op_guard = self.op_lock.lock().unwrap();
+            self.store.delete(id)?;
+            let (versioned, changed) = self
+                .settings
+                .commit_fallback_breed_if_matches(id, "bingo")?;
+            let packs = self.store.list();
+            let pack_rev = self.pack_revision.fetch_add(1, Ordering::AcqRel) + 1;
+            (versioned, changed, packs, pack_rev)
         };
 
-        let latest = self.settings.current_settings();
-        let packs = self.store.list();
-        if let Err(err) = self.tray.refresh_breeds(&latest, &packs) {
+        let dispatch_res = if fallback_changed {
+            self.settings
+                .dispatch_fallback_effects(fallback_versioned.clone())
+        } else {
+            Ok(fallback_versioned.clone())
+        };
+
+        let effective = dispatch_res
+            .as_ref()
+            .unwrap_or(&fallback_versioned);
+        if let Err(err) =
+            self.tray
+                .refresh_breeds(&effective.settings, effective.revision, &packs, pack_rev)
+        {
             log::warn!("删除宠物包后刷新托盘菜单失败: {err}");
         }
         if let Err(err) = self.notifier.emit_pet_packs_changed() {
             log::warn!("广播 pet-packs-changed 失败: {err}");
         }
 
-        if let Some(Err(err)) = reset_res {
-            return Err(err);
-        }
-        Ok(())
+        dispatch_res.map(|_| ())
     }
 }
 
@@ -101,19 +130,17 @@ mod tests {
     use crate::domain::input::{HitRegion, PanelStatus, Permissions};
     use crate::domain::pet_pack::{
         encode_base64, CapabilitiesSummary, DimensionsSummary, PetManifestSummary, PointSummary,
-        ReapetFileEntry, StageAlignmentSummary, REAPET_BUNDLE_FORMAT,
+        ReapetFileEntry, StageAlignmentSummary, ValidatedReapetBundle, REAPET_BUNDLE_FORMAT,
     };
     use crate::domain::settings::VersionedSettings;
     use crate::domain::tray::{TrayHealthPresentation, TrayIconState};
-    use crate::providers::{
-        InputPermissionGateway, SettingsStore, WindowController,
-    };
+    use crate::providers::{InputPermissionGateway, SettingsStore, WindowController};
     use std::collections::{BTreeMap, HashMap};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     struct MemPackStore {
-        packs: Mutex<HashMap<String, ReapetBundleV1>>,
+        packs: Mutex<HashMap<String, ValidatedReapetBundle>>,
     }
 
     impl MemPackStore {
@@ -145,17 +172,24 @@ mod tests {
             items
         }
 
-        fn read_bundle(&self, id: &str) -> Result<ReapetBundleV1, AppError> {
-            self.packs
-                .lock()
-                .unwrap()
-                .get(id)
-                .cloned()
-                .ok_or_else(|| AppError::InvalidInput(format!("not found: {id}")))
+        fn exists(&self, id: &str) -> bool {
+            self.packs.lock().unwrap().contains_key(id)
         }
 
-        fn save_bundle(&self, bundle: &ReapetBundleV1) -> Result<PetPackSummary, AppError> {
-            crate::domain::pet_pack::validate_reapet_bundle(bundle)?;
+        fn read_bundle(&self, id: &str) -> Result<ReapetBundleV1, AppError> {
+            let guard = self.packs.lock().unwrap();
+            let b = guard
+                .get(id)
+                .ok_or_else(|| AppError::InvalidInput(format!("not found: {id}")))?;
+            Ok(ReapetBundleV1 {
+                format: REAPET_BUNDLE_FORMAT.into(),
+                exported_at: "2026-12-01T00:00:00Z".into(),
+                manifest: b.manifest.clone(),
+                files: BTreeMap::new(),
+            })
+        }
+
+        fn save_bundle(&self, bundle: &ValidatedReapetBundle) -> Result<PetPackSummary, AppError> {
             self.packs
                 .lock()
                 .unwrap()
@@ -252,7 +286,7 @@ mod tests {
 
     #[derive(Default)]
     struct MemTray {
-        refreshed_packs: Mutex<Vec<Vec<String>>>,
+        refreshed_packs: Mutex<Vec<(u64, u64, Vec<String>)>>,
     }
 
     impl TrayGateway for MemTray {
@@ -260,12 +294,15 @@ mod tests {
         fn refresh_breeds(
             &self,
             _settings: &Settings,
+            settings_revision: u64,
             packs: &[PetPackSummary],
+            packs_revision: u64,
         ) -> Result<(), AppError> {
-            self.refreshed_packs
-                .lock()
-                .unwrap()
-                .push(packs.iter().map(|p| p.id.clone()).collect());
+            self.refreshed_packs.lock().unwrap().push((
+                settings_revision,
+                packs_revision,
+                packs.iter().map(|p| p.id.clone()).collect(),
+            ));
             Ok(())
         }
         fn sync_for_settings(&self, _settings: &Settings, _revision: u64) -> Result<(), AppError> {
@@ -341,7 +378,7 @@ mod tests {
             ReapetFileEntry {
                 encoding: "utf8".into(),
                 mime: "application/json".into(),
-                content: "{}".into(),
+                content: r#"{"bones":[],"slots":[]}"#.into(),
             },
         );
         files.insert(
@@ -349,7 +386,7 @@ mod tests {
             ReapetFileEntry {
                 encoding: "utf8".into(),
                 mime: "application/json".into(),
-                content: "{}".into(),
+                content: r#"{"frames":{}}"#.into(),
             },
         );
         files.insert(
@@ -365,7 +402,7 @@ mod tests {
             ReapetFileEntry {
                 encoding: "utf8".into(),
                 mime: "application/json".into(),
-                content: "{}".into(),
+                content: r#"{"parameters":{},"states":{}}"#.into(),
             },
         );
         ReapetBundleV1 {
@@ -410,8 +447,8 @@ mod tests {
                     motions: vec![],
                     extra: BTreeMap::new(),
                 },
-                interactions: None,
-                handover: None,
+                interactions: serde_json::json!({ "hitZones": [] }),
+                handover: serde_json::json!({ "style": "push-squish" }),
                 extra: BTreeMap::new(),
             },
             files,
@@ -419,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn import_and_delete_refresh_tray_emit_events_and_reset_active_breed() {
+    fn import_delete_and_reject_deleted_breed_selection() {
         let pack_store = Arc::new(MemPackStore::new());
         let settings_store = Arc::new(MemSettingsStore::default());
         let notifier = Arc::new(MemNotifier::default());
@@ -428,14 +465,17 @@ mod tests {
         let input = Arc::new(MemInput);
         let state = Arc::new(Mutex::new(Settings::default()));
 
-        let settings_pipeline = Arc::new(SettingsPipeline::new(
-            state,
-            settings_store,
-            notifier.clone(),
-            window,
-            tray.clone(),
-            input,
-        ));
+        let settings_pipeline = Arc::new(
+            SettingsPipeline::new(
+                state,
+                settings_store,
+                notifier.clone(),
+                window,
+                tray.clone(),
+                input,
+            )
+            .with_pet_pack_store(pack_store.clone()),
+        );
         let pipeline = PetPackPipeline::new(
             pack_store,
             settings_pipeline.clone(),
@@ -450,7 +490,7 @@ mod tests {
         assert_eq!(notifier.packs_changed_count.load(Ordering::Relaxed), 1);
         assert_eq!(
             tray.refreshed_packs.lock().unwrap().last().unwrap(),
-            &vec!["custom-shiba".to_string()]
+            &(1, 2, vec!["custom-shiba".to_string()])
         );
 
         // 切换到用户导入包后再删除，应自动回落为 bingo 并广播 pet-settings
@@ -472,7 +512,20 @@ mod tests {
                 .breed,
             "bingo"
         );
-        assert!(tray.refreshed_packs.lock().unwrap().last().unwrap().is_empty());
+        assert_eq!(
+            tray.refreshed_packs.lock().unwrap().last().unwrap(),
+            &(3, 3, vec![])
+        );
+
+        // 删除后，过期 select_breed 或 update_settings 绝不能把已删角色复活
+        assert!(settings_pipeline.select_breed("custom-shiba").is_err());
+        assert_eq!(settings_pipeline.current_settings().breed, "bingo");
+
+        let updated = settings_pipeline
+            .update_settings(&serde_json::json!({ "breed": "custom-shiba", "paused": true }))
+            .unwrap();
+        assert_eq!(updated.settings.breed, "bingo");
+        assert!(updated.settings.paused);
     }
 
     #[test]

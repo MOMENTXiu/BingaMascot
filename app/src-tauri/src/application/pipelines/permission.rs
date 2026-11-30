@@ -219,7 +219,9 @@ mod tests {
         fn refresh_breeds(
             &self,
             _settings: &Settings,
+            _settings_revision: u64,
             _packs: &[crate::domain::pet_pack::PetPackSummary],
+            _packs_revision: u64,
         ) -> Result<(), AppError> {
             Ok(())
         }
