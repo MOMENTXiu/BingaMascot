@@ -98,6 +98,15 @@ pub(crate) fn merge_patch(current: &Settings, patch: &serde_json::Value) -> (Set
         if !cur.contains_key(k) {
             continue;
         }
+        // 音量字段与前端一致：拒绝小数（如 50.5），但对超出 i32 的大整数（如 5000000000）按 i64/u64 钳制到 0..=100
+        if k == "keyboardVolume" || k == "mouseVolume" {
+            if let Some(n) = v.as_i64() {
+                cur.insert(k.clone(), serde_json::json!(n.clamp(0, 100)));
+            } else if let Some(u) = v.as_u64() {
+                cur.insert(k.clone(), serde_json::json!(u.min(100)));
+            }
+            continue;
+        }
         let mut probe = cur.clone();
         probe.insert(k.clone(), v.clone());
         if serde_json::from_value::<Settings>(serde_json::Value::Object(probe)).is_ok() {
@@ -191,5 +200,15 @@ mod tests {
         assert!(merged.paused);
         assert_eq!(merged.breed, "black");
         assert_eq!(merged.keyboard_volume, 50);
+
+        // 超出 i32 范围的合法大整数必须按 0..=100 钳制而非回落
+        let huge = serde_json::json!({
+            "keyboardVolume": 5_000_000_000_i64,
+            "mouseVolume": -9_000_000_000_i64
+        });
+        let (clamped, clamped_changed) = base.merged_with(&huge);
+        assert!(clamped_changed);
+        assert_eq!(clamped.keyboard_volume, 100);
+        assert_eq!(clamped.mouse_volume, 0);
     }
 }

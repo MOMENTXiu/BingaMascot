@@ -7,6 +7,7 @@ use crate::domain::tray::{
 };
 
 /// 计算给定设置与单色模式下的托盘图标状态。
+#[allow(dead_code)]
 pub(crate) fn compute_tray_state(
     settings: &Settings,
     listener_running: bool,
@@ -20,6 +21,7 @@ pub(crate) fn compute_tray_health(
     settings: &Settings,
     listener_running: bool,
     mono_mode: bool,
+    can_open_privacy_settings: bool,
 ) -> TrayHealthPresentation {
     TrayHealthPresentation {
         icon_state: tray_state_for_mode(settings, listener_running, mono_mode),
@@ -27,6 +29,7 @@ pub(crate) fn compute_tray_health(
             settings.input_sync_enabled,
             settings.paused,
             listener_running,
+            can_open_privacy_settings,
         ),
     }
 }

@@ -23,7 +23,7 @@ pub(crate) trait SettingsNotifier: Send + Sync {
 
 /// 窗口控制契约：抽象主窗口与设置窗口的可见性、拖动、尺寸与穿透区域。
 pub(crate) trait WindowController: Send + Sync {
-    fn apply_settings(&self, settings: &Settings);
+    fn apply_settings(&self, settings: &Settings) -> Result<(), AppError>;
     fn is_main_visible(&self) -> Result<bool, AppError>;
     fn toggle_main_visibility(&self) -> Result<(), AppError>;
     fn open_settings(&self) -> Result<bool, AppError>;
@@ -47,19 +47,16 @@ pub(crate) trait InputPermissionGateway: Send + Sync {
 /// 系统托盘网关契约：封装菜单勾选状态、图标切换与悬停提示（需保证并发/主线程时序安全）。
 pub(crate) trait TrayGateway: Send + Sync {
     fn sync_menu_checks(&self, settings: &Settings);
-    fn sync_for_settings(&self, settings: &Settings) -> Result<(), AppError>;
+    fn sync_for_settings(&self, settings: &Settings, revision: u64) -> Result<(), AppError>;
     fn sync_health(
         &self,
-        settings: &Settings,
+        fallback_settings: &Settings,
         listener_running: bool,
+        can_open_privacy_settings: bool,
         health: TrayHealthPresentation,
     ) -> Result<(), AppError>;
-    fn toggle_mono_mode(&self, settings: &Settings) -> Result<(), AppError>;
-    fn apply_status_override(
-        &self,
-        state: TrayIconState,
-        settings: &Settings,
-    ) -> Result<(), AppError>;
+    fn toggle_mono_mode(&self) -> Result<(), AppError>;
+    fn apply_status_override(&self, state: TrayIconState) -> Result<(), AppError>;
     fn is_mono_mode(&self) -> bool;
     fn is_listener_running(&self) -> bool;
 }

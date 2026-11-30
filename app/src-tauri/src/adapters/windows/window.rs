@@ -3,6 +3,8 @@
 #![cfg(windows)]
 
 use core::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tauri::{App, AppHandle, WebviewWindow};
 use windows::core::w;
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -15,6 +17,8 @@ use crate::domain::settings::Settings;
 pub(crate) const TRAY_PREFERS_TEMPLATED: bool = false;
 pub(crate) const TRAY_MENU_ON_LEFT_CLICK: bool = false;
 pub(crate) const TRAY_DEFAULT_USE_44: bool = false;
+
+static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// 读取 Windows 任务栏浅色/深色主题（`SystemUsesLightTheme`）：
 /// - `0`（深色任务栏）或读取失败 → 返回 `true`（选用白色单色图标）；
@@ -46,11 +50,14 @@ pub(crate) fn cursor_scale(win: &WebviewWindow) -> Option<f64> {
     win.scale_factor().ok()
 }
 
-pub(crate) fn apply_input_settings(app: &AppHandle, settings: &Settings) {
-    input::apply_enabled(app, settings.input_sync_enabled);
+pub(crate) fn apply_input_settings(app: &AppHandle, settings: &Settings) -> Result<(), AppError> {
     input::apply_flags(settings.privacy_mode, settings.paused);
+    input::apply_enabled(app, settings.input_sync_enabled)
 }
 
 pub(crate) fn restart_app(app: &AppHandle) -> Result<(), AppError> {
+    if RESTART_REQUESTED.swap(true, Ordering::AcqRel) {
+        return Err(AppError::Window("应用已在重启中，请勿重复操作".into()));
+    }
     app.restart()
 }

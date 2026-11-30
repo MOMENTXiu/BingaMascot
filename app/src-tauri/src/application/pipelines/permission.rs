@@ -1,4 +1,4 @@
-//! 权限与输入健康度编排管线（基于 Capability Discovery 按能力降级）。
+//! 权限与输入健康度编排管线（基于 Capability Discovery 按能力降级并透传失败）。
 
 use std::sync::Arc;
 
@@ -27,8 +27,8 @@ impl PermissionPipeline {
         }
     }
 
-    /// 按能力发现触发输入监控授权请求；若系统未弹窗导致仍缺权限，则自动打开隐私设置兜底。
-    pub fn request_input_monitoring(&self) -> InputFrame {
+    /// 按能力发现触发输入监控授权请求；若系统未弹窗导致仍缺权限，则自动打开隐私设置兜底并透传失败。
+    pub fn request_input_monitoring(&self) -> Result<InputFrame, AppError> {
         if !self
             .input_gateway
             .supports(InputCapability::InputMonitoringPermission)
@@ -43,34 +43,50 @@ impl PermissionPipeline {
                 .capability_state(InputCapability::InputMonitoringPermission)
                 == CapabilityState::PermissionRequired
             {
-                let _ = self.input_gateway.open_privacy_settings();
+                self.input_gateway.open_privacy_settings()?;
             }
         }
-        self.input_gateway.snapshot_frame()
+        Ok(self.input_gateway.snapshot_frame())
     }
 
-    /// 打开系统隐私设置面板；在不支持该扩展能力的平台上自然降级返回 `Ok(())`。
+    /// 打开系统隐私设置面板；在不支持该扩展能力的平台上返回显式拒绝，避免伪报成功。
     pub fn open_privacy_settings(&self) -> Result<(), AppError> {
         match self
             .input_gateway
             .capability_state(InputCapability::InputMonitoringPermission)
         {
-            CapabilityState::Unsupported => Ok(()),
+            CapabilityState::Unsupported => Err(AppError::Permission(
+                "当前平台不支持系统输入监控设置入口".into(),
+            )),
             CapabilityState::Available
             | CapabilityState::PermissionRequired
             | CapabilityState::Unavailable => self.input_gateway.open_privacy_settings(),
         }
     }
 
-    /// 同步输入监听健康度到托盘图标、悬停提示及设置面板状态。
+    /// 同步输入监听健康度到托盘图标、悬停提示及设置面板状态（不覆盖已提交设置）。
     pub fn sync_input_health(
         &self,
         settings: &Settings,
         listener_running: bool,
         panel_status: Option<&PanelStatus>,
     ) {
-        let health = compute_tray_health(settings, listener_running, self.tray.is_mono_mode());
-        if let Err(err) = self.tray.sync_health(settings, listener_running, health) {
+        let can_open_privacy_settings = self
+            .input_gateway
+            .capability_state(InputCapability::InputMonitoringPermission)
+            != CapabilityState::Unsupported;
+        let health = compute_tray_health(
+            settings,
+            listener_running,
+            self.tray.is_mono_mode(),
+            can_open_privacy_settings,
+        );
+        if let Err(err) = self.tray.sync_health(
+            settings,
+            listener_running,
+            can_open_privacy_settings,
+            health,
+        ) {
             log::warn!("同步输入监听托盘图标失败: {err}");
         }
         if let Some(status) = panel_status {
@@ -148,6 +164,8 @@ mod tests {
                     accessibility: false,
                     supported,
                     listener_running: false,
+                    can_request_permission: supported,
+                    can_open_privacy_settings: supported,
                     message: if current == CapabilityState::PermissionRequired {
                         "需要授权".into()
                     } else {
@@ -194,13 +212,14 @@ mod tests {
 
     impl TrayGateway for MockTray {
         fn sync_menu_checks(&self, _settings: &Settings) {}
-        fn sync_for_settings(&self, _settings: &Settings) -> Result<(), AppError> {
+        fn sync_for_settings(&self, _settings: &Settings, _revision: u64) -> Result<(), AppError> {
             Ok(())
         }
         fn sync_health(
             &self,
-            _settings: &Settings,
+            _fallback_settings: &Settings,
             listener_running: bool,
+            _can_open_privacy_settings: bool,
             health: TrayHealthPresentation,
         ) -> Result<(), AppError> {
             self.running.store(listener_running, Ordering::Relaxed);
@@ -211,14 +230,10 @@ mod tests {
                 .push(health.tooltip.to_string());
             Ok(())
         }
-        fn toggle_mono_mode(&self, _settings: &Settings) -> Result<(), AppError> {
+        fn toggle_mono_mode(&self) -> Result<(), AppError> {
             Ok(())
         }
-        fn apply_status_override(
-            &self,
-            _state: TrayIconState,
-            _settings: &Settings,
-        ) -> Result<(), AppError> {
+        fn apply_status_override(&self, _state: TrayIconState) -> Result<(), AppError> {
             Ok(())
         }
         fn is_mono_mode(&self) -> bool {
@@ -258,11 +273,30 @@ mod tests {
         assert!(!input.supports(InputCapability::InputMonitoringPermission));
         assert!(input.supports(InputCapability::TrackpadGesture));
 
-        let frame = pipeline.request_input_monitoring();
+        let frame = pipeline.request_input_monitoring().unwrap();
         assert_eq!(input.requests.load(Ordering::Relaxed), 1);
         assert_eq!(input.open_calls.load(Ordering::Relaxed), 1);
         assert!(!frame.permissions.input_monitoring);
         assert_eq!(frame.permissions.message, "需要授权");
+    }
+
+    #[test]
+    fn request_input_monitoring_propagates_fallback_open_failure() {
+        let input = Arc::new(MockInputGateway::new(
+            CapabilityState::PermissionRequired,
+            false,
+            true,
+        ));
+        let tray = Arc::new(MockTray::default());
+        let notifier = Arc::new(MockNotifier::default());
+        let pipeline = PermissionPipeline::new(input.clone(), tray, notifier);
+
+        let err = pipeline
+            .request_input_monitoring()
+            .expect_err("fallback open failure must propagate");
+        assert_eq!(input.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(input.open_calls.load(Ordering::Relaxed), 1);
+        assert!(matches!(err, AppError::Permission(_)));
     }
 
     #[test]
@@ -276,14 +310,14 @@ mod tests {
         let notifier = Arc::new(MockNotifier::default());
         let pipeline = PermissionPipeline::new(input.clone(), tray, notifier);
 
-        let frame = pipeline.request_input_monitoring();
+        let frame = pipeline.request_input_monitoring().unwrap();
         assert_eq!(input.requests.load(Ordering::Relaxed), 1);
         assert_eq!(input.open_calls.load(Ordering::Relaxed), 0);
         assert!(frame.permissions.input_monitoring);
     }
 
     #[test]
-    fn unsupported_extended_capabilities_degrade_naturally() {
+    fn unsupported_extended_capabilities_reject_privacy_settings_explicitly() {
         let input = Arc::new(MockInputGateway::new(
             CapabilityState::Unsupported,
             false,
@@ -296,12 +330,15 @@ mod tests {
         assert!(!input.supports(InputCapability::TrackpadGesture));
         assert!(!input.supports(InputCapability::InputMonitoringPermission));
 
-        let frame = pipeline.request_input_monitoring();
+        let frame = pipeline.request_input_monitoring().unwrap();
         assert_eq!(input.requests.load(Ordering::Relaxed), 0);
         assert_eq!(input.open_calls.load(Ordering::Relaxed), 0);
         assert!(!frame.permissions.supported);
 
-        assert!(pipeline.open_privacy_settings().is_ok());
+        let err = pipeline
+            .open_privacy_settings()
+            .expect_err("unsupported platform must return explicit rejection");
+        assert!(matches!(err, AppError::Permission(_)));
         assert_eq!(input.open_calls.load(Ordering::Relaxed), 0);
     }
 
@@ -324,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_input_health_updates_tray_alert_tooltip_and_panel_status() {
+    fn sync_input_health_updates_tray_alert_tooltip_and_panel_status_per_capability() {
         let input = Arc::new(MockInputGateway::new(
             CapabilityState::PermissionRequired,
             false,
@@ -332,7 +369,7 @@ mod tests {
         ));
         let tray = Arc::new(MockTray::default());
         let notifier = Arc::new(MockNotifier::default());
-        let pipeline = PermissionPipeline::new(input, tray.clone(), notifier.clone());
+        let pipeline = PermissionPipeline::new(input.clone(), tray.clone(), notifier.clone());
 
         let settings = Settings {
             input_sync_enabled: true,
@@ -346,6 +383,8 @@ mod tests {
                 accessibility: false,
                 supported: true,
                 listener_running: false,
+                can_request_permission: true,
+                can_open_privacy_settings: true,
                 message: "未取得权限".into(),
             },
             privacy: false,
@@ -369,11 +408,23 @@ mod tests {
             &[status]
         );
 
+        // Windows 风格（不支持输入监控设置入口）下的失败提示文案
+        *input.perm_cap.lock().unwrap() = CapabilityState::Unsupported;
+        pipeline.sync_input_health(&settings, false, None);
+        assert_eq!(
+            tray.tooltips.lock().unwrap().last().map(String::as_str),
+            Some("REA Clack Pet — 输入钩子未生效（请检查权限或重启应用）")
+        );
+
         pipeline.sync_input_health(&settings, true, None);
         assert!(tray.is_listener_running());
         assert_eq!(
             tray.icons.lock().unwrap().as_slice(),
-            &[TrayIconState::Alert, TrayIconState::Running]
+            &[
+                TrayIconState::Alert,
+                TrayIconState::Alert,
+                TrayIconState::Running
+            ]
         );
         assert_eq!(
             tray.tooltips.lock().unwrap().last().map(String::as_str),

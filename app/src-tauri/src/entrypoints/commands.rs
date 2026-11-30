@@ -64,18 +64,25 @@ pub(crate) fn set_tray_status(
         .map_err(String::from)
 }
 
-/// request_input_permission: 触发输入监控权限请求并返回最新输入状态快照
+/// request_input_permission: 异步触发输入监控权限请求并在必要时兜底打开隐私设置，不阻塞主命令线程
 #[tauri::command]
-pub(crate) fn request_input_permission(runtime: State<'_, AppRuntime>) -> InputFrame {
-    runtime.permission.request_input_monitoring()
+pub(crate) async fn request_input_permission(
+    runtime: State<'_, AppRuntime>,
+) -> Result<InputFrame, String> {
+    let perm = runtime.permission.clone();
+    tauri::async_runtime::spawn_blocking(move || perm.request_input_monitoring())
+        .await
+        .map_err(|e| format!("异步执行授权请求失败: {e}"))?
+        .map_err(String::from)
 }
 
-/// open_privacy_settings: 打开系统设置 → 隐私与安全性 → 输入监控
+/// open_privacy_settings: 异步打开系统设置 → 隐私与安全性 → 输入监控，不阻塞主命令线程
 #[tauri::command]
-pub(crate) fn open_privacy_settings(runtime: State<'_, AppRuntime>) -> Result<(), String> {
-    runtime
-        .permission
-        .open_privacy_settings()
+pub(crate) async fn open_privacy_settings(runtime: State<'_, AppRuntime>) -> Result<(), String> {
+    let perm = runtime.permission.clone();
+    tauri::async_runtime::spawn_blocking(move || perm.open_privacy_settings())
+        .await
+        .map_err(|e| format!("异步打开系统隐私设置失败: {e}"))?
         .map_err(String::from)
 }
 

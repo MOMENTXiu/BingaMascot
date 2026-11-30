@@ -83,10 +83,19 @@ pub(crate) fn tray_state_for_mode(
     }
 }
 
-/// 纯规则：计算托盘健康度悬停提示文案
-pub(crate) fn tray_tooltip(enabled: bool, paused: bool, listener_running: bool) -> &'static str {
+/// 纯规则：计算托盘健康度悬停提示文案（按平台能力开关区分提示文案，不依赖 OS 判断）
+pub(crate) fn tray_tooltip(
+    enabled: bool,
+    paused: bool,
+    listener_running: bool,
+    can_open_privacy_settings: bool,
+) -> &'static str {
     if enabled && !paused && !listener_running {
-        "REA Clack Pet — 输入监控未生效（打开设置重新授权）"
+        if can_open_privacy_settings {
+            "REA Clack Pet — 输入监控未生效（打开设置重新授权）"
+        } else {
+            "REA Clack Pet — 输入钩子未生效（请检查权限或重启应用）"
+        }
     } else {
         "REA Clack Pet"
     }
