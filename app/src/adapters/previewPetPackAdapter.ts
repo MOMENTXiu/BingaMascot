@@ -910,15 +910,20 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     perIdEntries: Array<[string, string]>;
     legacyRawValue: unknown;
     hasLegacyEntry: boolean;
+    existingBackupChars: number;
   } {
     const perIdEntries: Array<[string, string]> = [];
     const seenKeys = new Set<string>();
+    let existingBackupChars = 0;
     const addKey = (key: string) => {
       if (seenKeys.has(key)) return;
       seenKeys.add(key);
       try {
         const val = storage.getItem(key);
-        if (val !== null) perIdEntries.push([key, val]);
+        if (val !== null) {
+          perIdEntries.push([key, val]);
+          existingBackupChars += key.length + val.length;
+        }
       } catch {
         // ignore read error
       }
@@ -943,12 +948,18 @@ export class PreviewPetPackAdapter implements PetPackGateway {
         if (parsed && typeof parsed === "object" && id in parsed) {
           legacyRawValue = parsed[id];
           hasLegacyEntry = true;
+          const remaining = { ...parsed };
+          delete remaining[id];
+          existingBackupChars +=
+            Object.keys(remaining).length === 0
+              ? this.storageKey.length + legacyRaw.length
+              : legacyRaw.length - JSON.stringify(remaining).length;
         }
       }
     } catch {
       // ignore parse error
     }
-    return { perIdEntries, legacyRawValue, hasLegacyEntry };
+    return { perIdEntries, legacyRawValue, hasLegacyEntry, existingBackupChars };
   }
 
   private restoreLocalStorageBackupForId(
@@ -1014,9 +1025,29 @@ export class PreviewPetPackAdapter implements PetPackGateway {
       this.shared.degraded = false;
       writeSucceeded = true;
     } catch {
-      // 配额不足时先快照同一 id 的已有持久条目，压缩后再重试；若重试仍失败则回滚快照避免丢失原有持久包
+      // 配额不足时先快照同一 id 的已有持久条目；若替换增量超出剩余空间，预探测拦截在删除原包之前，避免跨键竞态丢失原包
       const backup = this.snapshotLocalStorageEntriesForId(storage, incoming.id);
       const hasBackup = backup.perIdEntries.length > 0 || backup.hasLegacyEntry;
+      if (incoming.kind === "upsert" && hasBackup) {
+        const delta = opKey.length + serialized.length - backup.existingBackupChars;
+        const probeKey = `${this.storageKey}:__p__:${incoming.id}`;
+        if (delta > probeKey.length) {
+          try {
+            storage.setItem(probeKey, " ".repeat(delta - probeKey.length));
+          } catch {
+            this.restoreSharedEntryForId(incoming.id, existing);
+            throw new Error(`浏览器本地存储空间不足，无法替换角色包 "${incoming.id}"`);
+          } finally {
+            try {
+              if (storage.getItem(probeKey) !== null) {
+                storage.removeItem(probeKey);
+              }
+            } catch {
+              // ignore probe cleanup error
+            }
+          }
+        }
+      }
       this.compactLocalStorageForId(storage, incoming);
       const afterCompact = this.readSingleLocalStorageEntry(storage, incoming.id);
       if (afterCompact && compareMutationVersion(incoming.version, afterCompact.version) <= 0) {
@@ -1076,7 +1107,7 @@ export class PreviewPetPackAdapter implements PetPackGateway {
   private async persistLocalStorageEntries(entries: PersistedPackEntry[]): Promise<void> {
     for (const incoming of entries) {
       if (this.disposed) return;
-      const lockName = `rea-clack-ls:${this.storageKey}:id:${incoming.id}`;
+      const lockName = `rea-clack-ls:${this.storageKey}`;
       await withStorageEntryLock(lockName, () => {
         if (this.disposed) return;
         const storage = getSafeLocalStorage();
