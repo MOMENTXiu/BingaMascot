@@ -93,9 +93,12 @@ export interface PrivacyBannerPresentation {
   tone: "neutral" | "ready" | "warning" | "privacy";
   detailText: string;
   showActions: boolean;
+  showRequestPermissionButton: boolean;
+  showOpenPrivacyButton: boolean;
+  showRestartButton: boolean;
 }
 
-/** 隐私状态卡片纯状态投影:确保徽章仅展示简短状态词，完整排障指引独占详情段落 */
+/** 隐私状态卡片纯状态投影:确保徽章仅展示简短状态词，完整排障指引独占详情段落，并按平台能力显隐按钮 */
 export function derivePrivacyBannerPresentation(
   current: Partial<Settings>,
   status: PanelStatus | null,
@@ -104,7 +107,12 @@ export function derivePrivacyBannerPresentation(
   const paused = Boolean(status?.paused ?? current.paused);
   const perm = status?.permissions ?? null;
   const rawMessage = perm?.message?.trim() ?? "";
+  const canRequest = perm ? (perm.canRequestPermission ?? perm.supported) : false;
+  const canOpenPrivacy = perm ? (perm.canOpenPrivacySettings ?? perm.supported) : false;
   const showActions = Boolean(syncOn && perm && perm.supported && !perm.listenerRunning && !paused);
+  const showRequestPermissionButton = showActions && canRequest;
+  const showOpenPrivacyButton = showActions && canOpenPrivacy;
+  const showRestartButton = showActions;
 
   let badgeText: string;
   let tone: PrivacyBannerPresentation["tone"] = "neutral";
@@ -129,7 +137,7 @@ export function derivePrivacyBannerPresentation(
     badgeText = rawMessage.length > 0 ? "监听未启动" : "正在连接";
     tone = "warning";
   } else {
-    badgeText = "待授权输入监控";
+    badgeText = canRequest || canOpenPrivacy ? "待授权输入监控" : "监听未启动";
     tone = "warning";
   }
 
@@ -140,7 +148,10 @@ export function derivePrivacyBannerPresentation(
     detailText = rawMessage || "当前运行环境不支持系统级全局键鼠监听";
   } else if (showActions) {
     detailText =
-      rawMessage || "需要 macOS「输入监控」权限；若重装后已勾选仍无反应，请移除或取消勾选后重新添加并重启";
+      rawMessage ||
+      (canRequest || canOpenPrivacy
+        ? "需要 macOS「输入监控」权限；若重装后已勾选仍无反应，请移除或取消勾选后重新添加并重启"
+        : "全局输入监听未能启动，请检查系统权限或尝试重启应用");
   } else if (paused) {
     detailText = "全局输入同步已暂停，恢复同步后将继续实时响应键鼠操作";
   } else if (status?.systemPrivacy) {
@@ -149,7 +160,15 @@ export function derivePrivacyBannerPresentation(
     detailText = rawMessage || "所有键鼠信号仅在本地内存中处理，零联网上传";
   }
 
-  return { badgeText, tone, detailText, showActions };
+  return {
+    badgeText,
+    tone,
+    detailText,
+    showActions,
+    showRequestPermissionButton,
+    showOpenPrivacyButton,
+    showRestartButton,
+  };
 }
 
 export class SettingsView {
@@ -157,9 +176,8 @@ export class SettingsView {
   private lastStatus: PanelStatus | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private unsubscribeActivity: () => void;
-  private readonly onRootKeyDown = (e: Event) => {
-    if ((e as KeyboardEvent).key === "Escape") void this.activity.closeWindow();
-  };
+  private readonly listenersAbort = new AbortController();
+  private disposed = false;
 
   constructor(
     private readonly root: HTMLElement,
@@ -387,74 +405,134 @@ export class SettingsView {
       </main>
     </div>`;
 
+    const { signal } = this.listenersAbort;
+
     for (const btn of this.root.querySelectorAll<HTMLButtonElement>("[data-page]")) {
-      btn.addEventListener("click", () => this.showPage(btn.dataset.page!));
+      btn.addEventListener("click", () => this.showPage(btn.dataset.page!), { signal });
     }
     for (const btn of this.root.querySelectorAll<HTMLButtonElement>("[data-breed]")) {
-      btn.addEventListener("click", () => {
-        const breed = btn.dataset.breed;
-        if (breed) void this.activity.updatePatch({ breed });
-      });
+      btn.addEventListener(
+        "click",
+        () => {
+          const breed = btn.dataset.breed;
+          if (breed) void this.activity.updatePatch({ breed });
+        },
+        { signal },
+      );
     }
     for (const btn of this.root.querySelectorAll<HTMLButtonElement>("[data-setting]")) {
-      btn.addEventListener("click", () => {
-        const key = btn.dataset.setting as keyof Settings;
-        const active = this.current[key];
-        if (typeof active === "boolean") void this.activity.updatePatch({ [key]: !active });
-      });
+      btn.addEventListener(
+        "click",
+        () => {
+          const key = btn.dataset.setting as keyof Settings;
+          const active = this.current[key];
+          if (typeof active === "boolean") void this.activity.updatePatch({ [key]: !active });
+        },
+        { signal },
+      );
     }
 
     const scale = this.root.querySelector<HTMLInputElement>("#scale")!;
-    scale.addEventListener("input", () => {
-      (this.root.querySelector("#scale-val") as HTMLOutputElement).textContent = `${scale.value}%`;
-      const resetBtn = this.root.querySelector<HTMLButtonElement>("#reset-scale");
-      if (resetBtn) resetBtn.hidden = scale.value === "100";
-      this.activity.scheduleScale(Number(scale.value));
-    });
-    this.root.querySelector("#reset-scale")?.addEventListener("click", () => {
-      void this.activity.resetScale();
-    });
-    this.root.querySelector("#reset-pos")?.addEventListener("click", () => {
-      void this.activity.resetPosition();
-    });
-    this.root.querySelector("#btn-req-perm")?.addEventListener("click", () => {
-      void this.activity.requestInputPermission();
-    });
-    this.root.querySelector("#btn-open-privacy")?.addEventListener("click", () => {
-      void this.activity.openPrivacySettings();
-    });
-    this.root.querySelector("#btn-restart-app")?.addEventListener("click", () => {
-      void this.activity.restartApp();
-    });
+    scale.addEventListener(
+      "input",
+      () => {
+        (this.root.querySelector("#scale-val") as HTMLOutputElement).textContent = `${scale.value}%`;
+        const resetBtn = this.root.querySelector<HTMLButtonElement>("#reset-scale");
+        if (resetBtn) resetBtn.hidden = scale.value === "100";
+        this.activity.scheduleScale(Number(scale.value));
+      },
+      { signal },
+    );
+    this.root.querySelector("#reset-scale")?.addEventListener(
+      "click",
+      () => {
+        void this.activity.resetScale();
+      },
+      { signal },
+    );
+    this.root.querySelector("#reset-pos")?.addEventListener(
+      "click",
+      () => {
+        void this.activity.resetPosition();
+      },
+      { signal },
+    );
+    this.root.querySelector("#btn-req-perm")?.addEventListener(
+      "click",
+      () => {
+        void this.activity.requestInputPermission();
+      },
+      { signal },
+    );
+    this.root.querySelector("#btn-open-privacy")?.addEventListener(
+      "click",
+      () => {
+        void this.activity.openPrivacySettings();
+      },
+      { signal },
+    );
+    this.root.querySelector("#btn-restart-app")?.addEventListener(
+      "click",
+      () => {
+        void this.activity.restartApp();
+      },
+      { signal },
+    );
 
     for (const btn of this.root.querySelectorAll<HTMLButtonElement>("[data-kb-tone]")) {
-      btn.addEventListener("click", () => {
-        void this.activity.updatePatch({ keyboardTone: btn.dataset.kbTone });
-      });
+      btn.addEventListener(
+        "click",
+        () => {
+          void this.activity.updatePatch({ keyboardTone: btn.dataset.kbTone });
+        },
+        { signal },
+      );
     }
     for (const btn of this.root.querySelectorAll<HTMLButtonElement>("[data-ms-tone]")) {
-      btn.addEventListener("click", () => {
-        void this.activity.updatePatch({ mouseTone: btn.dataset.msTone });
-      });
+      btn.addEventListener(
+        "click",
+        () => {
+          void this.activity.updatePatch({ mouseTone: btn.dataset.msTone });
+        },
+        { signal },
+      );
     }
 
     const kbVol = this.root.querySelector<HTMLInputElement>("#kb-vol")!;
-    kbVol.addEventListener("change", () => void this.activity.updatePatch({ keyboardVolume: Number(kbVol.value) }));
+    kbVol.addEventListener("change", () => void this.activity.updatePatch({ keyboardVolume: Number(kbVol.value) }), {
+      signal,
+    });
     kbVol.addEventListener(
       "input",
       () => ((this.root.querySelector("#kb-vol-val") as HTMLOutputElement).textContent = `${kbVol.value}%`),
+      { signal },
     );
     const msVol = this.root.querySelector<HTMLInputElement>("#ms-vol")!;
-    msVol.addEventListener("change", () => void this.activity.updatePatch({ mouseVolume: Number(msVol.value) }));
+    msVol.addEventListener("change", () => void this.activity.updatePatch({ mouseVolume: Number(msVol.value) }), {
+      signal,
+    });
     msVol.addEventListener(
       "input",
       () => ((this.root.querySelector("#ms-vol-val") as HTMLOutputElement).textContent = `${msVol.value}%`),
+      { signal },
     );
 
-    this.root.querySelector("#quit")?.addEventListener("click", () => {
-      void this.activity.quitApp();
-    });
-    this.root.addEventListener("keydown", this.onRootKeyDown);
+    this.root.querySelector("#quit")?.addEventListener(
+      "click",
+      () => {
+        void this.activity.quitApp();
+      },
+      { signal },
+    );
+    if (typeof window !== "undefined") {
+      window.addEventListener(
+        "keydown",
+        (e) => {
+          if ((e as KeyboardEvent).key === "Escape") void this.activity.closeWindow();
+        },
+        { signal },
+      );
+    }
     this.root.tabIndex = -1;
   }
 
@@ -529,6 +607,12 @@ export class SettingsView {
     badge.textContent = vm.badgeText;
     detail.textContent = vm.detailText;
     actions.hidden = !vm.showActions;
+    const reqBtn = this.root.querySelector<HTMLElement>("#btn-req-perm");
+    const openBtn = this.root.querySelector<HTMLElement>("#btn-open-privacy");
+    const restartBtn = this.root.querySelector<HTMLElement>("#btn-restart-app");
+    if (reqBtn) reqBtn.hidden = !vm.showRequestPermissionButton;
+    if (openBtn) openBtn.hidden = !vm.showOpenPrivacyButton;
+    if (restartBtn) restartBtn.hidden = !vm.showRestartButton;
   }
 
   /** 状态徽章 */
@@ -547,11 +631,13 @@ export class SettingsView {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     if (this.toastTimer !== null) {
       globalThis.clearTimeout(this.toastTimer);
       this.toastTimer = null;
     }
-    this.root.removeEventListener("keydown", this.onRootKeyDown);
+    this.listenersAbort.abort();
     this.unsubscribeActivity();
   }
 }

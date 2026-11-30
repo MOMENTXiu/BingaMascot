@@ -3,27 +3,15 @@
 // 严禁直接导入外部适配器、视图层或桌面运行时 SDK。
 
 import type { SettingsGateway } from "../ports";
-import type { PanelStatus, PartialSettings, Settings } from "../types/protocol";
-import { DEFAULT_SETTINGS, mergeSettings } from "../types/settings";
+import type { PanelStatus, Settings } from "../types/protocol";
+import { DEFAULT_SETTINGS, mergeSettings, sanitizeSettingsPatch } from "../types/settings";
+
+export { sanitizeSettingsPatch };
 
 export interface SettingsActivityListener {
   onSettings?(settings: Settings): void;
   onStatus?(status: PanelStatus): void;
   onToast?(message: string): void;
-}
-
-/** 从未知补丁中提取合法的 PartialSettings（保留未知键过滤与数值钳制） */
-export function sanitizeSettingsPatch(base: Settings, rawPatch: unknown): PartialSettings {
-  if (typeof rawPatch !== "object" || rawPatch === null) return {};
-  const merged = mergeSettings(base, rawPatch);
-  const raw = rawPatch as Record<string, unknown>;
-  const patch: PartialSettings = {};
-  for (const key of Object.keys(DEFAULT_SETTINGS) as (keyof Settings)[]) {
-    if (key in raw) {
-      (patch as Record<string, unknown>)[key] = merged[key];
-    }
-  }
-  return patch;
 }
 
 /** 将后端拒绝错误（字符串或 Error 实例）提取为用户可读的提示文本 */
@@ -42,6 +30,7 @@ export class SettingsActivity {
   private scaleTimer: ReturnType<typeof setTimeout> | null = null;
   private requestingPermission = false;
   private restarting = false;
+  private restartScheduled = false;
   private disposed = false;
   private unlisteners: Array<() => void> = [];
   private listeners = new Set<SettingsActivityListener>();
@@ -139,7 +128,7 @@ export class SettingsActivity {
   /** 提交设置补丁:按单调 revision（无 revision 时按请求代际）防止乱序覆盖;失败回滚当前值 */
   async updatePatch(rawPatch: Record<string, unknown>): Promise<void> {
     if (this.disposed) return;
-    const sanitized = sanitizeSettingsPatch(this.settings, rawPatch);
+    const sanitized = sanitizeSettingsPatch(rawPatch);
     if (Object.keys(sanitized).length === 0) return;
 
     const id = ++this.pendingId;
@@ -189,25 +178,30 @@ export class SettingsActivity {
 
   async requestInputPermission(): Promise<void> {
     if (this.disposed || this.requestingPermission) return;
+    const perm = this.status?.permissions;
+    if (perm && (perm.canRequestPermission === false || !perm.supported)) {
+      this.emitToast("当前环境不支持主动请求输入监控授权，请尝试重启应用");
+      return;
+    }
     this.requestingPermission = true;
     try {
       const st = await this.gateway.requestInputPermission();
       if (this.disposed) return;
       if (st) {
         this.acceptStatus(st);
-        if (this.gateway.isNative) {
-          if (st.permissions.listenerRunning) {
-            this.emitToast("输入监控权限已生效");
-          } else if (st.permissions.inputMonitoring || st.permissions.accessibility) {
-            this.emitToast("已检测到系统授权，请点击「重启应用」使监听生效");
-          } else {
-            this.emitToast("已触发系统授权并尝试打开「输入监控」；若未弹窗，请移除旧项后重新勾选并重启");
-          }
+      }
+      if (this.gateway.isNative) {
+        // 必须基于通过版本门控后的最新当前状态生成提示，禁止用陈旧响应覆盖高版本提示
+        const eff = this.status ?? st;
+        if (eff?.permissions.listenerRunning) {
+          this.emitToast("输入监控权限已生效");
+        } else if (eff && (eff.permissions.inputMonitoring || eff.permissions.accessibility)) {
+          this.emitToast("已检测到系统授权，请点击「重启应用」使监听生效");
+        } else {
+          this.emitToast("已触发系统授权并尝试打开「输入监控」；若未弹窗，请移除旧项后重新勾选并重启");
         }
-      } else if (!this.gateway.isNative) {
+      } else if (!st) {
         this.emitToast("已在系统层面触发输入监控授权（预览模式）");
-      } else {
-        this.emitToast("已触发系统授权并尝试打开「输入监控」；若未弹窗，请移除旧项后重新勾选并重启");
       }
     } catch (err) {
       console.error(err);
@@ -218,6 +212,11 @@ export class SettingsActivity {
   }
 
   async openPrivacySettings(): Promise<void> {
+    const perm = this.status?.permissions;
+    if (perm && (perm.canOpenPrivacySettings === false || !perm.supported)) {
+      this.emitToast("当前系统不支持打开输入监控设置，请检查系统权限或尝试重启应用");
+      return;
+    }
     try {
       await this.gateway.openPrivacySettings();
       if (this.disposed) return;
@@ -233,13 +232,14 @@ export class SettingsActivity {
   }
 
   async restartApp(): Promise<void> {
-    if (this.disposed || this.restarting) return;
+    if (this.disposed || this.restarting || this.restartScheduled) return;
     this.restarting = true;
     try {
       await this.gateway.restartApp();
       if (this.disposed) return;
       if (this.gateway.isNative) {
-        this.emitToast("正在重启应用…");
+        this.restartScheduled = true;
+        this.emitToast("已安排重启应用，请稍候…");
       } else {
         this.emitToast("已触发重启应用（预览模式）");
       }

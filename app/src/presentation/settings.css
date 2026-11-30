@@ -748,6 +748,8 @@ input:focus-visible {
   line-height: 1.4;
   text-align: center;
   white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
   z-index: 20;
 }

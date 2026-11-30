@@ -20,25 +20,28 @@ export class PulseBuffer {
   }
 }
 
-/** 共用演示序列脚本（BrowserInputProvider 与 MockInputProvider 复用） */
+/** 共用演示序列脚本（与物理键鼠集合完全隔离，并支持连续点击重启代际隔离） */
 class DemoScriptRunner {
   private timers: ReturnType<typeof setTimeout>[] = [];
+  private token = 0;
 
   constructor(
-    private readonly keys: Set<string>,
+    private readonly demoKeys: Set<string>,
     private readonly buf: PulseBuffer,
     private readonly onStateChanged: () => void,
   ) {}
 
-  private tap(code: string, hold = 120, delay = 0): void {
+  private tap(code: string, hold: number, delay: number, myToken: number): void {
     this.timers.push(
       setTimeout(() => {
-        this.keys.add(code);
+        if (myToken !== this.token) return;
+        this.demoKeys.add(code);
         this.buf.push(code);
         this.onStateChanged();
         this.timers.push(
           setTimeout(() => {
-            if (this.keys.delete(code)) this.onStateChanged();
+            if (myToken !== this.token) return;
+            if (this.demoKeys.delete(code)) this.onStateChanged();
           }, hold),
         );
       }, delay),
@@ -46,24 +49,41 @@ class DemoScriptRunner {
   }
 
   run(kind: string): void {
+    const myToken = ++this.token;
+    this.clearTimers();
+    if (this.demoKeys.size > 0) {
+      this.demoKeys.clear();
+      this.onStateChanged();
+    }
+
     if (kind === "typing") {
       const seq = ["KeyH", "KeyE", "KeyL", "KeyL", "KeyO", "Space", "World0"];
-      seq.forEach((c, i) => this.tap(c === "World0" ? "Digit0" : c, 120, i * 165));
+      seq.forEach((c, i) => this.tap(c === "World0" ? "Digit0" : c, 120, i * 165, myToken));
     } else if (kind === "hold") {
-      this.keys.add("ShiftLeft");
+      this.demoKeys.add("ShiftLeft");
       this.buf.push("ShiftLeft");
       this.onStateChanged();
       this.timers.push(
         setTimeout(() => {
-          if (this.keys.delete("ShiftLeft")) this.onStateChanged();
+          if (myToken !== this.token) return;
+          if (this.demoKeys.delete("ShiftLeft")) this.onStateChanged();
         }, 4000),
       );
     }
   }
 
-  clear(): void {
+  private clearTimers(): void {
     for (const t of this.timers) clearTimeout(t);
     this.timers = [];
+  }
+
+  clear(): void {
+    this.token += 1;
+    this.clearTimers();
+    if (this.demoKeys.size > 0) {
+      this.demoKeys.clear();
+      this.onStateChanged();
+    }
   }
 }
 
@@ -71,12 +91,13 @@ class DemoScriptRunner {
 export class BrowserInputProvider implements InputProviderPort {
   readonly name = "browser";
   private buf = new PulseBuffer();
-  private keys = new Set<string>();
-  private buttons = new Set<string>();
+  private physicalKeys = new Set<string>();
+  private physicalButtons = new Set<string>();
+  private demoKeys = new Set<string>();
   private cursorPos: { x: number; y: number } | null = null;
   private stateChanged = false;
   private handlers: Array<[EventTarget, string, EventListener]> = [];
-  private demoRunner = new DemoScriptRunner(this.keys, this.buf, () => {
+  private demoRunner = new DemoScriptRunner(this.demoKeys, this.buf, () => {
     this.stateChanged = true;
   });
 
@@ -88,27 +109,36 @@ export class BrowserInputProvider implements InputProviderPort {
     on(window, "keydown", ((e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest("input,button,select,[role=dialog]")) return;
-      if (!this.keys.has(e.code)) {
+      if (!this.physicalKeys.has(e.code)) {
         this.buf.push(e.code);
         this.stateChanged = true;
       }
-      this.keys.add(e.code);
+      this.physicalKeys.add(e.code);
       if (["Space", "ArrowDown", "ArrowUp"].includes(e.code)) e.preventDefault();
     }) as EventListener);
     on(window, "keyup", ((e: KeyboardEvent) => {
-      if (this.keys.delete(e.code)) this.stateChanged = true;
+      if (this.physicalKeys.delete(e.code)) this.stateChanged = true;
     }) as EventListener);
     on(window, "pointerdown", ((e: PointerEvent) => {
       const code = ["MouseLeft", "MouseMiddle", "MouseRight"][e.button];
-      if (code && !this.buttons.has(code)) {
+      if (code && !this.physicalButtons.has(code)) {
         this.buf.push(code);
         this.stateChanged = true;
       }
-      if (code) this.buttons.add(code);
+      if (code) this.physicalButtons.add(code);
     }) as EventListener);
     on(window, "pointerup", ((e: PointerEvent) => {
       const code = ["MouseLeft", "MouseMiddle", "MouseRight"][e.button];
-      if (code && this.buttons.delete(code)) this.stateChanged = true;
+      if (code && this.physicalButtons.delete(code)) this.stateChanged = true;
+    }) as EventListener);
+    on(window, "pointercancel", ((e: PointerEvent) => {
+      const code = ["MouseLeft", "MouseMiddle", "MouseRight"][e.button];
+      if (code && this.physicalButtons.delete(code)) {
+        this.stateChanged = true;
+      } else if (this.physicalButtons.size > 0) {
+        this.physicalButtons.clear();
+        this.stateChanged = true;
+      }
     }) as EventListener);
     on(window, "pointermove", ((e: PointerEvent) => {
       this.cursorPos = { x: e.clientX, y: e.clientY };
@@ -132,9 +162,10 @@ export class BrowserInputProvider implements InputProviderPort {
       lastWheelAt = now;
     }) as EventListener);
     on(window, "blur", (() => {
-      if (this.keys.size > 0 || this.buttons.size > 0) {
-        this.keys.clear();
-        this.buttons.clear();
+      if (this.physicalKeys.size > 0 || this.physicalButtons.size > 0 || this.cursorPos !== null) {
+        this.physicalKeys.clear();
+        this.physicalButtons.clear();
+        this.cursorPos = null;
         this.stateChanged = true;
       }
     }) as EventListener);
@@ -144,18 +175,21 @@ export class BrowserInputProvider implements InputProviderPort {
     this.demoRunner.clear();
     for (const [t, ev, fn] of this.handlers) t.removeEventListener(ev, fn);
     this.handlers = [];
-    this.keys.clear();
-    this.buttons.clear();
+    this.physicalKeys.clear();
+    this.physicalButtons.clear();
+    this.demoKeys.clear();
     this.cursorPos = null;
     this.stateChanged = false;
   }
 
   heldKeys(): Set<string> {
-    return this.keys;
+    if (this.demoKeys.size === 0) return this.physicalKeys;
+    if (this.physicalKeys.size === 0) return this.demoKeys;
+    return new Set([...this.physicalKeys, ...this.demoKeys]);
   }
 
   heldButtons(): Set<string> {
-    return this.buttons;
+    return this.physicalButtons;
   }
 
   drainPulses(): Pulse[] {

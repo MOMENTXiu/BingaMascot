@@ -1,6 +1,6 @@
 // 默认设置与纯补丁合并规则 —— 字段与默认值对齐协议契约
 
-import type { Settings } from "./protocol";
+import type { PartialSettings, Settings } from "./protocol";
 
 export const DEFAULT_SETTINGS: Settings = {
   keyboardSound: false,
@@ -40,27 +40,35 @@ const ENUMS: Record<string, string[]> = {
 
 const INTEGERS = new Set<keyof Settings>(["keyboardVolume", "mouseVolume"]);
 
-/** 用补丁合并默认值:未知字段丢弃、类型不符或非整数量回落现值、数值越界钳制 */
-export function mergeSettings(base: Settings, patch: unknown): Settings {
-  const out: Settings = { ...base };
-  if (typeof patch !== "object" || patch === null) return out;
-  const p = patch as Record<string, unknown>;
+/**
+ * 纯补丁清洗:仅保留并通过校验的合法变更字段，丢弃未知键、类型错误、非法枚举与非整数量，
+ * 绝不将旧基准值回填进补丁。
+ */
+export function sanitizeSettingsPatch(rawPatch: unknown): PartialSettings {
+  const out: PartialSettings = {};
+  if (typeof rawPatch !== "object" || rawPatch === null) return out;
+  const p = rawPatch as Record<string, unknown>;
   for (const key of Object.keys(DEFAULT_SETTINGS) as (keyof Settings)[]) {
     if (!(key in p)) continue;
     const v = p[key];
     const def = DEFAULT_SETTINGS[key];
     if (typeof def === "boolean") {
-      if (typeof v === "boolean") (out[key] as boolean) = v;
+      if (typeof v === "boolean") (out as Record<string, unknown>)[key] = v;
     } else if (typeof def === "number") {
       if (typeof v === "number" && Number.isFinite(v) && (!INTEGERS.has(key) || Number.isInteger(v))) {
         const r = RANGES[key];
-        (out[key] as number) = r ? Math.max(r.min, Math.min(r.max, v)) : v;
+        (out as Record<string, unknown>)[key] = r ? Math.max(r.min, Math.min(r.max, v)) : v;
       }
     } else if (typeof def === "string") {
       if (typeof v === "string" && (!ENUMS[key] || ENUMS[key]!.includes(v))) {
-        (out[key] as string) = v;
+        (out as Record<string, unknown>)[key] = v;
       }
     }
   }
   return out;
+}
+
+/** 用补丁合并默认值:未知字段丢弃、类型不符或非整数量保留现值、数值越界钳制 */
+export function mergeSettings(base: Settings, patch: unknown): Settings {
+  return { ...base, ...sanitizeSettingsPatch(patch) };
 }
