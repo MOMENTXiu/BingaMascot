@@ -20,17 +20,47 @@ pub(crate) const BUILTIN_BREEDS: &[(&str, &str)] = &[
     ("siamese", "暹罗猫"),
 ];
 
+fn serialize_js_f64<S>(val: &f64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if val.is_finite()
+        && val.fract() == 0.0
+        && *val >= (i64::MIN as f64)
+        && *val <= (i64::MAX as f64)
+    {
+        let int_val = if *val == 0.0 { 0i64 } else { *val as i64 };
+        serializer.serialize_i64(int_val)
+    } else {
+        serializer.serialize_f64(*val)
+    }
+}
+
+fn serialize_js_opt_f64<S>(val: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match val {
+        Some(v) => serialize_js_f64(v, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DimensionsSummary {
+    #[serde(serialize_with = "serialize_js_f64")]
     pub w: f64,
+    #[serde(serialize_with = "serialize_js_f64")]
     pub h: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PointSummary {
+    #[serde(serialize_with = "serialize_js_f64")]
     pub x: f64,
+    #[serde(serialize_with = "serialize_js_f64")]
     pub y: f64,
 }
 
@@ -39,13 +69,25 @@ pub(crate) struct PointSummary {
 pub(crate) struct StageAlignmentSummary {
     pub source_size: DimensionsSummary,
     pub ground_anchor: PointSummary,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_js_opt_f64"
+    )]
     pub target_world_height: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_js_opt_f64"
+    )]
     pub asset_to_world: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world_anchor: Option<PointSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_js_opt_f64"
+    )]
     pub render_margin: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provides_own_shadow: Option<bool>,
@@ -600,18 +642,56 @@ fn validate_manifest_asset_refs_and_json(
                 .ok_or_else(|| {
                     AppError::Validation(format!("{rig_rel}.slots[{idx}].mesh 必须为对象"))
                 })?;
-            for arr_key in ["vertices", "uvs", "indices"] {
+            let get_finite_num_array = |arr_key: &str| -> Result<Vec<f64>, AppError> {
                 let arr = mesh
                     .get(arr_key)
                     .and_then(|v| v.as_array())
                     .ok_or_else(|| {
-                        AppError::Validation(format!("{rig_rel}.slots[{idx}].mesh.{arr_key} 必须为数组"))
+                        AppError::Validation(format!(
+                            "{rig_rel}.slots[{idx}].mesh.{arr_key} 必须为数组"
+                        ))
                     })?;
-                if !arr.iter().all(|n| n.as_f64().is_some_and(f64::is_finite)) {
-                    return Err(AppError::Validation(format!(
-                        "{rig_rel}.slots[{idx}].mesh.{arr_key} 元素必须为有限数字"
-                    )));
+                let mut nums = Vec::with_capacity(arr.len());
+                for n in arr {
+                    let v = n.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                        AppError::Validation(format!(
+                            "{rig_rel}.slots[{idx}].mesh.{arr_key} 元素必须为有限数字"
+                        ))
+                    })?;
+                    nums.push(v);
                 }
+                Ok(nums)
+            };
+
+            let vertices = get_finite_num_array("vertices")?;
+            let uvs = get_finite_num_array("uvs")?;
+            let normalized = get_finite_num_array("normalized")?;
+            let indices = get_finite_num_array("indices")?;
+
+            if vertices.len() < 6 || vertices.len() % 2 != 0 {
+                return Err(AppError::Validation(format!(
+                    "{rig_rel}.slots[{idx}].mesh.vertices 长度必须为 >= 6 的偶数"
+                )));
+            }
+            if uvs.len() != vertices.len() {
+                return Err(AppError::Validation(format!(
+                    "{rig_rel}.slots[{idx}].mesh.uvs 长度必须等于 vertices 长度"
+                )));
+            }
+            if normalized.len() != vertices.len() {
+                return Err(AppError::Validation(format!(
+                    "{rig_rel}.slots[{idx}].mesh.normalized 长度必须等于 vertices 长度"
+                )));
+            }
+            let vertex_count = vertices.len() / 2;
+            if indices.len() < 3
+                || indices
+                    .iter()
+                    .any(|&v| v < 0.0 || v.fract() != 0.0 || (v as usize) >= vertex_count)
+            {
+                return Err(AppError::Validation(format!(
+                    "{rig_rel}.slots[{idx}].mesh.indices 长度须 >= 3 且为有效顶点索引"
+                )));
             }
             let weights = mesh
                 .get("weights")
@@ -1221,22 +1301,32 @@ mod tests {
         );
         assert!(validate_reapet_bundle(&null_tracks).is_err());
 
-        // slot.mesh.weights 中含 null 元素或非法权重对必须被拒绝，合法权重对通过
+        // slot.mesh.weights 中含 null 元素或缺少 normalized / 长度不匹配必须被拒绝，完整合法 mesh 通过
         let mut null_weights = sample_mesh_bundle("custom-null-weights");
         null_weights.files.insert(
             "rig.json".into(),
             utf8_entry(
-                r#"{"bones":[{"name":"Root","x":0,"y":0}],"slots":[{"name":"S","frame":"S","bone":"Root","mesh":{"vertices":[0,0],"uvs":[0,0],"indices":[],"weights":[null]}}]}"#,
+                r#"{"bones":[{"name":"Root","x":0,"y":0}],"slots":[{"name":"S","frame":"S","bone":"Root","mesh":{"vertices":[0,0,10,0,0,10],"uvs":[0,0,1,0,0,1],"normalized":[0,0,1,0,0,1],"indices":[0,1,2],"weights":[null]}}]}"#,
                 "application/json",
             ),
         );
         assert!(validate_reapet_bundle(&null_weights).is_err());
 
+        let mut missing_normalized = sample_mesh_bundle("custom-missing-normalized");
+        missing_normalized.files.insert(
+            "rig.json".into(),
+            utf8_entry(
+                r#"{"bones":[{"name":"Root","x":0,"y":0}],"slots":[{"name":"S","frame":"S","bone":"Root","mesh":{"vertices":[0,0,10,0,0,10],"uvs":[0,0,1,0,0,1],"indices":[0,1,2],"weights":[[["Root",1]],[["Root",1]],[["Root",1]]]}}]}"#,
+                "application/json",
+            ),
+        );
+        assert!(validate_reapet_bundle(&missing_normalized).is_err());
+
         let mut valid_weights = sample_mesh_bundle("custom-valid-weights");
         valid_weights.files.insert(
             "rig.json".into(),
             utf8_entry(
-                r#"{"bones":[{"name":"Root","x":0,"y":0}],"slots":[{"name":"S","frame":"S","bone":"Root","mesh":{"vertices":[0,0],"uvs":[0,0],"indices":[],"weights":[[["Root",1]]]}}]}"#,
+                r#"{"bones":[{"name":"Root","x":0,"y":0}],"slots":[{"name":"S","frame":"S","bone":"Root","mesh":{"vertices":[0,0,10,0,0,10],"uvs":[0,0,1,0,0,1],"normalized":[0,0,1,0,0,1],"indices":[0,1,2],"weights":[[["Root",1]],[["Root",1]],[["Root",1]]]}}]}"#,
                 "application/json",
             ),
         );
@@ -1305,8 +1395,13 @@ mod tests {
             .insert("blob2.bin".into(), utf8_entry(&chunk, "text/plain"));
         assert!(validate_reapet_bundle(&padded_manifest).is_err());
 
-        // 紧凑序列化 manifestBytes 恰好 <= 10 MiB 时通过，超出 10 MiB 时拒绝
+        // 紧凑序列化 manifestBytes 与 JS JSON.stringify 整数格式完全一致（1024.0 -> 1024），恰好 <= 10 MiB 时通过，超出 10 MiB 时拒绝
         let mut near_10mib = sample_mesh_bundle("custom-compact-10mib");
+        let compact_str = serde_json::to_string(&near_10mib.manifest).unwrap();
+        assert!(compact_str.contains(r#""w":1024,"h":1024"#));
+        assert!(!compact_str.contains("1024.0"));
+        assert!(!compact_str.contains("512.0"));
+
         near_10mib
             .manifest
             .extra
