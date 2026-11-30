@@ -36,6 +36,73 @@ function getSafeIndexedDb(): IDBFactory | null {
   }
 }
 
+function getSafeNavigatorLocks(): LockManager | null {
+  try {
+    if (typeof globalThis === "undefined") return null;
+    const nav = (globalThis as { navigator?: { locks?: LockManager } }).navigator;
+    if (nav && nav.locks && typeof nav.locks.request === "function") {
+      return nav.locks;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const IN_PROCESS_LOCK_CHAINS = new Map<string, Promise<void>>();
+
+async function withStorageEntryLock<T>(lockName: string, fn: () => T | Promise<T>): Promise<T> {
+  const prev = IN_PROCESS_LOCK_CHAINS.get(lockName) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate, () => gate);
+  IN_PROCESS_LOCK_CHAINS.set(lockName, tail);
+
+  try {
+    await prev;
+    const locks = getSafeNavigatorLocks();
+    if (locks) {
+      let entered = false;
+      try {
+        return await locks.request(lockName, () => {
+          entered = true;
+          return fn();
+        });
+      } catch (err) {
+        if (entered) throw err;
+        // 沙箱/opaque origin 下 Web Locks 不可用时退回本地队列互斥执行
+      }
+    }
+    return await fn();
+  } finally {
+    release();
+    if (IN_PROCESS_LOCK_CHAINS.get(lockName) === tail) {
+      IN_PROCESS_LOCK_CHAINS.delete(lockName);
+    }
+  }
+}
+
+function listMatchingStorageKeys(storage: Storage, prefix: string): string[] {
+  const matched: string[] = [];
+  if (typeof storage.length === "number" && typeof storage.key === "function") {
+    for (let i = 0; i < storage.length; i += 1) {
+      const k = storage.key(i);
+      if (typeof k === "string" && k.startsWith(prefix)) {
+        matched.push(k);
+      }
+    }
+    return matched;
+  }
+  for (const k of Object.keys(storage)) {
+    if (k.startsWith(prefix)) {
+      matched.push(k);
+    }
+  }
+  return matched;
+}
+
 type MutationKind = "upsert" | "delete";
 
 interface MutationVersion {
@@ -320,6 +387,28 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     return tomb ?? null;
   }
 
+  private get entryKeyPrefix(): string {
+    return `${this.storageKey}:entry:`;
+  }
+
+  private entryStorageKey(id: string): string {
+    return `${this.entryKeyPrefix}${id}`;
+  }
+
+  private getSharedEntry(id: string): PersistedPackEntry | null {
+    const rec = this.shared.records.get(id);
+    const tomb = this.shared.tombstones.get(id);
+    if (rec && tomb) {
+      const rv = versionOfRecord(rec);
+      return compareMutationVersion(rv, tomb) > 0
+        ? makeUpsertEntry(rec)
+        : makeDeleteEntry(id, tomb);
+    }
+    if (rec) return makeUpsertEntry(rec);
+    if (tomb) return makeDeleteEntry(id, tomb);
+    return null;
+  }
+
   private setupCrossTabSync(): void {
     if (typeof BroadcastChannel !== "undefined") {
       try {
@@ -337,7 +426,11 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     }
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       this.storageHandler = (ev: StorageEvent) => {
-        if (ev.key === this.storageKey) {
+        if (
+          ev.key === null ||
+          ev.key === this.storageKey ||
+          ev.key.startsWith(this.entryKeyPrefix)
+        ) {
           this.readLocalStorageEntries();
           this.emitOwnListeners();
         }
@@ -548,61 +641,125 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     }
   }
 
+  private readSingleLocalStorageEntry(storage: Storage, id: string): PersistedPackEntry | null {
+    let best: PersistedPackEntry | null = null;
+    try {
+      const raw = storage.getItem(this.entryStorageKey(id));
+      if (raw) {
+        best = normalizePersistedEntry(JSON.parse(raw));
+      }
+    } catch {
+      // ignore malformed entry
+    }
+    try {
+      const legacyRaw = storage.getItem(this.storageKey);
+      if (legacyRaw) {
+        const parsed = JSON.parse(legacyRaw) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object" && id in parsed) {
+          const legacyEntry = normalizePersistedEntry(parsed[id]);
+          if (legacyEntry && (!best || compareMutationVersion(legacyEntry.version, best.version) > 0)) {
+            best = legacyEntry;
+          }
+        }
+      }
+    } catch {
+      // ignore malformed legacy entry
+    }
+    return best;
+  }
+
   private readLocalStorageEntries(): boolean {
     const storage = getSafeLocalStorage();
     if (!storage || this.shared.degraded) {
       return false;
     }
+    let changed = false;
     try {
-      const raw = storage.getItem(this.storageKey);
-      if (!raw) return false;
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      let changed = false;
-      for (const val of Object.values(parsed)) {
-        const entry = normalizePersistedEntry(val);
-        if (entry && this.applyPersistedEntryToShared(entry)) {
-          changed = true;
+      // 1. 读取旧版单键快照（向后兼容）
+      const legacyRaw = storage.getItem(this.storageKey);
+      if (legacyRaw) {
+        try {
+          const parsed = JSON.parse(legacyRaw) as Record<string, unknown>;
+          for (const val of Object.values(parsed)) {
+            const entry = normalizePersistedEntry(val);
+            if (entry && this.applyPersistedEntryToShared(entry)) {
+              changed = true;
+            }
+          }
+        } catch {
+          // ignore malformed legacy snapshot
+        }
+      }
+      // 2. 读取按 ID 拆分的独立键 `${storageKey}:entry:${id}`
+      for (const key of listMatchingStorageKeys(storage, this.entryKeyPrefix)) {
+        try {
+          const raw = storage.getItem(key);
+          if (!raw) continue;
+          const entry = normalizePersistedEntry(JSON.parse(raw));
+          if (entry && this.applyPersistedEntryToShared(entry)) {
+            changed = true;
+          }
+        } catch {
+          // ignore malformed entry
         }
       }
       return changed;
     } catch {
-      return false;
+      return changed;
     }
   }
 
-  private persistLocalStorageEntries(entries: PersistedPackEntry[]): void {
-    const storage = getSafeLocalStorage();
-    if (!storage) {
-      this.shared.degraded = true;
-      return;
-    }
-    try {
-      const raw = storage.getItem(this.storageKey);
-      const merged = new Map<string, PersistedPackEntry>();
-      if (raw) {
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
-        for (const val of Object.values(parsed)) {
-          const existing = normalizePersistedEntry(val);
-          if (!existing) continue;
-          const cur = merged.get(existing.id);
-          if (!cur || compareMutationVersion(existing.version, cur.version) > 0) {
-            merged.set(existing.id, existing);
+  private async persistLocalStorageEntries(entries: PersistedPackEntry[]): Promise<void> {
+    for (const incoming of entries) {
+      if (this.disposed) return;
+      const entryKey = this.entryStorageKey(incoming.id);
+      await withStorageEntryLock(`rea-clack-ls:${entryKey}`, () => {
+        if (this.disposed) return;
+        const storage = getSafeLocalStorage();
+        if (!storage) {
+          this.shared.degraded = true;
+          return;
+        }
+        try {
+          const existing = this.readSingleLocalStorageEntry(storage, incoming.id);
+          if (existing && compareMutationVersion(incoming.version, existing.version) <= 0) {
+            if (compareMutationVersion(incoming.version, existing.version) < 0) {
+              this.applyPersistedEntryToShared(existing);
+            }
+            return;
           }
+          const serialized = JSON.stringify(incoming);
+          const latestBeforeWrite = this.readSingleLocalStorageEntry(storage, incoming.id);
+          if (
+            latestBeforeWrite &&
+            compareMutationVersion(incoming.version, latestBeforeWrite.version) <= 0
+          ) {
+            if (compareMutationVersion(incoming.version, latestBeforeWrite.version) < 0) {
+              this.applyPersistedEntryToShared(latestBeforeWrite);
+            }
+            return;
+          }
+          storage.setItem(entryKey, serialized);
+          this.shared.degraded = false;
+
+          // setItem 后立即重读校验；若写入间隙出现更高版本则恢复/采纳胜出者
+          const verified = this.readSingleLocalStorageEntry(storage, incoming.id);
+          if (verified && compareMutationVersion(verified.version, incoming.version) > 0) {
+            this.applyPersistedEntryToShared(verified);
+            return;
+          }
+          const memVer = this.currentVersionOf(incoming.id);
+          if (memVer && compareMutationVersion(memVer, incoming.version) > 0) {
+            const winner = this.getSharedEntry(incoming.id);
+            if (winner) {
+              storage.setItem(entryKey, JSON.stringify(winner));
+            }
+          }
+        } catch {
+          // 超过 localStorage 配额或被安全策略阻止时切换为跨实例共享内存权威视图
+          this.shared.degraded = true;
         }
-      }
-      for (const incoming of entries) {
-        const existing = merged.get(incoming.id);
-        if (!existing || compareMutationVersion(incoming.version, existing.version) > 0) {
-          merged.set(incoming.id, incoming);
-        } else if (compareMutationVersion(incoming.version, existing.version) < 0) {
-          this.applyPersistedEntryToShared(existing);
-        }
-      }
-      storage.setItem(this.storageKey, JSON.stringify(Object.fromEntries(merged.entries())));
-      this.shared.degraded = false;
-    } catch {
-      // 超过 localStorage 配额或被安全策略阻止时切换为跨实例共享内存权威视图
-      this.shared.degraded = true;
+      });
     }
   }
 
@@ -697,7 +854,7 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     const db = await this.openDb();
     if (this.disposed) return;
     if (!db) {
-      this.persistLocalStorageEntries(batch);
+      await this.persistLocalStorageEntries(batch);
       return;
     }
     const winnersToApply = await this.persistIdbEntries(db, batch);
