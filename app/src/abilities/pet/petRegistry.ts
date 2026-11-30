@@ -253,6 +253,7 @@ export class PetRegistry {
   private pinnedActorIds = new Set<string>(["bingo"]);
   private meshActorLru: string[] = [];
   private packGenerations = new Map<string, number>();
+  private inflightInits = new Map<string, Promise<PetActor>>();
   private builtinsLoaded = false;
   private disposed = false;
 
@@ -389,6 +390,10 @@ export class PetRegistry {
   }
 
   registerBundle(bundle: ReapetBundleV1): PetPackSummary {
+    return this.applyBundleRegistration(bundle, true);
+  }
+
+  private applyBundleRegistration(bundle: ReapetBundleV1, clearInflight: boolean): PetPackSummary {
     if (this.disposed) {
       throw new Error("PetRegistry 已销毁，拒绝注册宠物包");
     }
@@ -398,6 +403,9 @@ export class PetRegistry {
     }
     const { manifest } = check;
     this.bumpGeneration(manifest.id);
+    if (clearInflight) {
+      this.inflightInits.delete(manifest.id);
+    }
     const prev = this.packs.get(manifest.id);
     if (prev?.revoke) prev.revoke();
     const prevActor = this.actors.get(manifest.id);
@@ -460,6 +468,7 @@ export class PetRegistry {
       return;
     }
     this.bumpGeneration(id);
+    this.inflightInits.delete(id);
     if (existing?.revoke) existing.revoke();
     const prevActor = this.actors.get(id);
     if (prevActor) {
@@ -476,6 +485,7 @@ export class PetRegistry {
   unregister(id: string): void {
     if (isBuiltinPetId(id)) return;
     this.bumpGeneration(id);
+    this.inflightInits.delete(id);
     const actor = this.actors.get(id);
     if (actor) {
       actor.dispose();
@@ -571,44 +581,59 @@ export class PetRegistry {
     return mesh;
   }
 
-  /** 若该包是通过摘要延迟注册的，加载其完整 `.reapet` 资源并初始化 Actor（带并发删除与销毁竞态保护） */
-  async ensureActorInitialized(id: string): Promise<PetActor> {
+  /** 若该包是通过摘要延迟注册的，加载其完整 `.reapet` 资源并初始化 Actor（按 id 去重并发加载并带删除/销毁竞态保护） */
+  ensureActorInitialized(id: string): Promise<PetActor> {
     if (this.disposed) {
-      throw new Error("PetRegistry 已销毁");
+      return Promise.reject(new Error("PetRegistry 已销毁"));
     }
-    const genAtStart = this.packGenerations.get(id) ?? 0;
-    const entry = this.packs.get(id);
-    if (entry && entry.bundleLoader && !entry.revoke) {
-      const bundle = await entry.bundleLoader();
-      // 若等待期间包被删除/替换或注册表已销毁，绝不恢复已删条目或泄漏 Blob URL
-      if (
-        this.disposed ||
-        !this.packs.has(id) ||
-        (this.packGenerations.get(id) ?? 0) !== genAtStart
-      ) {
-        throw new Error(`宠物包 '${id}' 在加载完成前已被移除或失效`);
+    const existing = this.inflightInits.get(id);
+    if (existing) {
+      return existing;
+    }
+
+    const task = (async (): Promise<PetActor> => {
+      const genAtStart = this.packGenerations.get(id) ?? 0;
+      const entry = this.packs.get(id);
+      if (entry && entry.bundleLoader && !entry.revoke) {
+        const bundle = await entry.bundleLoader();
+        // 若等待期间包被删除/替换或注册表已销毁，绝不恢复已删条目或泄漏 Blob URL
+        if (
+          this.disposed ||
+          !this.packs.has(id) ||
+          (this.packGenerations.get(id) ?? 0) !== genAtStart
+        ) {
+          throw new Error(`宠物包 '${id}' 在加载完成前已被移除或失效`);
+        }
+        this.applyBundleRegistration(bundle, false);
       }
-      this.registerBundle(bundle);
-    }
 
-    if (this.disposed) {
-      throw new Error("PetRegistry 已销毁");
-    }
+      if (this.disposed) {
+        throw new Error("PetRegistry 已销毁");
+      }
 
-    const actor = this.getOrCreateActor(id);
-    const genAfterBundle = this.packGenerations.get(id) ?? 0;
-    await actor.init();
+      const actor = this.getOrCreateActor(id);
+      const genAfterBundle = this.packGenerations.get(id) ?? 0;
+      await actor.init();
 
-    if (this.disposed || (this.packGenerations.get(id) ?? 0) !== genAfterBundle) {
-      actor.dispose();
-      throw new Error(`宠物包 '${id}' 初始化期间已被移除或失效`);
-    }
-    return actor;
+      if (this.disposed || (this.packGenerations.get(id) ?? 0) !== genAfterBundle) {
+        actor.dispose();
+        throw new Error(`宠物包 '${id}' 初始化期间已被移除或失效`);
+      }
+      return actor;
+    })();
+
+    this.inflightInits.set(id, task);
+    return task.finally(() => {
+      if (this.inflightInits.get(id) === task) {
+        this.inflightInits.delete(id);
+      }
+    });
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.inflightInits.clear();
     for (const id of this.packs.keys()) {
       this.bumpGeneration(id);
     }
