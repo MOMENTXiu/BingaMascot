@@ -88,11 +88,15 @@ describe("输入帧处理", () => {
     expect(e.pose.paused).toBe(true);
   });
 
-  it("systemPrivacy 触发抑制", () => {
-    const e = mkEngine();
-    e.receive(frame({ seq: 2, keys: new Set(["KeyL"]), systemPrivacy: true }));
+  it("systemPrivacy 触发抑制且在下一帧 update() 中持续生效", () => {
+    const e = mkEngine({ privacyMode: false });
+    const t0 = Date.now();
+    e.receive(frame({ seq: 2, keys: new Set(["KeyL"]), systemPrivacy: true }), t0);
     expect(e.pose.pressed.size).toBe(0);
     expect(e.pose.privacy).toBe(true);
+    const updated = e.update(0.016, t0 + 16);
+    expect(updated.privacy).toBe(true);
+    expect(updated.pressed.size).toBe(0);
   });
 });
 

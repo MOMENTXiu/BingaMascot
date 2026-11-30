@@ -12,6 +12,8 @@ export interface InputProviderPort {
   drainPulses(): Pulse[];
   /** 最近光标(画布逻辑坐标);null = 无效/未移动 */
   cursor(): { x: number; y: number } | null;
+  /** 自上次消费以来持有键鼠或光标状态是否发生变化（包括松键变空与失焦清空） */
+  consumeStateChanged?(): boolean;
   /** 演示触发(浏览器/开发用) */
   demo?(kind: string): void;
 }

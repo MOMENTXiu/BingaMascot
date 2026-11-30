@@ -37,6 +37,8 @@ export class SettingsActivity {
   private settings: Settings = { ...DEFAULT_SETTINGS };
   private status: PanelStatus | null = null;
   private pendingId = 0;
+  private latestSettingsRev = 0;
+  private latestStatusRev = 0;
   private scaleTimer: ReturnType<typeof setTimeout> | null = null;
   private requestingPermission = false;
   private restarting = false;
@@ -75,36 +77,66 @@ export class SettingsActivity {
     for (const l of this.listeners) l.onToast?.(msg);
   }
 
+  private acceptSettings(incoming: Settings, reqId?: number): boolean {
+    const rev = typeof incoming.revision === "number" ? incoming.revision : null;
+    if (rev !== null) {
+      if (rev < this.latestSettingsRev) return false;
+      this.latestSettingsRev = rev;
+    } else if (typeof reqId === "number" && reqId !== this.pendingId) {
+      return false;
+    }
+    const normalized = mergeSettings(DEFAULT_SETTINGS, incoming);
+    if (rev !== null) normalized.revision = rev;
+    this.settings = normalized;
+    this.emitSettings(this.settings);
+    return true;
+  }
+
+  private acceptStatus(incoming: PanelStatus): boolean {
+    const rev = typeof incoming.revision === "number" ? incoming.revision : null;
+    if (rev !== null) {
+      if (rev < this.latestStatusRev) return false;
+      this.latestStatusRev = rev;
+    }
+    this.status = incoming;
+    this.emitStatus(incoming);
+    return true;
+  }
+
   async load(): Promise<void> {
     if (this.disposed) return;
     try {
-      this.unlisteners.push(
-        await this.gateway.onSettings((s) => {
-          if (this.disposed) return;
-          this.settings = mergeSettings(DEFAULT_SETTINGS, s);
-          this.emitSettings(this.settings);
-        }),
-      );
-      this.unlisteners.push(
-        await this.gateway.onStatus((st) => {
-          if (this.disposed) return;
-          this.status = st;
-          this.emitStatus(st);
-        }),
-      );
+      const unSettings = await this.gateway.onSettings((s) => {
+        if (this.disposed) return;
+        this.acceptSettings(s);
+      });
+      if (this.disposed) {
+        unSettings();
+        return;
+      }
+      this.unlisteners.push(unSettings);
+
+      const unStatus = await this.gateway.onStatus((st) => {
+        if (this.disposed) return;
+        this.acceptStatus(st);
+      });
+      if (this.disposed) {
+        unStatus();
+        return;
+      }
+      this.unlisteners.push(unStatus);
+
       const state = await this.gateway.getSettingsState();
       if (this.disposed) return;
-      this.settings = mergeSettings(DEFAULT_SETTINGS, state.settings);
-      this.status = state.input;
-      this.emitSettings(this.settings);
-      this.emitStatus(state.input);
+      this.acceptSettings(state.settings);
+      this.acceptStatus(state.input);
     } catch (err) {
       console.error(err);
       if (!this.disposed) this.emitToast("设置加载失败，请重试");
     }
   }
 
-  /** 提交设置补丁:最新意图覆盖过期响应;失败回滚当前已确认值并提示 */
+  /** 提交设置补丁:按单调 revision（无 revision 时按请求代际）防止乱序覆盖;失败回滚当前值 */
   async updatePatch(rawPatch: Record<string, unknown>): Promise<void> {
     if (this.disposed) return;
     const sanitized = sanitizeSettingsPatch(this.settings, rawPatch);
@@ -113,10 +145,8 @@ export class SettingsActivity {
     const id = ++this.pendingId;
     try {
       const normalized = await this.gateway.updateSettings(sanitized);
-      if (id === this.pendingId && !this.disposed) {
-        this.settings = mergeSettings(DEFAULT_SETTINGS, normalized);
-        this.emitSettings(this.settings);
-      }
+      if (this.disposed) return;
+      this.acceptSettings(normalized, id);
     } catch (err) {
       console.error(err);
       if (id === this.pendingId && !this.disposed) {
@@ -164,8 +194,7 @@ export class SettingsActivity {
       const st = await this.gateway.requestInputPermission();
       if (this.disposed) return;
       if (st) {
-        this.status = st;
-        this.emitStatus(st);
+        this.acceptStatus(st);
         if (this.gateway.isNative) {
           if (st.permissions.listenerRunning) {
             this.emitToast("输入监控权限已生效");
@@ -236,8 +265,13 @@ export class SettingsActivity {
   }
 
   async closeWindow(): Promise<void> {
-    if (!this.gateway.isNative) return;
-    await this.gateway.closeWindow();
+    if (!this.gateway.isNative || this.disposed) return;
+    try {
+      await this.gateway.closeWindow();
+    } catch (err) {
+      console.error(err);
+      if (!this.disposed) this.emitToast(formatActionError(err, "关闭设置窗口失败"));
+    }
   }
 
   dispose(): void {

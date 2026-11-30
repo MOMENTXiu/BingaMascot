@@ -38,7 +38,9 @@ const ENUMS: Record<string, string[]> = {
   breed: ["bingo", "black", "siamese", "huangzongzi"],
 };
 
-/** 用补丁合并默认值:未知字段丢弃、类型不符回落默认、数值越界钳制 */
+const INTEGERS = new Set<keyof Settings>(["keyboardVolume", "mouseVolume"]);
+
+/** 用补丁合并默认值:未知字段丢弃、类型不符或非整数量回落现值、数值越界钳制 */
 export function mergeSettings(base: Settings, patch: unknown): Settings {
   const out: Settings = { ...base };
   if (typeof patch !== "object" || patch === null) return out;
@@ -50,7 +52,7 @@ export function mergeSettings(base: Settings, patch: unknown): Settings {
     if (typeof def === "boolean") {
       if (typeof v === "boolean") (out[key] as boolean) = v;
     } else if (typeof def === "number") {
-      if (typeof v === "number" && Number.isFinite(v)) {
+      if (typeof v === "number" && Number.isFinite(v) && (!INTEGERS.has(key) || Number.isInteger(v))) {
         const r = RANGES[key];
         (out[key] as number) = r ? Math.max(r.min, Math.min(r.max, v)) : v;
       }

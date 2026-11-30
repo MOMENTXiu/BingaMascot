@@ -6,6 +6,7 @@ import { PoseEngine } from "../src/abilities/pose/engine";
 import type { Renderer } from "../src/abilities/scene/renderer";
 import { PetSessionActivity } from "../src/activities/petSessionActivity";
 import { SettingsActivity, formatActionError } from "../src/activities/settingsActivity";
+import { BrowserInputProvider } from "../src/adapters/inputAdapters";
 import { SettingsView, derivePrivacyBannerPresentation } from "../src/presentation/settingsView";
 import type {
   InputProviderPort,
@@ -547,6 +548,7 @@ describe("SettingsView 隐私操作按钮、原生 Toast 与报错透传", () =>
     dataset: Record<string, string>;
     classList: { toggle: (name: string, force?: boolean) => void };
     addEventListener: (ev: string, fn: (e?: unknown) => void) => void;
+    removeEventListener: (ev: string, fn: (e?: unknown) => void) => void;
     setAttribute: (k: string, v: string) => void;
     removeAttribute: (k: string) => void;
     querySelector: (sel: string) => StubElement | null;
@@ -573,6 +575,15 @@ describe("SettingsView 隐私操作按钮、原生 Toast 与报错透传", () =>
         const list = handlers.get(ev) ?? [];
         list.push(fn);
         handlers.set(ev, list);
+      },
+      removeEventListener: (ev, fn) => {
+        const list = handlers.get(ev);
+        if (list) {
+          handlers.set(
+            ev,
+            list.filter((item) => item !== fn),
+          );
+        }
       },
       setAttribute: (k, v) => {
         attrs.set(k, v);
@@ -782,5 +793,446 @@ describe("SettingsView 隐私操作按钮、原生 Toast 与报错透传", () =>
     expect(toasts).toEqual(["无法打开输入监控设置：exit status 1", "拉起新进程失败"]);
 
     activity.dispose();
+  });
+
+  it("BUG-03: closeWindow 失败时捕获异常并提示；SettingsView.dispose 移除根 keydown 监听", async () => {
+    const gateway = createNativeGateway({
+      closeWindow: vi.fn(async () => {
+        throw "permission denied";
+      }),
+    });
+    const activity = new SettingsActivity(gateway);
+    const toasts: string[] = [];
+    activity.subscribe({ onToast: (m) => toasts.push(m) });
+
+    const host = createSettingsViewHost();
+    const removeSpy = vi.fn();
+    (host.root as unknown as { removeEventListener: (ev: string, fn: unknown) => void }).removeEventListener =
+      removeSpy;
+    const view = new SettingsView(host.root, activity);
+
+    await activity.closeWindow();
+    expect(toasts).toEqual(["permission denied"]);
+
+    view.dispose();
+    expect(removeSpy).toHaveBeenCalledWith("keydown", expect.any(Function));
+    activity.dispose();
+  });
+
+  it("BUG-06: 单调 revision 门控防止延迟快照或旧写响应覆盖托盘/外部更新事件", async () => {
+    let settingsCb: ((s: Settings) => void) | null = null;
+    let statusCb: ((st: PanelStatus) => void) | null = null;
+    let resolveLoad!: (v: { settings: Settings; input: PetInputFrame }) => void;
+    let resolveWrite!: (s: Settings) => void;
+
+    const gateway = createNativeGateway({
+      onSettings: vi.fn(async (cb) => {
+        settingsCb = cb;
+        return () => {
+          settingsCb = null;
+        };
+      }),
+      onStatus: vi.fn(async (cb) => {
+        statusCb = cb;
+        return () => {
+          statusCb = null;
+        };
+      }),
+      getSettingsState: vi.fn(
+        () =>
+          new Promise<{ settings: Settings; input: PetInputFrame }>((r) => {
+            resolveLoad = r;
+          }),
+      ),
+      updateSettings: vi.fn(
+        () =>
+          new Promise<Settings>((r) => {
+            resolveWrite = r;
+          }),
+      ),
+    });
+
+    const activity = new SettingsActivity(gateway);
+    const loadPromise = activity.load();
+    await vi.waitFor(() => expect(gateway.getSettingsState).toHaveBeenCalledTimes(1));
+
+    // 1) 加载请求挂起期间收到较新事件 (rev=3) → 随后返回的旧快照 (rev=1) 不得覆盖
+    settingsCb!({ ...DEFAULT_SETTINGS, breed: "black", revision: 3 });
+    statusCb!({
+      permissions: { inputMonitoring: true, accessibility: true, supported: true, listenerRunning: true, message: "" },
+      systemPrivacy: false,
+      paused: false,
+      typingActive: false,
+      revision: 3,
+    });
+    resolveLoad({
+      settings: { ...DEFAULT_SETTINGS, breed: "bingo", revision: 1 },
+      input: emptyInput({ revision: 1, permissions: { inputMonitoring: false, accessibility: false, supported: true, listenerRunning: false, message: "old" } }),
+    });
+    await loadPromise;
+    expect(activity.getSettings().breed).toBe("black");
+    expect(activity.getStatus()?.permissions.listenerRunning).toBe(true);
+
+    // 2) 写响应 (rev=4) 晚于托盘事件 (rev=5) → 不得把暹罗猫回退成黑猫
+    const writePromise = activity.updatePatch({ breed: "black" });
+    settingsCb!({ ...DEFAULT_SETTINGS, breed: "siamese", revision: 5 });
+    resolveWrite({ ...DEFAULT_SETTINGS, breed: "black", revision: 4 });
+    await writePromise;
+    expect(activity.getSettings().breed).toBe("siamese");
+
+    activity.dispose();
+  });
+
+  it("BUG-08(SettingsActivity): 异步订阅晚于 dispose() 完成时立即释放，不遗留监听", async () => {
+    const unlistenSettings = vi.fn();
+    let resolveSubscribe!: (fn: () => void) => void;
+    const gateway = createNativeGateway({
+      onSettings: vi.fn(
+        () =>
+          new Promise<() => void>((r) => {
+            resolveSubscribe = r;
+          }),
+      ),
+    });
+
+    const activity = new SettingsActivity(gateway);
+    const loading = activity.load();
+    activity.dispose();
+    resolveSubscribe(unlistenSettings);
+    await loading;
+
+    expect(unlistenSettings).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("PetSessionActivity 并发、拖拽、命中区与高 DPI 回归", () => {
+  function createSessionHarness(opts: { isNative?: boolean } = {}) {
+    let onSettingsCb: ((s: Settings) => void) | null = null;
+    let onActionCb: ((a: string) => void) | null = null;
+    let onMovedCb: ((p: { x: number; y: number }) => void) | null = null;
+
+    const gateway: PetGateway = {
+      isNative: opts.isNative ?? true,
+      getState: vi.fn(async () => ({
+        settings: { ...DEFAULT_SETTINGS, revision: 1 },
+        input: emptyInput(),
+        version: APP_VERSION,
+        visible: true,
+      })),
+      updateSettings: vi.fn(async (p) => ({ ...DEFAULT_SETTINGS, ...p })),
+      onInput: vi.fn(async () => () => {}),
+      onSettings: vi.fn(async (cb) => {
+        onSettingsCb = cb;
+        return () => {
+          onSettingsCb = null;
+        };
+      }),
+      onAction: vi.fn(async (cb) => {
+        onActionCb = cb as (a: string) => void;
+        return () => {
+          onActionCb = null;
+        };
+      }),
+      setHitRegions: vi.fn(async () => {}),
+      resetWindowBounds: vi.fn(async () => "ok"),
+      setTrayStatus: vi.fn(async () => {}),
+      quitApp: vi.fn(async () => {}),
+      dispose: vi.fn(),
+    };
+    const dragPort: WindowDragPort = {
+      beginDrag: vi.fn(async () => {}),
+      onWindowMoved: vi.fn(async (cb) => {
+        onMovedCb = cb;
+        return () => {
+          onMovedCb = null;
+        };
+      }),
+    };
+    const inputProvider: InputProviderPort = {
+      name: "mock",
+      start: vi.fn(async () => {}),
+      stop: vi.fn(),
+      heldKeys: () => new Set(),
+      heldButtons: () => new Set(),
+      drainPulses: () => [],
+      cursor: () => null,
+    };
+    const sound: SoundPort = {
+      play: vi.fn(() => true),
+      stopAll: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const renderer = {
+      setOptions: vi.fn(),
+      setRecoveryRect: vi.fn(),
+      resize: vi.fn(),
+      hitRegions: vi.fn(() => [{ x: 10, y: 10, width: 50, height: 50, kind: "rect" as const }]),
+      draw: vi.fn(),
+    } as unknown as Renderer;
+    const engine = new PoseEngine({
+      privacyMode: false,
+      paused: false,
+      reducedMotion: false,
+      scale: 1,
+      showKeyBubbles: true,
+      idleSleepEnabled: true,
+    });
+    const stage = new CharacterStage(new BingoController(mockMeshRenderer()));
+    const recoveryChanges: boolean[] = [];
+
+    const activity = new PetSessionActivity({
+      gateway,
+      dragPort,
+      inputProvider,
+      sound,
+      renderer,
+      engine,
+      characterStage: stage,
+      onRecoveryChange: (v) => recoveryChanges.push(v),
+    });
+
+    return {
+      activity,
+      gateway,
+      dragPort,
+      inputProvider,
+      renderer,
+      engine,
+      stage,
+      recoveryChanges,
+      fireSettings: (s: Settings) => onSettingsCb?.(s),
+      fireAction: (a: string) => onActionCb?.(a),
+      fireMoved: (p: { x: number; y: number }) => onMovedCb?.(p),
+    };
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    delete (globalThis as unknown as { window?: unknown }).window;
+  });
+
+  it("BUG-07: 启动期间先订阅后读 getState，不漏托盘改穿透且对齐初始可见性", async () => {
+    const h = createSessionHarness({ isNative: true });
+    let resolveState!: (v: { settings: Settings; input: PetInputFrame; version: string; visible?: boolean }) => void;
+    h.gateway.getState = vi.fn(
+      () =>
+        new Promise<{ settings: Settings; input: PetInputFrame; version: string; visible?: boolean }>((r) => {
+          resolveState = r;
+        }),
+    );
+
+    const starting = h.activity.start();
+    // getState 尚未返回时已注册监听，收到 rev=2 的 clickThrough=true 与 hide 动作
+    await vi.waitFor(() => expect(h.gateway.onAction).toHaveBeenCalledTimes(1));
+    h.fireSettings({ ...DEFAULT_SETTINGS, clickThrough: true, revision: 2 });
+    h.fireAction("hide");
+
+    resolveState({
+      settings: { ...DEFAULT_SETTINGS, clickThrough: false, revision: 1 },
+      input: emptyInput(),
+      version: APP_VERSION,
+      visible: true,
+    });
+    await starting;
+
+    expect(h.activity.getSettings().clickThrough).toBe(true);
+    expect(h.recoveryChanges).toEqual([true]);
+    expect(h.activity.isVisible()).toBe(false);
+
+    h.activity.dispose();
+  });
+
+  it("BUG-08(PetSessionActivity): 延迟 onWindowMoved 在 dispose() 后完成时立即卸载且不挂载定时器和 window.Bingo", async () => {
+    const fakeWin: Record<string, unknown> = { innerWidth: 564, innerHeight: 480, devicePixelRatio: 1 };
+    (globalThis as unknown as { window: unknown }).window = fakeWin;
+
+    const unlistenMoved = vi.fn();
+    let resolveMoved!: (fn: () => void) => void;
+    const h = createSessionHarness({ isNative: true });
+    h.dragPort.onWindowMoved = vi.fn(
+      () =>
+        new Promise<() => void>((r) => {
+          resolveMoved = r;
+        }),
+    );
+
+    const intervalSpy = vi.spyOn(globalThis, "setInterval");
+    const starting = h.activity.start();
+    await vi.waitFor(() => expect(h.dragPort.onWindowMoved).toHaveBeenCalledTimes(1));
+    h.activity.dispose();
+    resolveMoved(unlistenMoved);
+    await starting;
+
+    expect(unlistenMoved).toHaveBeenCalledTimes(1);
+    expect(fakeWin.Bingo).toBeUndefined();
+    expect(fakeWin.__reaDebug).toBeUndefined();
+    expect(h.inputProvider.start).not.toHaveBeenCalled();
+    expect(intervalSpy).not.toHaveBeenCalled();
+    intervalSpy.mockRestore();
+  });
+
+  it("BUG-09 & BUG-10: setRecoveryRect 立即同步命中区；setHitRegions 失败后下次重试相同区域", async () => {
+    const h = createSessionHarness({ isNative: true });
+    await h.activity.start();
+
+    let failFirst = true;
+    h.gateway.setHitRegions = vi.fn(async () => {
+      if (failFirst) {
+        failFirst = false;
+        throw new Error("ipc busy");
+      }
+    });
+
+    await h.activity.syncHitRegions();
+    expect(h.gateway.setHitRegions).toHaveBeenCalledTimes(1);
+
+    // 失败后缓存未锁定，相同区域可再次重试并成功
+    await h.activity.syncHitRegions();
+    expect(h.gateway.setHitRegions).toHaveBeenCalledTimes(2);
+
+    // BUG-09: setRecoveryRect 变更立即刷新命中区
+    (h.renderer.hitRegions as ReturnType<typeof vi.fn>).mockReturnValue([
+      { x: 400, y: 400, width: 60, height: 24, kind: "rect", recovery: true },
+    ]);
+    h.activity.setRecoveryRect({ x: 400, y: 400, width: 60, height: 24 });
+    await vi.waitFor(() => expect(h.gateway.setHitRegions).toHaveBeenCalledTimes(3));
+
+    h.activity.dispose();
+  });
+
+  it("BUG-11: 原生拖拽零位移或仅一次位移释放后均能退出 dragging 姿态", async () => {
+    vi.useFakeTimers();
+    const h = createSessionHarness({ isNative: true });
+    await h.activity.start();
+
+    // 零位移释放：pointerdown -> move >5px -> pointerup
+    h.activity.handlePointerDown({ clientX: 200, clientY: 200, button: 0, ctrlKey: false, now: 100 });
+    h.activity.handlePointerMove({ clientX: 220, clientY: 210, button: 0, ctrlKey: false, now: 116 });
+    expect(h.stage.getBingoController().getState()).toBe("dragging");
+
+    h.activity.handlePointerEnd({ clientX: 220, clientY: 210, now: 140 });
+    expect(h.stage.getBingoController().getState()).toBe("landing");
+
+    // 仅一次 onWindowMoved 且未收到 pointerup：160ms 自动收口退出 dragging
+    h.activity.handlePointerDown({ clientX: 200, clientY: 200, button: 0, ctrlKey: false, now: 300 });
+    h.activity.handlePointerMove({ clientX: 220, clientY: 210, button: 0, ctrlKey: false, now: 316 });
+    expect(h.stage.getBingoController().getState()).toBe("dragging");
+    h.fireMoved({ x: 105, y: 105 });
+    await vi.advanceTimersByTimeAsync(170);
+    expect(h.stage.getBingoController().getState()).toBe("landing");
+
+    h.activity.dispose();
+  });
+
+  it("BUG-13 & BUG-18: BrowserInputProvider 支持演示序列并在松键/失焦后投递空帧清空 pressed", async () => {
+    vi.useFakeTimers();
+    const listeners = new Map<string, Array<(e: unknown) => void>>();
+    const fakeWin = {
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        const list = listeners.get(ev) ?? [];
+        list.push(fn);
+        listeners.set(ev, list);
+      },
+      removeEventListener: () => {},
+    };
+    const origWin = (globalThis as unknown as { window?: unknown }).window;
+    (globalThis as unknown as { window: unknown }).window = fakeWin;
+
+    try {
+      const provider = new BrowserInputProvider();
+      const h = createSessionHarness({ isNative: false });
+      const activity = new PetSessionActivity({
+        gateway: h.gateway,
+        dragPort: h.dragPort,
+        inputProvider: provider,
+        sound: { play: () => true, stopAll: () => {}, dispose: () => {} },
+        renderer: h.renderer,
+        engine: h.engine,
+        characterStage: h.stage,
+      });
+      await activity.start();
+
+      // 1) 按下 W 并松开 W（鼠标保持静止）→ 松键投递空帧使 pressed 清空
+      for (const fn of listeners.get("keydown") ?? []) fn({ code: "KeyW", target: null, preventDefault: () => {} });
+      activity.stepFrame(100, false);
+      expect(h.engine.pose.pressed.has("KeyW")).toBe(true);
+
+      for (const fn of listeners.get("keyup") ?? []) fn({ code: "KeyW" });
+      activity.stepFrame(116, false);
+      expect(h.engine.pose.pressed.size).toBe(0);
+
+      // 2) BUG-18: BrowserInputProvider.demo("typing") 真能产生脉冲
+      provider.demo("typing");
+      await vi.advanceTimersByTimeAsync(20);
+      activity.stepFrame(136, false);
+      expect(h.engine.pose.pressed.has("KeyH")).toBe(true);
+
+      // 3) window.blur 清空按住状态并投递空帧
+      for (const fn of listeners.get("blur") ?? []) fn({});
+      activity.stepFrame(152, false);
+      expect(h.engine.pose.pressed.size).toBe(0);
+
+      activity.dispose();
+    } finally {
+      (globalThis as unknown as { window?: unknown }).window = origWin;
+    }
+  });
+
+  it("BUG-19: 高 DPI (dpr=2) 下预览指针跟随使用 CSS 逻辑坐标，不乘以像素比", async () => {
+    const h = createSessionHarness({ isNative: false });
+    const fakeWin = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    const origWin = (globalThis as unknown as { window?: unknown }).window;
+    (globalThis as unknown as { window: unknown }).window = fakeWin;
+
+    try {
+      let cursorPos: { x: number; y: number } | null = { x: 200, y: 200 };
+      const provider: InputProviderPort = {
+        name: "browser",
+        start: async () => {},
+        stop: () => {},
+        heldKeys: () => new Set(),
+        heldButtons: () => new Set(),
+        drainPulses: () => [],
+        cursor: () => cursorPos,
+      };
+      const activity = new PetSessionActivity({
+        gateway: h.gateway,
+        dragPort: h.dragPort,
+        inputProvider: provider,
+        sound: { play: () => true, stopAll: () => {}, dispose: () => {} },
+        renderer: h.renderer,
+        engine: h.engine,
+        characterStage: h.stage,
+        viewport: {
+          getWindowSize: () => ({ width: 564, height: 480, dpr: 2 }),
+          getCanvasMetrics: () => ({
+            rectLeft: 0,
+            rectTop: 0,
+            rectWidth: 564,
+            rectHeight: 480,
+            pixelWidth: 1128, // dpr = 2
+          }),
+        },
+      });
+      await activity.start();
+      const receiveSpy = vi.spyOn(h.engine, "receive");
+
+      activity.stepFrame(100, false);
+      const firstCursor = receiveSpy.mock.calls[0]![0].cursor!;
+      // 若误乘 dpr=2，x=(400-230)/0.84+230≈432；正确逻辑坐标 x=(200-230)/0.84+230≈194.28
+      expect(firstCursor.x).toBeCloseTo((200 - 230) / 0.84 + 230, 1);
+
+      cursorPos = { x: 240, y: 210 };
+      activity.stepFrame(116, false);
+      const secondCursor = receiveSpy.mock.calls[1]![0].cursor!;
+      expect(secondCursor.x - firstCursor.x).toBeCloseTo(40 / 0.84, 1);
+
+      activity.dispose();
+    } finally {
+      (globalThis as unknown as { window?: unknown }).window = origWin;
+    }
   });
 });

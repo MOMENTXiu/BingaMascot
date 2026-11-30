@@ -12,6 +12,7 @@ export class PetView {
   private bingoBar: HTMLElement | null = null;
   private wireCheck: HTMLInputElement | null = null;
   private recoveryEl: HTMLElement | null = null;
+  private recoveryObserver: ResizeObserver | null = null;
   private cleanups: Array<() => void> = [];
   private activity: PetSessionActivity | null = null;
 
@@ -145,7 +146,11 @@ export class PetView {
     };
     on(window, "pointerup", finishPointer as EventListener);
     on(window, "pointercancel", finishPointer as EventListener);
-    on(window, "resize", (() => activity.handleResize()) as EventListener);
+    on(window, "blur", (() => activity.handleWindowBlur()) as EventListener);
+    on(window, "resize", (() => {
+      activity.handleResize();
+      this.syncRecoveryRect();
+    }) as EventListener);
 
     if (!this.isNative) {
       for (const btn of this.root.querySelectorAll<HTMLButtonElement>("[data-breed]")) {
@@ -196,6 +201,13 @@ export class PetView {
     if (this.wireCheck) this.wireCheck.disabled = !onBingo;
   }
 
+  /** 测量并向会话同步穿透恢复按钮矩形 */
+  syncRecoveryRect(): void {
+    if (!this.recoveryEl) return;
+    const r = this.recoveryEl.getBoundingClientRect();
+    this.activity?.setRecoveryRect({ x: r.left, y: r.top, width: r.width, height: r.height });
+  }
+
   /** 原生穿透模式下的“恢复交互”按钮 DOM 管理 */
   setRecoveryVisible(visible: boolean): void {
     if (!this.isNative) return;
@@ -212,20 +224,25 @@ export class PetView {
       });
       document.body.appendChild(el);
       this.recoveryEl = el;
+      if (typeof ResizeObserver !== "undefined") {
+        this.recoveryObserver = new ResizeObserver(() => this.syncRecoveryRect());
+        this.recoveryObserver.observe(el);
+      }
     } else if (!visible && this.recoveryEl) {
+      this.recoveryObserver?.disconnect();
+      this.recoveryObserver = null;
       this.recoveryEl.remove();
       this.recoveryEl = null;
       this.activity?.setRecoveryRect(null);
     }
-    if (this.recoveryEl) {
-      const r = this.recoveryEl.getBoundingClientRect();
-      this.activity?.setRecoveryRect({ x: r.left, y: r.top, width: r.width, height: r.height });
-    }
+    this.syncRecoveryRect();
   }
 
   dispose(): void {
     for (const clean of this.cleanups) clean();
     this.cleanups = [];
+    this.recoveryObserver?.disconnect();
+    this.recoveryObserver = null;
     if (this.recoveryEl) {
       this.recoveryEl.remove();
       this.recoveryEl = null;

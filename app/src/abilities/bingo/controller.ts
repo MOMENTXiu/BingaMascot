@@ -173,7 +173,7 @@ export class BingoController implements BingoAPI {
     return this.renderer.getDebugWireframe();
   }
 
-  getRendererBackend(): "webgl" | "canvas2d" {
+  getRendererBackend(): "webgl" | "canvas2d" | "none" {
     return this.renderer.backend;
   }
 
@@ -236,18 +236,24 @@ export class BingoController implements BingoAPI {
   /** Reserved hook for future TTS / Lip Sync integration */
   setLipSync(openness: number, smile?: number): void {
     const clampedOpen = Math.max(0, Math.min(1, openness));
+    if (this.lipSyncTimer !== null) {
+      globalThis.clearTimeout(this.lipSyncTimer);
+      this.lipSyncTimer = null;
+    }
+    if (clampedOpen <= 0.05) {
+      this.params.clearOverride("MouthOpen");
+      this.params.clearOverride("MouthSmile");
+      return;
+    }
     this.params.setOverride("MouthOpen", clampedOpen, 1);
     if (typeof smile === "number") {
       this.params.setOverride("MouthSmile", Math.max(-1, Math.min(1, smile)), 0.8);
     }
-    if (this.lipSyncTimer !== null) globalThis.clearTimeout(this.lipSyncTimer);
-    if (clampedOpen > 0.05) {
-      this.lipSyncTimer = globalThis.setTimeout(() => {
-        this.params.clearOverride("MouthOpen");
-        this.params.clearOverride("MouthSmile");
-        this.lipSyncTimer = null;
-      }, 260) as unknown as number;
-    }
+    this.lipSyncTimer = globalThis.setTimeout(() => {
+      this.params.clearOverride("MouthOpen");
+      this.params.clearOverride("MouthSmile");
+      this.lipSyncTimer = null;
+    }, 260) as unknown as number;
   }
 
   /** Reserved hook for future LLM Emotion Mapping & Agent Event integration */
