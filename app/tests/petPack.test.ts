@@ -3122,4 +3122,115 @@ describe("Codex 审查回归测试", () => {
       cleanup();
     }
   });
+
+  it("Round 11 回归: 无 IndexedDB 且配额不足时超限替换包拒绝提交并完整保留原有持久包（内存、localStorage 与独立重载一致）", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    const prevBroadcast = (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+    const prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+    try {
+      const catBase = await buildBuiltinReapetBundle("black");
+      delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: {} });
+
+      const lsKey = "round11-oversized-replace-quota";
+      const targetId = "durable_quota_cat";
+      const lsBacking = new Map<string, string>();
+      const totalChars = () =>
+        Array.from(lsBacking.entries()).reduce((acc, [k, v]) => acc + k.length + v.length, 0);
+      let quotaLimit = Number.POSITIVE_INFINITY;
+
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          get length() {
+            return lsBacking.size;
+          },
+          key: (idx: number) => Array.from(lsBacking.keys())[idx] ?? null,
+          getItem: (k: string) => lsBacking.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            const prevLen = lsBacking.has(k) ? k.length + lsBacking.get(k)!.length : 0;
+            const nextTotal = totalChars() - prevLen + k.length + v.length;
+            if (nextTotal > quotaLimit) {
+              throw new Error("QuotaExceededError: localStorage full");
+            }
+            lsBacking.set(k, v);
+          },
+          removeItem: (k: string) => {
+            lsBacking.delete(k);
+          },
+        },
+      });
+
+      vi.resetModules();
+      const { PreviewPetPackAdapter: Mod } = await import("../src/adapters/previewPetPackAdapter");
+      const adapter = new Mod("/assets/pets", lsKey);
+
+      await adapter.importPack({
+        ...catBase,
+        manifest: { ...catBase.manifest, id: targetId, name: "Original Durable Cat", subtitle: "v1" },
+      });
+      const baselineChars = totalChars();
+      // 仅留少量余量：足以恢复原条目，但不足以写入超限替换包
+      quotaLimit = baselineChars + 512;
+
+      const changeListener = vi.fn();
+      const unlisten = await adapter.onPacksChanged(changeListener);
+
+      const oversizedReplacement = {
+        ...catBase,
+        manifest: {
+          ...catBase.manifest,
+          id: targetId,
+          name: "Oversized Replacement Cat",
+          subtitle: "x".repeat(4000),
+        },
+      };
+
+      await expect(adapter.importPack(oversizedReplacement)).rejects.toThrow("浏览器本地存储空间不足");
+      expect(changeListener).not.toHaveBeenCalled();
+
+      // 内存状态与 localStorage 仍完整保留原有持久版本
+      expect((await adapter.listPacks()).map((p) => ({ id: p.id, name: p.name }))).toEqual([
+        { id: targetId, name: "Original Durable Cat" },
+      ]);
+      expect((await adapter.readPack(targetId)).manifest.name).toBe("Original Durable Cat");
+      expect(
+        Array.from(lsBacking.keys()).some(
+          (k) => k.startsWith(`${lsKey}:op:${targetId}:`) && k.endsWith(":upsert"),
+        ),
+      ).toBe(true);
+
+      unlisten();
+      adapter.dispose();
+
+      // 独立重新加载模块：仍加载原有持久包
+      vi.resetModules();
+      const { PreviewPetPackAdapter: FreshMod } = await import("../src/adapters/previewPetPackAdapter");
+      const reloaded = new FreshMod("/assets/pets", lsKey);
+      expect((await reloaded.listPacks()).map((p) => ({ id: p.id, name: p.name }))).toEqual([
+        { id: targetId, name: "Original Durable Cat" },
+      ]);
+      expect((await reloaded.readPack(targetId)).manifest.name).toBe("Original Durable Cat");
+      reloaded.dispose();
+    } finally {
+      if (prevNavigatorDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavigatorDesc);
+      } else {
+        delete (globalThis as unknown as { navigator?: unknown }).navigator;
+      }
+      if (prevLocalStorageDesc) {
+        Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
+      } else {
+        delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+      }
+      if (prevBroadcast === undefined) {
+        delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      } else {
+        (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = prevBroadcast;
+      }
+      cleanup();
+    }
+  });
 });
