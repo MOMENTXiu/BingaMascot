@@ -58,5 +58,5 @@ pub(crate) trait TrayGateway: Send + Sync {
 /// 应用生命周期控制契约。
 pub(crate) trait AppLifecycle: Send + Sync {
     fn quit(&self);
-    fn restart(&self);
+    fn restart(&self) -> Result<(), AppError>;
 }

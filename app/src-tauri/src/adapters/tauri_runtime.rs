@@ -78,8 +78,8 @@ impl AppLifecycle for TauriRuntime {
         self.app.exit(0);
     }
 
-    fn restart(&self) {
+    fn restart(&self) -> Result<(), AppError> {
         log::info!("请求重启应用");
-        self.app.restart();
+        crate::adapters::platform::window::restart_app(&self.app)
     }
 }

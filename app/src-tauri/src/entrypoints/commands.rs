@@ -85,8 +85,8 @@ pub(crate) fn quit_app(runtime: State<'_, AppRuntime>) {
 
 /// restart_app: 权限授权或配置更新后一键重启应用
 #[tauri::command]
-pub(crate) fn restart_app(runtime: State<'_, AppRuntime>) {
-    runtime.lifecycle.restart();
+pub(crate) fn restart_app(runtime: State<'_, AppRuntime>) -> Result<(), String> {
+    runtime.lifecycle.restart().map_err(String::from)
 }
 
 /// app_version: 诊断用

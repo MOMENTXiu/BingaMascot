@@ -5,6 +5,7 @@
 use tauri::{App, AppHandle, WebviewWindow};
 
 use crate::adapters::windows::input;
+use crate::domain::error::AppError;
 use crate::domain::settings::Settings;
 
 pub(crate) const TRAY_PREFERS_TEMPLATED: bool = false;
@@ -20,4 +21,8 @@ pub(crate) fn cursor_scale(win: &WebviewWindow) -> Option<f64> {
 pub(crate) fn apply_input_settings(app: &AppHandle, settings: &Settings) {
     input::apply_enabled(app, settings.input_sync_enabled);
     input::apply_flags(settings.privacy_mode, settings.paused);
+}
+
+pub(crate) fn restart_app(app: &AppHandle) -> Result<(), AppError> {
+    app.restart()
 }
