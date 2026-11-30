@@ -1,9 +1,10 @@
 // IPC 协议类型 —— 与 ARCHITECTURE.md §3 保持一致
 // Rust 侧 settings/types.rs 必须与本文件字段一一对应。
 
-export type Breed = "black" | "siamese" | "huangzongzi";
+export type Breed = "bingo" | "black" | "siamese" | "huangzongzi";
 export type ToneKeyboard = "mx-clear" | "mx-blue";
 export type ToneMouse = "crisp" | "g502";
+export type PointingDevice = "mouse" | "trackpad";
 
 /** 完整设置对象(update_settings 返回归一化后的完整对象) */
 export interface Settings {
@@ -53,6 +54,7 @@ export interface PetInputFrame {
   keys: string[];
   buttons: string[];
   cursor: { x: number; y: number }; // 物理屏幕像素;-10000,-10000 为无效哨兵
+  pointingDevice?: PointingDevice;
   pulses: Pulse[];
   privacy: boolean;
   systemPrivacy: boolean;

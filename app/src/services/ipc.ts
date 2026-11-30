@@ -16,6 +16,7 @@ export interface IpcBridge {
   beginDrag(): Promise<void>;
   setHitRegions(regions: { x: number; y: number; width: number; height: number; kind: string; recovery?: boolean }[]): Promise<void>;
   resetWindowBounds(width: number, height: number): Promise<string>;
+  setTrayStatus(status: string): Promise<void>;
   quitApp(): Promise<void>;
   dispose(): void;
 }
@@ -101,6 +102,11 @@ class NativeIpc implements IpcBridge {
     return invoke("reset_window_bounds", { width, height });
   }
 
+  async setTrayStatus(status: string): Promise<void> {
+    const { invoke } = await this.tauri();
+    await invoke("set_tray_status", { status });
+  }
+
   async quitApp(): Promise<void> {
     const { invoke } = await this.tauri();
     await invoke("quit_app");
@@ -160,6 +166,8 @@ class PreviewIpc implements IpcBridge {
   async resetWindowBounds(): Promise<string> {
     return "";
   }
+
+  async setTrayStatus(): Promise<void> {}
 
   async quitApp(): Promise<void> {}
 

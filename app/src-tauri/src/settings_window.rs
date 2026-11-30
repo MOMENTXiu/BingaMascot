@@ -4,8 +4,8 @@
 use tauri::{AppHandle, Manager};
 
 pub const SETTINGS_LABEL: &str = "settings";
-const SETTINGS_W: f64 = 640.0;
-const SETTINGS_H: f64 = 720.0;
+const SETTINGS_W: f64 = 740.0;
+const SETTINGS_H: f64 = 660.0;
 
 /// 启动时预创建隐藏窗口(在 setup 主线程调用,避免运行时创建的线程问题)
 pub fn create_hidden(app: &AppHandle) -> Result<(), String> {
@@ -16,7 +16,7 @@ pub fn create_hidden(app: &AppHandle) -> Result<(), String> {
     )
     .title("REA Clack Pet 设置")
     .inner_size(SETTINGS_W, SETTINGS_H)
-    .min_inner_size(520.0, 560.0)
+    .min_inner_size(560.0, 520.0)
     .resizable(true)
     .visible(false)
     .build()

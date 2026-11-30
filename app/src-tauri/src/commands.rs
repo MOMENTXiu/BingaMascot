@@ -41,9 +41,15 @@ pub fn update_settings(
     state: State<'_, SharedState>,
     patch: serde_json::Value,
 ) -> Result<Settings, String> {
+    #[cfg(target_os = "macos")]
+    let request_input_monitoring;
     let (merged, changed) = {
         let mut guard = state.settings.lock().unwrap();
         let (m, c) = guard.merged_with(&patch);
+        #[cfg(target_os = "macos")]
+        {
+            request_input_monitoring = m.input_sync_enabled && !guard.input_sync_enabled;
+        }
         *guard = m.clone();
         (m, c)
     };
@@ -58,6 +64,10 @@ pub fn update_settings(
             return Err(format!("设置已保存但广播失败: {e}"));
         }
         crate::windowctl::apply_settings(&app, &merged);
+        #[cfg(target_os = "macos")]
+        if request_input_monitoring {
+            crate::input::request_input_monitoring();
+        }
     }
     Ok(merged)
 }
@@ -66,6 +76,31 @@ pub fn update_settings(
 #[tauri::command]
 pub fn open_settings(app: AppHandle) -> Result<bool, String> {
     crate::settings_window::open(&app)
+}
+
+/// set_tray_status:按状态名切换 Bingo 托盘图标(default/thinking/sleep/alert/busy/running/error/update/template)
+#[tauri::command]
+pub fn set_tray_status(app: AppHandle, status: String) -> Result<(), String> {
+    crate::tray::set_status(&app, &status)
+}
+
+/// request_input_permission:触发 macOS 输入监控权限请求并返回最新输入状态快照
+#[tauri::command]
+pub fn request_input_permission() -> serde_json::Value {
+    #[cfg(target_os = "macos")]
+    crate::input::request_input_monitoring();
+    crate::input::snapshot_frame()
+}
+
+/// open_privacy_settings:打开 macOS 系统设置 → 隐私与安全性 → 输入监控
+#[tauri::command]
+pub fn open_privacy_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        return crate::input::open_privacy_settings();
+    }
+    #[cfg(not(target_os = "macos"))]
+    Ok(())
 }
 
 /// quit_app:退出(托盘菜单与设置窗口共用)

@@ -2,7 +2,12 @@
 //! 模块:settings / commands / state / tray / windowctl / settings_window / input
 
 pub mod commands;
+#[cfg(windows)]
 pub mod input;
+#[cfg(target_os = "macos")]
+#[path = "input_macos.rs"]
+pub mod input;
+mod input_frame;
 pub mod settings;
 pub mod settings_window;
 pub mod state;
@@ -38,12 +43,18 @@ pub fn run() {
             commands::app_version,
             commands::main_window_visible,
             commands::open_settings,
+            commands::set_tray_status,
+            commands::request_input_permission,
+            commands::open_privacy_settings,
             windowctl::set_hit_regions,
             windowctl::begin_drag,
             windowctl::reset_position,
             windowctl::reset_window_bounds,
         ])
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
             let handle = app.handle().clone();
             // 加载持久化设置(损坏自动回落,见 settings::load)
             let loaded = settings::load(&handle);

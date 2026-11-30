@@ -20,7 +20,7 @@ pub struct Settings {
     pub mouse_tone: String,    // "crisp" | "g502"
     pub keyboard_volume: i32,  // 0..=100
     pub mouse_volume: i32,     // 0..=100
-    pub breed: String,         // "black" | "siamese" | "huangzongzi"
+    pub breed: String,         // "bingo" | "black" | "siamese" | "huangzongzi"
     pub handover_animation: bool,
     pub duel_voice: bool,
     pub scale: f64, // 0.65..=1.40
@@ -47,7 +47,7 @@ impl Default for Settings {
             mouse_tone: "crisp".into(),
             keyboard_volume: 50,
             mouse_volume: 50,
-            breed: "black".into(),
+            breed: "bingo".into(),
             handover_animation: true,
             duel_voice: true,
             scale: 1.0,
@@ -101,8 +101,11 @@ impl Settings {
         if !matches!(s.mouse_tone.as_str(), "crisp" | "g502") {
             s.mouse_tone = "crisp".into();
         }
-        if !matches!(s.breed.as_str(), "black" | "siamese" | "huangzongzi") {
-            s.breed = "black".into();
+        if !matches!(
+            s.breed.as_str(),
+            "bingo" | "black" | "siamese" | "huangzongzi"
+        ) {
+            s.breed = "bingo".into();
         }
         s.schema_version = SETTINGS_SCHEMA_VERSION; // 迁移点:旧版本写入时升级
         s
@@ -183,7 +186,7 @@ mod tests {
         assert!(changed);
         assert!((merged.scale - 1.4).abs() < 1e-9);
         assert_eq!(merged.keyboard_volume, 0);
-        assert_eq!(merged.breed, "black");
+        assert_eq!(merged.breed, "bingo");
         assert!(merged.paused);
     }
 

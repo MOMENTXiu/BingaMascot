@@ -11,7 +11,7 @@ export const DEFAULT_SETTINGS: Settings = {
   mouseTone: "crisp",
   keyboardVolume: 50,
   mouseVolume: 50,
-  breed: "black",
+  breed: "bingo",
   handoverAnimation: true,
   duelVoice: true,
   scale: 1,
@@ -37,7 +37,7 @@ const RANGES: Record<string, { min: number; max: number }> = {
 const ENUMS: Record<string, string[]> = {
   keyboardTone: ["mx-clear", "mx-blue"],
   mouseTone: ["crisp", "g502"],
-  breed: ["black", "siamese", "huangzongzi"],
+  breed: ["bingo", "black", "siamese", "huangzongzi"],
 };
 
 /** 用补丁合并默认值:未知字段丢弃、类型不符回落默认、数值越界钳制 */
