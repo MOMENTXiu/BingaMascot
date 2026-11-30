@@ -1315,6 +1315,52 @@ describe("PetSessionActivity 并发、拖拽、命中区与高 DPI 回归", () =
     await vi.advanceTimersByTimeAsync(410);
     expect(h.stage.getBingoController().getState()).toBe("landing");
 
+    // BUG-11 (dragSessionId): 第 1 次挂起拖拽经 400ms 收口后开启第 2 次拖拽，此时第 1 次迟到 reject 不得终止第 2 次 dragging
+    let rejectFirstDrag!: (err: unknown) => void;
+    let dragCall = 0;
+    h.dragPort.beginDrag = vi.fn(async () => {
+      dragCall += 1;
+      if (dragCall === 1) {
+        return new Promise<void>((_, reject) => {
+          rejectFirstDrag = reject;
+        });
+      }
+    });
+    h.stage.getBingoController().setState("idle");
+    h.activity.handlePointerDown({ clientX: 200, clientY: 200, button: 0, ctrlKey: false, now: 1200 });
+    h.activity.handlePointerMove({ clientX: 220, clientY: 210, button: 0, ctrlKey: false, now: 1216 });
+    expect(h.stage.getBingoController().getState()).toBe("dragging");
+    await vi.advanceTimersByTimeAsync(410);
+    expect(h.stage.getBingoController().getState()).toBe("landing");
+
+    // 开启第 2 次拖拽
+    h.activity.handlePointerDown({ clientX: 200, clientY: 200, button: 0, ctrlKey: false, now: 1700 });
+    h.activity.handlePointerMove({ clientX: 220, clientY: 210, button: 0, ctrlKey: false, now: 1716 });
+    expect(h.stage.getBingoController().getState()).toBe("dragging");
+
+    // 第 1 次迟到 reject 到达，不得影响正在进行的第 2 次拖拽
+    rejectFirstDrag(new Error("late failure"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.stage.getBingoController().getState()).toBe("dragging");
+
+    h.activity.dispose();
+  });
+
+  it("BUG-13(预览拖拽): 预览拖拽中触发 blur 后再 pointerup 干净退出 dragging 姿态", async () => {
+    const h = createSessionHarness({ isNative: false });
+    await h.activity.start();
+
+    h.activity.handlePointerDown({ clientX: 230, clientY: 240, button: 0, ctrlKey: false, now: 100 });
+    h.activity.handlePointerMove({ clientX: 250, clientY: 250, button: 0, ctrlKey: false, now: 116 });
+    expect(h.stage.getBingoController().getState()).toBe("dragging");
+
+    h.activity.handleWindowBlur();
+    expect(h.stage.getBingoController().getState()).toBe("landing");
+
+    h.activity.handlePointerEnd({ clientX: 250, clientY: 250, now: 140 });
+    expect(h.stage.getBingoController().getState()).toBe("landing");
+
     h.activity.dispose();
   });
 

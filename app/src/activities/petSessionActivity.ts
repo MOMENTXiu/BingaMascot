@@ -115,6 +115,7 @@ export class PetSessionActivity {
   private downPos: { x: number; y: number; at: number } | null = null;
   private prevMove: { x: number; y: number; at: number } | null = null;
   private dragging = false;
+  private dragSessionId = 0;
   private nativeDragSawMove = false;
   private nativeDragFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private nativeDragSettleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -227,18 +228,22 @@ export class PetSessionActivity {
       if (this.dragging) {
         this.nativeDragSawMove = true;
         this.clearNativeDragFallback();
-        this.scheduleNativeDragSettle();
+        this.scheduleNativeDragSettle(this.dragSessionId);
       }
       if (lastX !== null && lastY !== null) {
         const dt = Math.max(0.01, (now - lastT) / 1000);
         const vx = (pos.x - lastX) / dt / 900;
         const vy = (pos.y - lastY) / dt / 900;
         if (Math.hypot(pos.x - lastX, pos.y - lastY) > 1.5) {
+          if (!this.dragging) {
+            this.dragSessionId += 1;
+            this.dragging = true;
+          }
           this.nativeDragSawMove = true;
           this.clearNativeDragFallback();
           bingo.beginDrag();
           bingo.updateDragVelocity(vx, vy);
-          this.scheduleNativeDragSettle();
+          this.scheduleNativeDragSettle(this.dragSessionId);
         }
       }
       lastX = pos.x;
@@ -360,16 +365,17 @@ export class PetSessionActivity {
     if (this.downPos && !this.dragging) {
       const dist = Math.hypot(pt.clientX - this.downPos.x, pt.clientY - this.downPos.y);
       if (dist > 5) {
+        const sessionId = ++this.dragSessionId;
         this.dragging = true;
         this.nativeDragSawMove = false;
         if (usingBingo) bingo.beginDrag();
         if (this.gateway.isNative) {
           this.downPos = null;
-          this.scheduleNativeDragFallback();
+          this.scheduleNativeDragFallback(sessionId);
           void this.dragPort.beginDrag().catch((err) => {
             console.warn("begin_drag 失败", err);
-            if (!this.disposed && !this.nativeDragSawMove) {
-              this.finishNativeDrag();
+            if (!this.disposed && this.dragging && sessionId === this.dragSessionId && !this.nativeDragSawMove) {
+              this.finishDrag(sessionId);
             }
           });
         }
@@ -403,11 +409,8 @@ export class PetSessionActivity {
     if (this.characterStage.isUsingBingo()) {
       const bingo = this.characterStage.getBingoController();
       if (this.dragging) {
-        if (this.gateway.isNative) {
-          this.finishNativeDrag();
-        } else {
-          bingo.endDrag();
-        }
+        this.finishDrag(this.dragSessionId);
+        return;
       } else if (this.downPos && !this.characterStage.isHandoverActive()) {
         const elapsed = pt.now - this.downPos.at;
         if (elapsed < 380) {
@@ -428,12 +431,12 @@ export class PetSessionActivity {
   }
 
   handleWindowBlur(): void {
-    if (this.gateway.isNative && this.dragging) {
-      this.finishNativeDrag();
+    if (this.dragging) {
+      this.finishDrag(this.dragSessionId);
+      return;
     }
     this.downPos = null;
     this.prevMove = null;
-    this.dragging = false;
   }
 
   private clearNativeDragFallback(): void {
@@ -443,25 +446,29 @@ export class PetSessionActivity {
     }
   }
 
-  private scheduleNativeDragFallback(): void {
+  private scheduleNativeDragFallback(sessionId: number): void {
     this.clearNativeDragFallback();
     this.nativeDragFallbackTimer = globalThis.setTimeout(() => {
       this.nativeDragFallbackTimer = null;
-      if (!this.nativeDragSawMove && this.dragging) {
-        this.finishNativeDrag();
+      if (!this.disposed && this.dragging && sessionId === this.dragSessionId && !this.nativeDragSawMove) {
+        this.finishDrag(sessionId);
       }
     }, 400);
   }
 
-  private scheduleNativeDragSettle(): void {
+  private scheduleNativeDragSettle(sessionId: number): void {
     if (this.nativeDragSettleTimer !== null) globalThis.clearTimeout(this.nativeDragSettleTimer);
     this.nativeDragSettleTimer = globalThis.setTimeout(() => {
       this.nativeDragSettleTimer = null;
-      this.finishNativeDrag();
+      if (!this.disposed && sessionId === this.dragSessionId) {
+        this.finishDrag(sessionId);
+      }
     }, 180);
   }
 
-  private finishNativeDrag(): void {
+  private finishDrag(expectedSessionId?: number): void {
+    if (expectedSessionId !== undefined && expectedSessionId !== this.dragSessionId) return;
+    this.dragSessionId += 1;
     this.clearNativeDragFallback();
     if (this.nativeDragSettleTimer !== null) {
       globalThis.clearTimeout(this.nativeDragSettleTimer);
