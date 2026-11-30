@@ -157,6 +157,9 @@ export class SettingsView {
   private lastStatus: PanelStatus | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private unsubscribeActivity: () => void;
+  private readonly onRootKeyDown = (e: Event) => {
+    if ((e as KeyboardEvent).key === "Escape") void this.activity.closeWindow();
+  };
 
   constructor(
     private readonly root: HTMLElement,
@@ -451,9 +454,7 @@ export class SettingsView {
     this.root.querySelector("#quit")?.addEventListener("click", () => {
       void this.activity.quitApp();
     });
-    this.root.addEventListener("keydown", (e) => {
-      if ((e as KeyboardEvent).key === "Escape") void this.activity.closeWindow();
-    });
+    this.root.addEventListener("keydown", this.onRootKeyDown);
     this.root.tabIndex = -1;
   }
 
@@ -550,6 +551,7 @@ export class SettingsView {
       globalThis.clearTimeout(this.toastTimer);
       this.toastTimer = null;
     }
+    this.root.removeEventListener("keydown", this.onRootKeyDown);
     this.unsubscribeActivity();
   }
 }

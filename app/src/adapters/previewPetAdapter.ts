@@ -37,19 +37,22 @@ export function createEmptyInputFrame(permissionsOverride?: Partial<PetInputFram
 export class PreviewPetAdapter implements PetGateway, WindowDragPort {
   readonly isNative = false as const;
   private settings: Settings = { ...DEFAULT_SETTINGS };
+  private settingsRevision = 1;
   private settingsHandlers = new Set<(settings: Settings) => void>();
 
   async getState(): Promise<PetStateSnapshot> {
     return {
-      settings: { ...this.settings },
+      settings: { ...this.settings, revision: this.settingsRevision },
       input: createEmptyInputFrame(),
       version: APP_VERSION,
+      visible: true,
     };
   }
 
   async updateSettings(patch: PartialSettings): Promise<Settings> {
     this.settings = mergeSettings(this.settings, patch);
-    const snapshot = { ...this.settings };
+    this.settingsRevision += 1;
+    const snapshot = { ...this.settings, revision: this.settingsRevision };
     for (const cb of this.settingsHandlers) cb(snapshot);
     return snapshot;
   }
@@ -94,6 +97,8 @@ export class PreviewPetAdapter implements PetGateway, WindowDragPort {
 export class PreviewSettingsAdapter implements SettingsGateway {
   readonly isNative = false as const;
   private settings: Settings = { ...DEFAULT_SETTINGS };
+  private settingsRevision = 1;
+  private statusRevision = 1;
   private settingsHandlers = new Set<(settings: Settings) => void>();
   private statusHandlers = new Set<(status: PanelStatus) => void>();
 
@@ -109,25 +114,29 @@ export class PreviewSettingsAdapter implements SettingsGateway {
       systemPrivacy: false,
       paused: this.settings.paused,
       typingActive: false,
+      revision: this.statusRevision,
     };
   }
 
   async getSettingsState(): Promise<SettingsStateSnapshot> {
     const status = this.buildStatus();
     return {
-      settings: { ...this.settings },
+      settings: { ...this.settings, revision: this.settingsRevision },
       input: {
         ...createEmptyInputFrame(status.permissions),
         paused: status.paused,
         systemPrivacy: status.systemPrivacy,
         typingActive: status.typingActive,
+        revision: status.revision,
       },
     };
   }
 
   async updateSettings(patch: PartialSettings): Promise<Settings> {
     this.settings = mergeSettings(this.settings, patch);
-    const snapshot = { ...this.settings };
+    this.settingsRevision += 1;
+    this.statusRevision += 1;
+    const snapshot = { ...this.settings, revision: this.settingsRevision };
     for (const cb of this.settingsHandlers) cb(snapshot);
     const st = this.buildStatus();
     for (const cb of this.statusHandlers) cb(st);

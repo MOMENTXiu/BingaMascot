@@ -29,6 +29,7 @@ export interface Settings {
   animationEnabled: boolean; // 动画启用(关闭后只渲染静态姿态)
   idleSleepEnabled: boolean; // 空闲入睡开关
   inputSyncEnabled: boolean; // 全局输入同步授权(默认 false,M3)
+  revision?: number; // IPC 单调版本号(防止乱序快照覆盖最新状态)
 }
 
 export type PartialSettings = Partial<Settings>;
@@ -61,6 +62,7 @@ export interface PetInputFrame {
   typingActive: boolean;
   paused: boolean;
   permissions: Permissions;
+  revision?: number;
 }
 
 export type PetAction = "hide" | "show";
@@ -71,6 +73,7 @@ export interface PanelStatus {
   systemPrivacy: boolean;
   paused: boolean;
   typingActive: boolean;
+  revision?: number;
 }
 
 /** 命中区域(前端 → Rust) */

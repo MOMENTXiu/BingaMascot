@@ -66,6 +66,17 @@ describe("设置合并", () => {
     const s = mergeSettings(DEFAULT_SETTINGS, { paused: "yes" } as never);
     expect(s.paused).toBe(false);
   });
+
+  it("音量字段拒绝非整数并保留同补丁中的合法字段", () => {
+    const s = mergeSettings(DEFAULT_SETTINGS, { paused: true, keyboardVolume: 50.5, mouseVolume: 80.2 });
+    expect(s.paused).toBe(true);
+    expect(s.keyboardVolume).toBe(50);
+    expect(s.mouseVolume).toBe(50);
+
+    const s2 = mergeSettings(DEFAULT_SETTINGS, { keyboardVolume: 75, mouseVolume: 120 });
+    expect(s2.keyboardVolume).toBe(75);
+    expect(s2.mouseVolume).toBe(100);
+  });
 });
 
 describe("姿态", () => {

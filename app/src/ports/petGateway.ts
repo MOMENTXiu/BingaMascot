@@ -4,6 +4,7 @@ export interface PetStateSnapshot {
   settings: Settings;
   input: PetInputFrame;
   version: string;
+  visible?: boolean;
 }
 
 /** 主宠物窗口后端通讯契约 */

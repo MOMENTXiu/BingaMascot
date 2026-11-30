@@ -113,7 +113,7 @@ export class PoseEngine {
     }
     const suppressed = f.privacy || f.systemPrivacy || f.paused || this.settings.privacyMode || this.settings.paused;
     this.markFrameFlags(f);
-    this.pose.privacy = !!(f.privacy || f.systemPrivacy || this.settings.privacyMode);
+    this.pose.privacy = this.isPrivacyActive();
     this.pose.paused = f.paused || this.settings.paused;
     if (suppressed) {
       this.resetInput(true);
@@ -223,7 +223,7 @@ export class PoseEngine {
     const dt = clamp(dtRaw, 0, 0.06);
     const p = this.pose;
     p.time += dt;
-    p.privacy = !!(this.settings.privacyMode || this.framePrivacy);
+    p.privacy = this.isPrivacyActive();
     p.paused = !!(this.settings.paused || this.framePaused);
     if (p.privacy || p.paused) {
       this.resetInput(true);
@@ -382,6 +382,10 @@ export class PoseEngine {
     this.framePaused = f.paused;
     this.frameTypingActive = f.typingActive;
     this.frameSystemPrivacy = f.systemPrivacy;
+  }
+
+  private isPrivacyActive(): boolean {
+    return !!(this.settings.privacyMode || this.framePrivacy || this.frameSystemPrivacy);
   }
 
   private flashLift(t: { x: number; y: number; at: number }, now: number): Vec2 {

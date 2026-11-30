@@ -26,10 +26,9 @@ async function tauriListen<T>(event: string, cb: (payload: T) => void): Promise<
   return listen<T>(event, (e) => cb(e.payload));
 }
 
-/** 主桌宠窗口 Tauri IPC 与原生拖动适配器 */
+/** 主桌宠窗口 Tauri IPC 与原生拖动适配器（订阅取消句柄由调用方单一持有释放） */
 export class TauriPetAdapter implements PetGateway, WindowDragPort {
   readonly isNative = true as const;
-  private cleanups: UnlistenFn[] = [];
 
   getState(): Promise<PetStateSnapshot> {
     return tauriInvoke<PetStateSnapshot>("get_state");
@@ -39,22 +38,16 @@ export class TauriPetAdapter implements PetGateway, WindowDragPort {
     return tauriInvoke<Settings>("update_settings", { patch });
   }
 
-  async onInput(cb: (frame: PetInputFrame) => void): Promise<UnlistenFn> {
-    const un = await tauriListen<PetInputFrame>("pet-input", cb);
-    this.cleanups.push(un);
-    return un;
+  onInput(cb: (frame: PetInputFrame) => void): Promise<UnlistenFn> {
+    return tauriListen<PetInputFrame>("pet-input", cb);
   }
 
-  async onSettings(cb: (settings: Settings) => void): Promise<UnlistenFn> {
-    const un = await tauriListen<Settings>("pet-settings", cb);
-    this.cleanups.push(un);
-    return un;
+  onSettings(cb: (settings: Settings) => void): Promise<UnlistenFn> {
+    return tauriListen<Settings>("pet-settings", cb);
   }
 
-  async onAction(cb: (action: PetAction | string) => void): Promise<UnlistenFn> {
-    const un = await tauriListen<PetAction | string>("pet-action", cb);
-    this.cleanups.push(un);
-    return un;
+  onAction(cb: (action: PetAction | string) => void): Promise<UnlistenFn> {
+    return tauriListen<PetAction | string>("pet-action", cb);
   }
 
   async beginDrag(): Promise<void> {
@@ -65,9 +58,7 @@ export class TauriPetAdapter implements PetGateway, WindowDragPort {
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
       const win = getCurrentWindow();
-      const unmove = await win.onMoved(({ payload }) => cb({ x: payload.x, y: payload.y }));
-      this.cleanups.push(unmove);
-      return unmove;
+      return await win.onMoved(({ payload }) => cb({ x: payload.x, y: payload.y }));
     } catch {
       return () => {};
     }
@@ -89,16 +80,12 @@ export class TauriPetAdapter implements PetGateway, WindowDragPort {
     await tauriInvoke<void>("quit_app");
   }
 
-  dispose(): void {
-    for (const un of this.cleanups) un();
-    this.cleanups = [];
-  }
+  dispose(): void {}
 }
 
-/** 设置窗口 Tauri IPC 适配器 */
+/** 设置窗口 Tauri IPC 适配器（订阅取消句柄由调用方单一持有释放） */
 export class TauriSettingsAdapter implements SettingsGateway {
   readonly isNative = true as const;
-  private cleanups: UnlistenFn[] = [];
 
   getSettingsState(): Promise<SettingsStateSnapshot> {
     return tauriInvoke<SettingsStateSnapshot>("get_settings_state");
@@ -108,16 +95,12 @@ export class TauriSettingsAdapter implements SettingsGateway {
     return tauriInvoke<Settings>("update_settings", { patch });
   }
 
-  async onSettings(cb: (settings: Settings) => void): Promise<UnlistenFn> {
-    const un = await tauriListen<Settings>("pet-settings", cb);
-    this.cleanups.push(un);
-    return un;
+  onSettings(cb: (settings: Settings) => void): Promise<UnlistenFn> {
+    return tauriListen<Settings>("pet-settings", cb);
   }
 
-  async onStatus(cb: (status: PanelStatus) => void): Promise<UnlistenFn> {
-    const un = await tauriListen<PanelStatus>("panel-status", cb);
-    this.cleanups.push(un);
-    return un;
+  onStatus(cb: (status: PanelStatus) => void): Promise<UnlistenFn> {
+    return tauriListen<PanelStatus>("panel-status", cb);
   }
 
   async resetPosition(): Promise<void> {
@@ -141,13 +124,9 @@ export class TauriSettingsAdapter implements SettingsGateway {
   }
 
   async closeWindow(): Promise<void> {
-    await tauriInvoke<void>("plugin:window|close", { label: "settings" }).catch(() =>
-      tauriInvoke<void>("plugin:window|close", {}),
-    );
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().close();
   }
 
-  dispose(): void {
-    for (const un of this.cleanups) un();
-    this.cleanups = [];
-  }
+  dispose(): void {}
 }

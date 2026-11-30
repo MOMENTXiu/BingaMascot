@@ -77,12 +77,26 @@ export class BingoMeshRenderer {
     if (gl && this.initWebGL(gl)) {
       this.gl = gl;
     } else {
-      this.ctx2d = this.offscreen.getContext("2d");
+      const target2d = gl ? this.createFreshOffscreen(size) : this.offscreen;
+      const ctx2d = target2d.getContext("2d");
+      if (ctx2d) {
+        this.offscreen = target2d;
+        this.ctx2d = ctx2d;
+      }
     }
   }
 
-  get backend(): "webgl" | "canvas2d" {
-    return this.gl ? "webgl" : "canvas2d";
+  private createFreshOffscreen(size: number): HTMLCanvasElement {
+    const canvas = document.createElement("canvas");
+    canvas.width = size;
+    canvas.height = size;
+    return canvas;
+  }
+
+  get backend(): "webgl" | "canvas2d" | "none" {
+    if (this.gl) return "webgl";
+    if (this.ctx2d) return "canvas2d";
+    return "none";
   }
 
   setDebugWireframe(enabled: boolean): void {
@@ -114,10 +128,18 @@ export class BingoMeshRenderer {
 
     const vs = compile(gl.VERTEX_SHADER, VERT_SRC);
     const fs = compile(gl.FRAGMENT_SHADER, FRAG_SRC);
-    if (!vs || !fs) return false;
+    if (!vs || !fs) {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      return false;
+    }
 
     const prog = gl.createProgram();
-    if (!prog) return false;
+    if (!prog) {
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      return false;
+    }
     gl.attachShader(prog, vs);
     gl.attachShader(prog, fs);
     gl.linkProgram(prog);
@@ -130,6 +152,19 @@ export class BingoMeshRenderer {
       return false;
     }
 
+    const posBuf = gl.createBuffer();
+    const uvBuf = gl.createBuffer();
+    const idxBuf = gl.createBuffer();
+    const texture = gl.createTexture();
+    if (!posBuf || !uvBuf || !idxBuf || !texture) {
+      if (posBuf) gl.deleteBuffer(posBuf);
+      if (uvBuf) gl.deleteBuffer(uvBuf);
+      if (idxBuf) gl.deleteBuffer(idxBuf);
+      if (texture) gl.deleteTexture(texture);
+      gl.deleteProgram(prog);
+      return false;
+    }
+
     this.program = prog;
     this.aPos = gl.getAttribLocation(prog, "aPos");
     this.aUv = gl.getAttribLocation(prog, "aUv");
@@ -138,12 +173,11 @@ export class BingoMeshRenderer {
     this.uTex = gl.getUniformLocation(prog, "uTex");
     this.uOpacity = gl.getUniformLocation(prog, "uOpacity");
     this.uAlphaCutoff = gl.getUniformLocation(prog, "uAlphaCutoff");
-
-    this.posBuf = gl.createBuffer();
-    this.uvBuf = gl.createBuffer();
-    this.idxBuf = gl.createBuffer();
-    this.texture = gl.createTexture();
-    return Boolean(this.posBuf && this.uvBuf && this.idxBuf && this.texture);
+    this.posBuf = posBuf;
+    this.uvBuf = uvBuf;
+    this.idxBuf = idxBuf;
+    this.texture = texture;
+    return true;
   }
 
   private ensureTexture(): boolean {
@@ -170,7 +204,9 @@ export class BingoMeshRenderer {
     skelPose: BingoSkeletonPose,
     pass: BingoRenderPass | "all",
   ): void {
-    if (this.disposed || !this.offscreen || !this.atlasImage || !this.atlasImage.complete) return;
+    if (this.disposed || !this.offscreen || (!this.gl && !this.ctx2d) || !this.atlasImage || !this.atlasImage.complete) {
+      return;
+    }
 
     const slots =
       pass === "all"

@@ -20,14 +20,65 @@ export class PulseBuffer {
   }
 }
 
-/** 浏览器演示输入:只响应当前页面(不涉及全局监听) */
+/** 共用演示序列脚本（BrowserInputProvider 与 MockInputProvider 复用） */
+class DemoScriptRunner {
+  private timers: ReturnType<typeof setTimeout>[] = [];
+
+  constructor(
+    private readonly keys: Set<string>,
+    private readonly buf: PulseBuffer,
+    private readonly onStateChanged: () => void,
+  ) {}
+
+  private tap(code: string, hold = 120, delay = 0): void {
+    this.timers.push(
+      setTimeout(() => {
+        this.keys.add(code);
+        this.buf.push(code);
+        this.onStateChanged();
+        this.timers.push(
+          setTimeout(() => {
+            if (this.keys.delete(code)) this.onStateChanged();
+          }, hold),
+        );
+      }, delay),
+    );
+  }
+
+  run(kind: string): void {
+    if (kind === "typing") {
+      const seq = ["KeyH", "KeyE", "KeyL", "KeyL", "KeyO", "Space", "World0"];
+      seq.forEach((c, i) => this.tap(c === "World0" ? "Digit0" : c, 120, i * 165));
+    } else if (kind === "hold") {
+      this.keys.add("ShiftLeft");
+      this.buf.push("ShiftLeft");
+      this.onStateChanged();
+      this.timers.push(
+        setTimeout(() => {
+          if (this.keys.delete("ShiftLeft")) this.onStateChanged();
+        }, 4000),
+      );
+    }
+  }
+
+  clear(): void {
+    for (const t of this.timers) clearTimeout(t);
+    this.timers = [];
+  }
+}
+
+/** 浏览器演示输入:响应当前页面键鼠与预览演示按钮(不涉及全局监听) */
 export class BrowserInputProvider implements InputProviderPort {
   readonly name = "browser";
   private buf = new PulseBuffer();
   private keys = new Set<string>();
   private buttons = new Set<string>();
   private cursorPos: { x: number; y: number } | null = null;
+  private stateChanged = false;
   private handlers: Array<[EventTarget, string, EventListener]> = [];
+  private demoRunner = new DemoScriptRunner(this.keys, this.buf, () => {
+    this.stateChanged = true;
+  });
 
   async start(): Promise<void> {
     const on = (t: EventTarget, ev: string, fn: EventListener) => {
@@ -37,27 +88,36 @@ export class BrowserInputProvider implements InputProviderPort {
     on(window, "keydown", ((e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest("input,button,select,[role=dialog]")) return;
-      if (!this.keys.has(e.code)) this.buf.push(e.code);
+      if (!this.keys.has(e.code)) {
+        this.buf.push(e.code);
+        this.stateChanged = true;
+      }
       this.keys.add(e.code);
       if (["Space", "ArrowDown", "ArrowUp"].includes(e.code)) e.preventDefault();
     }) as EventListener);
     on(window, "keyup", ((e: KeyboardEvent) => {
-      this.keys.delete(e.code);
+      if (this.keys.delete(e.code)) this.stateChanged = true;
     }) as EventListener);
     on(window, "pointerdown", ((e: PointerEvent) => {
       const code = ["MouseLeft", "MouseMiddle", "MouseRight"][e.button];
-      if (code && !this.buttons.has(code)) this.buf.push(code);
+      if (code && !this.buttons.has(code)) {
+        this.buf.push(code);
+        this.stateChanged = true;
+      }
       if (code) this.buttons.add(code);
     }) as EventListener);
     on(window, "pointerup", ((e: PointerEvent) => {
       const code = ["MouseLeft", "MouseMiddle", "MouseRight"][e.button];
-      if (code) this.buttons.delete(code);
+      if (code && this.buttons.delete(code)) this.stateChanged = true;
     }) as EventListener);
     on(window, "pointermove", ((e: PointerEvent) => {
       this.cursorPos = { x: e.clientX, y: e.clientY };
     }) as EventListener);
     on(window, "pointerout", ((e: PointerEvent) => {
-      if (!e.relatedTarget) this.cursorPos = null;
+      if (!e.relatedTarget && this.cursorPos !== null) {
+        this.cursorPos = null;
+        this.stateChanged = true;
+      }
     }) as EventListener);
     let wheelAccumY = 0;
     let lastWheelAt = 0;
@@ -67,21 +127,27 @@ export class BrowserInputProvider implements InputProviderPort {
       wheelAccumY += e.deltaY;
       if (now - lastWheelAt < 220 || Math.abs(wheelAccumY) < 24) return;
       this.buf.push(wheelAccumY < 0 ? "WheelUp" : "WheelDown");
+      this.stateChanged = true;
       wheelAccumY = 0;
       lastWheelAt = now;
     }) as EventListener);
     on(window, "blur", (() => {
-      this.keys.clear();
-      this.buttons.clear();
+      if (this.keys.size > 0 || this.buttons.size > 0) {
+        this.keys.clear();
+        this.buttons.clear();
+        this.stateChanged = true;
+      }
     }) as EventListener);
   }
 
   stop(): void {
+    this.demoRunner.clear();
     for (const [t, ev, fn] of this.handlers) t.removeEventListener(ev, fn);
     this.handlers = [];
     this.keys.clear();
     this.buttons.clear();
     this.cursorPos = null;
+    this.stateChanged = false;
   }
 
   heldKeys(): Set<string> {
@@ -99,6 +165,16 @@ export class BrowserInputProvider implements InputProviderPort {
   cursor(): { x: number; y: number } | null {
     return this.cursorPos;
   }
+
+  consumeStateChanged(): boolean {
+    const changed = this.stateChanged;
+    this.stateChanged = false;
+    return changed;
+  }
+
+  demo(kind: string): void {
+    this.demoRunner.run(kind);
+  }
 }
 
 /** Mock 输入:脚本化脉冲序列,供自动化测试与演示 */
@@ -107,15 +183,18 @@ export class MockInputProvider implements InputProviderPort {
   private buf = new PulseBuffer();
   private keys = new Set<string>();
   private buttons = new Set<string>();
-  private timers: ReturnType<typeof setTimeout>[] = [];
+  private stateChanged = false;
+  private demoRunner = new DemoScriptRunner(this.keys, this.buf, () => {
+    this.stateChanged = true;
+  });
 
   async start(): Promise<void> {}
 
   stop(): void {
-    for (const t of this.timers) clearTimeout(t);
-    this.timers = [];
+    this.demoRunner.clear();
     this.keys.clear();
     this.buttons.clear();
+    this.stateChanged = false;
   }
 
   heldKeys(): Set<string> {
@@ -134,25 +213,13 @@ export class MockInputProvider implements InputProviderPort {
     return null;
   }
 
-  private tap(code: string, hold = 120, delay = 0): void {
-    this.timers.push(
-      setTimeout(() => {
-        this.keys.add(code);
-        this.buf.push(code);
-        this.timers.push(setTimeout(() => this.keys.delete(code), hold));
-      }, delay),
-    );
+  consumeStateChanged(): boolean {
+    const changed = this.stateChanged;
+    this.stateChanged = false;
+    return changed;
   }
 
-  /** 演示:连续敲键(对齐原版 demo 行为) */
   demo(kind: string): void {
-    if (kind === "typing") {
-      const seq = ["KeyH", "KeyE", "KeyL", "KeyL", "KeyO", "Space", "World0"];
-      seq.forEach((c, i) => this.tap(c === "World0" ? "Digit0" : c, 120, i * 165));
-    } else if (kind === "hold") {
-      this.keys.add("ShiftLeft");
-      this.buf.push("ShiftLeft");
-      this.timers.push(setTimeout(() => this.keys.delete("ShiftLeft"), 4000));
-    }
+    this.demoRunner.run(kind);
   }
 }

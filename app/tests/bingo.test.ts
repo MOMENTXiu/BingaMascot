@@ -5,7 +5,7 @@ import animationsJson from "../public/assets/bingo/bingo.animations.json";
 import { defaultPose } from "../src/abilities/pose/pose";
 import { PoseEngine } from "../src/abilities/pose/engine";
 import { BingoController } from "../src/abilities/bingo/controller";
-import { BINGO_RENDER_MARGIN, type BingoMeshRenderer } from "../src/abilities/bingo/meshRenderer";
+import { BINGO_RENDER_MARGIN, BingoMeshRenderer } from "../src/abilities/bingo/meshRenderer";
 import { ALL_PARAMETER_NAMES, createDefaultParameters } from "../src/abilities/bingo/parameters";
 import { BingoPhysics } from "../src/abilities/bingo/physics";
 import { computeBingoHitRegions, evaluateSkeletonAndMeshes, poseToPawIK, worldToAsset } from "../src/abilities/bingo/skeleton";
@@ -228,7 +228,81 @@ describe("Bingo 状态机与公开控制器 API", () => {
     ctrl.dispatchAgentEvent({ kind: "tts_start", mouthOpen: 0.72 });
     expect(ctrl.getState()).toBe("talking");
 
+    // setLipSync(0) 显式释放 MouthOpen 与 MouthSmile 覆盖，不留下锁死覆盖
+    ctrl.setExpression("neutral");
+    ctrl.setState("idle");
+    ctrl.setLipSync(0.7, 0.9);
+    for (let i = 0; i < 20; i++) ctrl.update(0.02);
+    expect(ctrl.getParameters().MouthOpen).toBeGreaterThan(0.5);
+    expect(ctrl.getParameters().MouthSmile).toBeGreaterThan(0.7);
+    ctrl.setLipSync(0);
+    for (let i = 0; i < 30; i++) ctrl.update(0.02);
+    expect(ctrl.getParameters().MouthOpen).toBeLessThan(0.25);
+    expect(ctrl.getParameters().MouthSmile).toBeLessThan(0.5);
+
     ctrl.dispose();
+  });
+
+  it("WebGL 初始化失败时释放已建 GL 资源并在全新离屏画布回退 Canvas 2D", () => {
+    const deletedShaders: unknown[] = [];
+    const deletedPrograms: unknown[] = [];
+    const createdCanvases: Array<{ getContextCalls: string[] }> = [];
+    let canvasCount = 0;
+    const origDoc = (globalThis as unknown as { document?: unknown }).document;
+
+    (globalThis as unknown as { document: unknown }).document = {
+      createElement: () => {
+        const idx = ++canvasCount;
+        const calls: string[] = [];
+        createdCanvases.push({ getContextCalls: calls });
+        return {
+          width: 0,
+          height: 0,
+          getContext: (kind: string) => {
+            calls.push(kind);
+            if (idx === 1 && kind === "webgl") {
+              return {
+                VERTEX_SHADER: 1,
+                FRAGMENT_SHADER: 2,
+                COMPILE_STATUS: 3,
+                LINK_STATUS: 4,
+                createShader: () => ({ id: "sh" }),
+                shaderSource: () => {},
+                compileShader: () => {},
+                getShaderParameter: () => true,
+                deleteShader: (sh: unknown) => deletedShaders.push(sh),
+                createProgram: () => ({ id: "prog" }),
+                attachShader: () => {},
+                linkProgram: () => {},
+                getProgramParameter: () => false,
+                getProgramInfoLog: () => "mock link failure",
+                deleteProgram: (p: unknown) => deletedPrograms.push(p),
+              };
+            }
+            if (idx === 1 && kind === "2d") {
+              throw new Error("不得在已绑定 WebGL 的画布上请求 2D 上下文");
+            }
+            if (idx === 2 && kind === "2d") {
+              return { setTransform: () => {}, clearRect: () => {} };
+            }
+            return null;
+          },
+        };
+      },
+    };
+
+    try {
+      const renderer = new BingoMeshRenderer(512);
+      expect(renderer.backend).toBe("canvas2d");
+      expect(createdCanvases.length).toBe(2);
+      expect(createdCanvases[0]!.getContextCalls).toEqual(["webgl"]);
+      expect(createdCanvases[1]!.getContextCalls).toEqual(["2d"]);
+      expect(deletedShaders.length).toBe(2);
+      expect(deletedPrograms.length).toBe(1);
+      renderer.dispose();
+    } finally {
+      (globalThis as unknown as { document?: unknown }).document = origDoc;
+    }
   });
 
   it("鼠标移动后手掌持续贴住鼠标(>1.5s)，一旦开始打字立即解除抓握并回到键盘", () => {
