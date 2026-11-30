@@ -138,8 +138,14 @@ function classifyClientLayer(relPosixPath) {
   return "other";
 }
 
+function stripSpecifierQueryAndHash(specifier) {
+  const idx = specifier.search(/[?#]/);
+  return idx === -1 ? specifier : specifier.slice(0, idx);
+}
+
 function isTauriPackageSpecifier(specifier) {
-  return specifier === "@tauri-apps" || specifier.startsWith("@tauri-apps/");
+  const clean = stripSpecifierQueryAndHash(specifier);
+  return clean === "@tauri-apps" || clean.startsWith("@tauri-apps/");
 }
 
 function collectExprStringFragments(expr) {
@@ -197,6 +203,45 @@ function getScriptKind(fileName) {
   return ts.ScriptKind.TS;
 }
 
+function getPropertyNameText(propName) {
+  if (ts.isIdentifier(propName) || ts.isStringLiteralLike(propName)) {
+    return propName.text;
+  }
+  return null;
+}
+
+function inspectGlobOptions(optionsExpr, sourceFile) {
+  if (!optionsExpr) {
+    return { status: "none", base: null };
+  }
+  const expr = ts.isParenthesizedExpression(optionsExpr)
+    ? optionsExpr.expression
+    : optionsExpr;
+  if (!ts.isObjectLiteralExpression(expr)) {
+    return { status: "unsafe", base: null, raw: expr.getText(sourceFile) };
+  }
+  for (const prop of expr.properties) {
+    if (ts.isSpreadAssignment(prop)) {
+      return { status: "unsafe", base: null, raw: prop.getText(sourceFile) };
+    }
+    if (ts.isPropertyAssignment(prop)) {
+      const name = getPropertyNameText(prop.name);
+      if (name === "base") {
+        const val = ts.isParenthesizedExpression(prop.initializer)
+          ? prop.initializer.expression
+          : prop.initializer;
+        if (ts.isStringLiteralLike(val)) {
+          return { status: "static", base: val.text };
+        }
+        return { status: "unsafe", base: null, raw: prop.getText(sourceFile) };
+      }
+    } else if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === "base") {
+      return { status: "unsafe", base: null, raw: prop.getText(sourceFile) };
+    }
+  }
+  return { status: "none", base: null };
+}
+
 /**
  * Extract static imports, re-exports, dynamic `import(...)`, type `import(...)`,
  * and `import.meta.glob(...)` references using the TypeScript Compiler AST.
@@ -215,9 +260,9 @@ export function extractTsImports(source, fileName = "module.ts") {
     return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
   }
 
-  function pushDynamicExpr(expr, line, kind) {
+  function pushDynamicExpr(expr, line, kind, globOptions = null) {
     if (ts.isParenthesizedExpression(expr)) {
-      pushDynamicExpr(expr.expression, line, kind);
+      pushDynamicExpr(expr.expression, line, kind, globOptions);
       return;
     }
     if (ts.isArrayLiteralExpression(expr)) {
@@ -228,11 +273,12 @@ export function extractTsImports(source, fileName = "module.ts") {
             dynamic: true,
             prefix: "",
             fragments: [],
+            globOptions,
             raw: el.getText(sourceFile),
             line,
           });
         } else {
-          pushDynamicExpr(el, line, kind);
+          pushDynamicExpr(el, line, kind, globOptions);
         }
       }
       return;
@@ -242,6 +288,7 @@ export function extractTsImports(source, fileName = "module.ts") {
         kind,
         dynamic: false,
         specifier: expr.text,
+        globOptions,
         line,
       });
       return;
@@ -253,6 +300,7 @@ export function extractTsImports(source, fileName = "module.ts") {
       dynamic: true,
       prefix,
       fragments,
+      globOptions,
       raw: expr.getText(sourceFile),
       line,
     });
@@ -337,14 +385,16 @@ export function extractTsImports(source, fileName = "module.ts") {
     } else if (isImportMetaGlobCall(node)) {
       const line = lineOf(node);
       const firstArg = node.arguments[0];
+      const globOptions = inspectGlobOptions(node.arguments[1], sourceFile);
       if (firstArg) {
-        pushDynamicExpr(firstArg, line, "glob");
+        pushDynamicExpr(firstArg, line, "glob", globOptions);
       } else {
         references.push({
           kind: "glob",
           dynamic: true,
           prefix: "",
           fragments: [],
+          globOptions,
           raw: node.getText(sourceFile),
           line,
         });
@@ -358,7 +408,8 @@ export function extractTsImports(source, fileName = "module.ts") {
   return references;
 }
 
-function resolveClientImport(fromFile, specifier, srcRoot) {
+function resolveClientImport(fromFile, rawSpecifier, srcRoot) {
+  const specifier = stripSpecifierQueryAndHash(rawSpecifier);
   let candidateBase = null;
   if (
     specifier.startsWith("./") ||
@@ -408,8 +459,30 @@ function resolveClientImport(fromFile, specifier, srcRoot) {
   return { resolvedFile: null, inferredRelPath };
 }
 
-function inferPrefixRelPath(fromFile, prefix, srcRoot) {
-  const cleaned = prefix.replace(/^!+/, "");
+function resolveGlobBaseDir(fromFile, baseStr, srcRoot) {
+  const cleanBase = stripSpecifierQueryAndHash(baseStr);
+  if (
+    cleanBase.startsWith("./") ||
+    cleanBase.startsWith("../") ||
+    cleanBase === "." ||
+    cleanBase === ".."
+  ) {
+    return path.resolve(path.dirname(fromFile), cleanBase);
+  }
+  if (cleanBase.startsWith("@/")) {
+    return path.resolve(srcRoot, cleanBase.slice(2));
+  }
+  if (cleanBase.startsWith("/src/")) {
+    return path.resolve(srcRoot, cleanBase.slice("/src/".length));
+  }
+  if (cleanBase === "/src") {
+    return srcRoot;
+  }
+  return path.resolve(path.dirname(fromFile), cleanBase);
+}
+
+function inferPrefixRelPath(fromFile, prefix, srcRoot, baseDirAbs = null) {
+  const cleaned = stripSpecifierQueryAndHash(prefix.replace(/^!+/, ""));
   const wildcardIdx = cleaned.search(/[*?[{]/);
   const staticPart = wildcardIdx === -1 ? cleaned : cleaned.slice(0, wildcardIdx);
 
@@ -420,13 +493,15 @@ function inferPrefixRelPath(fromFile, prefix, srcRoot) {
     staticPart === "." ||
     staticPart === ".."
   ) {
-    targetAbs = path.resolve(path.dirname(fromFile), staticPart);
+    targetAbs = path.resolve(baseDirAbs ?? path.dirname(fromFile), staticPart);
   } else if (staticPart.startsWith("@/")) {
     targetAbs = path.resolve(srcRoot, staticPart.slice(2));
   } else if (staticPart.startsWith("/src/")) {
     targetAbs = path.resolve(srcRoot, staticPart.slice("/src/".length));
   } else if (staticPart === "/src") {
     targetAbs = srcRoot;
+  } else if (baseDirAbs) {
+    targetAbs = path.resolve(baseDirAbs, staticPart || ".");
   } else {
     return { relPath: null, hasWildcard: wildcardIdx !== -1 };
   }
@@ -618,7 +693,55 @@ export function checkClientArchitecture(srcRoot) {
         const specifier = ref.specifier;
 
         if (ref.kind === "glob") {
-          const rawPattern = specifier.replace(/^!+/, "");
+          const globOpts = ref.globOptions;
+          let baseDirAbs = null;
+
+          if (globOpts?.status === "unsafe") {
+            if (sourceLayer !== "entrypoint") {
+              violations.push({
+                scope: "client",
+                ruleId: "CLIENT_UNSAFE_DYNAMIC_IMPORT",
+                file: `${relPath}:${ref.line}`,
+                target: `import.meta.glob(${JSON.stringify(specifier)}, ${globOpts.raw})`,
+                reason: "import.meta.glob options contain non-static base or spread options that cannot be statically verified.",
+                remediation: "Use a static string literal for `base` or keep import.meta.glob inside allowed layers.",
+              });
+            }
+            continue;
+          }
+
+          if (globOpts?.status === "static" && globOpts.base !== null) {
+            if (isTauriPackageSpecifier(globOpts.base)) {
+              if (sourceLayer !== "adapters" && sourceLayer !== "entrypoint") {
+                violations.push({
+                  scope: "client",
+                  ruleId: "CLIENT_FORBIDDEN_TAURI_IMPORT",
+                  file: `${relPath}:${ref.line}`,
+                  target: `import.meta.glob(${JSON.stringify(specifier)}, { base: ${JSON.stringify(globOpts.base)} })`,
+                  reason: `Layer '${sourceLayer}' must not glob '@tauri-apps/*' via base option.`,
+                  remediation: "Move Tauri SDK usage into src/adapters/** or composition entrypoints.",
+                });
+              }
+              continue;
+            }
+            baseDirAbs = resolveGlobBaseDir(filePath, globOpts.base, resolvedRoot);
+            const baseRel = toPosix(path.relative(resolvedRoot, baseDirAbs));
+            if (baseRel.startsWith("../")) {
+              if (sourceLayer !== "entrypoint") {
+                violations.push({
+                  scope: "client",
+                  ruleId: "CLIENT_UNSAFE_DYNAMIC_IMPORT",
+                  file: `${relPath}:${ref.line}`,
+                  target: `import.meta.glob(${JSON.stringify(specifier)}, { base: ${JSON.stringify(globOpts.base)} })`,
+                  reason: "import.meta.glob `base` resolves outside src/ root.",
+                  remediation: "Keep import.meta.glob `base` scoped within allowed src/ layers.",
+                });
+              }
+              continue;
+            }
+          }
+
+          const rawPattern = stripSpecifierQueryAndHash(specifier.replace(/^!+/, ""));
           if (isTauriPackageSpecifier(rawPattern)) {
             if (sourceLayer !== "adapters" && sourceLayer !== "entrypoint") {
               violations.push({
@@ -637,6 +760,7 @@ export function checkClientArchitecture(srcRoot) {
             filePath,
             specifier,
             resolvedRoot,
+            baseDirAbs,
           );
           if (targetPrefixRel === null) {
             if (sourceLayer !== "entrypoint") {
@@ -671,7 +795,9 @@ export function checkClientArchitecture(srcRoot) {
             relPath,
             line: ref.line,
             kind: "glob",
-            specifierDisplay: `import.meta.glob(${JSON.stringify(specifier)})`,
+            specifierDisplay: globOpts?.base
+              ? `import.meta.glob(${JSON.stringify(specifier)}, { base: ${JSON.stringify(globOpts.base)} })`
+              : `import.meta.glob(${JSON.stringify(specifier)})`,
             targetRelPath: targetPrefixRel,
             violations,
           });
@@ -725,7 +851,50 @@ export function checkClientArchitecture(srcRoot) {
       }
 
       // Dynamic / interpolated import(...) or import.meta.glob(...)
-      const { prefix, fragments, raw, line, kind } = ref;
+      const { prefix, fragments, raw, line, kind, globOptions } = ref;
+      if (kind === "glob" && globOptions?.status === "unsafe" && sourceLayer !== "entrypoint") {
+        violations.push({
+          scope: "client",
+          ruleId: "CLIENT_UNSAFE_DYNAMIC_IMPORT",
+          file: `${relPath}:${line}`,
+          target: raw,
+          reason: "import.meta.glob options contain non-static base or spread options.",
+          remediation: "Use static string literals for import.meta.glob patterns and base.",
+        });
+        continue;
+      }
+      if (kind === "glob" && globOptions?.status === "static" && globOptions.base !== null) {
+        if (isTauriPackageSpecifier(globOptions.base)) {
+          if (sourceLayer !== "adapters" && sourceLayer !== "entrypoint") {
+            violations.push({
+              scope: "client",
+              ruleId: "CLIENT_FORBIDDEN_TAURI_IMPORT",
+              file: `${relPath}:${line}`,
+              target: raw,
+              reason: `Layer '${sourceLayer}' must not glob '@tauri-apps/*' via base option.`,
+              remediation: "Move Tauri SDK usage into src/adapters/** or composition entrypoints.",
+            });
+          }
+          continue;
+        }
+        const baseDirAbs = resolveGlobBaseDir(filePath, globOptions.base, resolvedRoot);
+        const baseRel = toPosix(path.relative(resolvedRoot, baseDirAbs));
+        if (!baseRel.startsWith("../") && baseRel !== "") {
+          const prevCount = violations.length;
+          validateClientTargetLayer({
+            sourceLayer,
+            relPath,
+            line,
+            kind: "dynamic glob",
+            specifierDisplay: `${raw} (base: ${globOptions.base})`,
+            targetRelPath: baseRel,
+            violations,
+          });
+          if (violations.length > prevCount) {
+            continue;
+          }
+        }
+      }
       const joinedFragments = fragments.join("");
       const mentionsTauri =
         isTauriPackageSpecifier(prefix) ||
@@ -1011,7 +1180,7 @@ function stripRustCfgTestBlocks(code) {
 }
 
 function expandRustUseTree(tree) {
-  const cleaned = tree.replace(/\s+/g, " ").trim();
+  const cleaned = tree.replace(/\s+/g, " ").replace(/\s*::\s*/g, "::").trim();
   if (!cleaned) return [];
 
   function splitTopLevelCommas(str) {
@@ -1075,12 +1244,14 @@ function expandRustUseTree(tree) {
 
 function makeForbiddenRustLayerRule(forbiddenLayers, scopeDesc) {
   const layerGroup = forbiddenLayers.join("|");
-  const useLayerRegex = new RegExp(`^(::)?(crate::|super::)*(${layerGroup})(::|$)`);
+  const useLayerRegex = new RegExp(`^(::)?(crate::|super::|self::)*(${layerGroup})(::|$)`);
   const modLayerSet = new Set(forbiddenLayers);
-  const inlinePatterns = forbiddenLayers.flatMap((layer) => [
-    new RegExp(`\\bcrate::${layer}(?:\\b|::)`),
-    new RegExp(`(?<![A-Za-z0-9_:])${layer}::`),
-  ]);
+  const inlinePatterns = forbiddenLayers.map(
+    (layer) =>
+      new RegExp(
+        `(?<![A-Za-z0-9_:])(?:(?:crate::|self::|(?:super::)+)${layer}(?:\\b|::)|${layer}::)`,
+      ),
+  );
 
   return {
     id:
@@ -1106,7 +1277,7 @@ const BACKEND_CORE_PLATFORM_RULES = [
       p === "::tauri" ||
       p.startsWith("::tauri::") ||
       /^(:?:)?tauri_plugin_[A-Za-z0-9_]+(::|$)/.test(p),
-    inlinePatterns: [/(?<![A-Za-z0-9_])tauri::/, /\btauri_plugin_[A-Za-z0-9_]+\b/],
+    inlinePatterns: [/(?<![A-Za-z0-9_:])(?:::)?tauri::/, /\btauri_plugin_[A-Za-z0-9_]+\b/],
     reason:
       "Backend core layers (domain/providers/application) must not depend on Tauri runtime or plugins.",
     remediation:
@@ -1117,9 +1288,9 @@ const BACKEND_CORE_PLATFORM_RULES = [
     label: "core_graphics / core_foundation / windows::",
     matchUsePath: (p) => /^(::)?(core_graphics|core_foundation|windows)(::|$)/.test(p),
     inlinePatterns: [
-      /\bcore_graphics(?:\b|::)/,
-      /\bcore_foundation(?:\b|::)/,
-      /(?<![A-Za-z0-9_])windows::/,
+      /(?<![A-Za-z0-9_:])(?:::)?core_graphics(?:\b|::)/,
+      /(?<![A-Za-z0-9_:])(?:::)?core_foundation(?:\b|::)/,
+      /(?<![A-Za-z0-9_:])(?:::)?windows::/,
     ],
     reason:
       "Backend core layers must remain OS-SDK agnostic (no core_graphics/core_foundation/windows).",
@@ -1129,7 +1300,7 @@ const BACKEND_CORE_PLATFORM_RULES = [
     id: "BACKEND_FORBIDDEN_STD_FS",
     label: "std::fs",
     matchUsePath: (p) => /^(::)?std::fs(::|$)/.test(p),
-    inlinePatterns: [/(?<![A-Za-z0-9_])std::fs(?:\b|::)/],
+    inlinePatterns: [/(?<![A-Za-z0-9_:])(?:::)?std::fs(?:\b|::)/],
     reason: "Backend core layers must not perform direct filesystem I/O via std::fs.",
     remediation: "Abstract persistence behind a providers/ trait implemented in adapters/.",
   },
@@ -1139,14 +1310,17 @@ const BACKEND_CORE_PLATFORM_RULES = [
     matchUsePath: () => false,
     inlinePatterns: [],
     globalPatterns: [
-      /#\s*!?\s*\[\s*cfg(?:_attr)?\s*\((?:[^()]*|\((?:[^()]*|\([^()]*\))*\))*\)/g,
-      /\bcfg!\s*\((?:[^()]*|\((?:[^()]*|\([^()]*\))*\))*\)/g,
+      /#\s*!?\s*\[\s*cfg(?:_attr)?\s*\((?:[^()]*|\((?:[^()]*|\((?:[^()]*|\([^()]*\))*\))*\))*\)/g,
+      /\bcfg!\s*\((?:[^()]*|\((?:[^()]*|\((?:[^()]*|\([^()]*\))*\))*\))*\)/g,
     ],
-    filterMatch: (text) => /\b(?:target_os|windows|macos)\b/.test(text),
+    filterMatch: (text) =>
+      /\b(?:target_os|target_family|windows|macos|unix|linux|android|ios|freebsd|netbsd|openbsd|dragonfly|solaris|illumos|emscripten|redox|fuchsia|vxworks)\b/.test(
+        text,
+      ),
     reason:
-      "Backend core layers (domain/providers/application) must contain zero OS conditional compilation or runtime OS branching.",
+      "Backend core layers (domain/providers/application) must contain zero OS/platform conditional compilation or runtime OS branching.",
     remediation:
-      "Move OS-specific #[cfg(target_os)] / #![cfg(...)] / #[cfg(windows)] / cfg!(...) branches into adapters/ and composition.rs.",
+      "Move OS/platform-specific #[cfg(...)] / #![cfg(...)] / cfg!(...) branches into adapters/ and composition.rs.",
   },
 ];
 
@@ -1157,15 +1331,12 @@ const BACKEND_RULES_BY_LAYER = {
       id: "BACKEND_FORBIDDEN_ADAPTERS_OR_ENTRYPOINTS",
       label: "crate::adapters / crate::entrypoints / crate::composition",
       matchUsePath: (p) =>
-        /^(::)?(crate::|super::)*(adapters|entrypoints|composition)(::|$)/.test(p),
+        /^(::)?(crate::|super::|self::)*(adapters|entrypoints|composition)(::|$)/.test(p),
       matchModName: (m) => m === "adapters" || m === "entrypoints" || m === "composition",
       inlinePatterns: [
-        /\bcrate::adapters(?:\b|::)/,
-        /\bcrate::entrypoints(?:\b|::)/,
-        /\bcrate::composition(?:\b|::)/,
-        /(?<![A-Za-z0-9_:])adapters::/,
-        /(?<![A-Za-z0-9_:])entrypoints::/,
-        /(?<![A-Za-z0-9_:])composition::/,
+        /(?<![A-Za-z0-9_:])(?:(?:crate::|self::|(?:super::)+)adapters(?:\b|::)|adapters::)/,
+        /(?<![A-Za-z0-9_:])(?:(?:crate::|self::|(?:super::)+)entrypoints(?:\b|::)|entrypoints::)/,
+        /(?<![A-Za-z0-9_:])(?:(?:crate::|self::|(?:super::)+)composition(?:\b|::)|composition::)/,
       ],
       reason: "Domain layer must never depend on adapters, entrypoints, or composition.",
       remediation: "Keep domain/ completely pure and self-contained.",
@@ -1185,15 +1356,12 @@ const BACKEND_RULES_BY_LAYER = {
       id: "BACKEND_FORBIDDEN_ADAPTERS_OR_ENTRYPOINTS",
       label: "crate::adapters / crate::entrypoints / crate::composition",
       matchUsePath: (p) =>
-        /^(::)?(crate::|super::)*(adapters|entrypoints|composition)(::|$)/.test(p),
+        /^(::)?(crate::|super::|self::)*(adapters|entrypoints|composition)(::|$)/.test(p),
       matchModName: (m) => m === "adapters" || m === "entrypoints" || m === "composition",
       inlinePatterns: [
-        /\bcrate::adapters(?:\b|::)/,
-        /\bcrate::entrypoints(?:\b|::)/,
-        /\bcrate::composition(?:\b|::)/,
-        /(?<![A-Za-z0-9_:])adapters::/,
-        /(?<![A-Za-z0-9_:])entrypoints::/,
-        /(?<![A-Za-z0-9_:])composition::/,
+        /(?<![A-Za-z0-9_:])(?:(?:crate::|self::|(?:super::)+)adapters(?:\b|::)|adapters::)/,
+        /(?<![A-Za-z0-9_:])(?:(?:crate::|self::|(?:super::)+)entrypoints(?:\b|::)|entrypoints::)/,
+        /(?<![A-Za-z0-9_:])(?:(?:crate::|self::|(?:super::)+)composition(?:\b|::)|composition::)/,
       ],
       reason:
         "Application layer must never depend on adapters, entrypoints, or composition.",
@@ -1220,6 +1388,63 @@ function lineNumberAt(text, index) {
   return line;
 }
 
+function collapseRustPathWhitespaceWithLines(code) {
+  let collapsed = "";
+  const lineMap = [];
+  let line = 1;
+  let i = 0;
+  const len = code.length;
+
+  while (i < len) {
+    if (/\s/.test(code[i])) {
+      let j = i;
+      let startLine = line;
+      while (j < len && /\s/.test(code[j])) {
+        if (code[j] === "\n") line += 1;
+        j += 1;
+      }
+      if (code[j] === ":" && code[j + 1] === ":") {
+        let k = j + 2;
+        while (k < len && /\s/.test(code[k])) {
+          if (code[k] === "\n") line += 1;
+          k += 1;
+        }
+        collapsed += "::";
+        lineMap.push(startLine, startLine);
+        i = k;
+        continue;
+      }
+      for (let m = i; m < j; m += 1) {
+        collapsed += code[m];
+        lineMap.push(startLine);
+        if (code[m] === "\n") startLine += 1;
+      }
+      i = j;
+      continue;
+    }
+
+    if (code[i] === ":" && code[i + 1] === ":") {
+      const colonLine = line;
+      let k = i + 2;
+      while (k < len && /\s/.test(code[k])) {
+        if (code[k] === "\n") line += 1;
+        k += 1;
+      }
+      collapsed += "::";
+      lineMap.push(colonLine, colonLine);
+      i = k;
+      continue;
+    }
+
+    collapsed += code[i];
+    lineMap.push(line);
+    if (code[i] === "\n") line += 1;
+    i += 1;
+  }
+
+  return { collapsed, lineMap };
+}
+
 function inspectRustFile(source, layer, relPath) {
   const withoutCommentsAndStrings = stripRustCommentsAndStrings(source);
   const prodCode = stripRustCfgTestBlocks(withoutCommentsAndStrings);
@@ -1244,21 +1469,22 @@ function inspectRustFile(source, layer, relPath) {
     });
   }
 
-  // 1. Check `use ...;` and `pub use ...;` statements (exact keyword line number),
-  //    and mask matched `use ...;` spans from `nonUseCode` so Step 4 doesn't duplicate them.
+  // 1. Check `use ...;` and `pub use ...;` statements (exact `use` keyword line number),
+  //    and mask matched statements from `nonUseCode` so Step 4 doesn't duplicate them.
   const nonUseChars = prodCode.split("");
   const useRegex = /(?:^|[;\s{}])(?:pub(?:\s*\([^)]*\))?\s+)?use\s+([\s\S]*?);/g;
   let useMatch;
   while ((useMatch = useRegex.exec(prodCode)) !== null) {
-    const kwOffset = useMatch[0].search(/(?:pub\b|use\b)/);
-    const startOffset = useMatch.index + Math.max(0, kwOffset);
+    const maskStartOffset = useMatch[0].search(/(?:pub\b|use\b)/);
+    const useKwOffset = useMatch[0].search(/\buse\b/);
+    const maskStart = useMatch.index + Math.max(0, maskStartOffset);
     const endOffset = useMatch.index + useMatch[0].length;
-    for (let k = startOffset; k < endOffset; k += 1) {
+    for (let k = maskStart; k < endOffset; k += 1) {
       if (nonUseChars[k] !== "\n") {
         nonUseChars[k] = " ";
       }
     }
-    const line = lineNumberAt(prodCode, startOffset);
+    const line = lineNumberAt(prodCode, useMatch.index + Math.max(0, useKwOffset));
     const paths = expandRustUseTree(useMatch[1]);
     for (const p of paths) {
       for (const rule of rules) {
@@ -1270,12 +1496,12 @@ function inspectRustFile(source, layer, relPath) {
   }
   const nonUseCode = nonUseChars.join("");
 
-  // 2. Check `mod <ident>;` / `mod <ident> {` declarations (exact keyword line number)
+  // 2. Check `mod <ident>;` / `mod <ident> {` declarations (exact `mod` keyword line number)
   const modRegex = /(?:^|[;\s{}])(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*(?:;|\{)/g;
   let modMatch;
   while ((modMatch = modRegex.exec(prodCode)) !== null) {
-    const kwOffset = modMatch[0].search(/(?:pub\b|mod\b)/);
-    const line = lineNumberAt(prodCode, modMatch.index + Math.max(0, kwOffset));
+    const modKwOffset = modMatch[0].search(/\bmod\b/);
+    const line = lineNumberAt(prodCode, modMatch.index + Math.max(0, modKwOffset));
     const modName = modMatch[1];
     for (const rule of rules) {
       if (rule.matchModName && rule.matchModName(modName)) {
@@ -1297,17 +1523,15 @@ function inspectRustFile(source, layer, relPath) {
     }
   }
 
-  // 4. Check inline qualified path references line-by-line (outside `use` statements)
-  const lines = nonUseCode.split("\n");
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const lineText = lines[idx];
-    const lineNum = idx + 1;
-    for (const rule of rules) {
-      for (const pattern of rule.inlinePatterns) {
-        const m = pattern.exec(lineText);
-        if (m) {
-          addViolation(rule, lineNum, m[0]);
-        }
+  // 4. Check inline / statement-level qualified path references with normalized `::` spacing
+  const { collapsed: normalizedNonUse, lineMap } = collapseRustPathWhitespaceWithLines(nonUseCode);
+  for (const rule of rules) {
+    for (const pattern of rule.inlinePatterns) {
+      const globalPattern = new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`);
+      let m;
+      while ((m = globalPattern.exec(normalizedNonUse)) !== null) {
+        const lineNum = lineMap[m.index] ?? 1;
+        addViolation(rule, lineNum, m[0]);
       }
     }
   }

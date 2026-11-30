@@ -34,7 +34,7 @@ const LAYER_PATTERNS = {
     message: "Layer boundary violation: cannot import from presentation.",
   },
   entrypoints: {
-    regex: "^(?:\\.{1,2}/|@/|/src/)+(?:main(?:\\.[cm]?[jt]sx?)?|settings(?:/main)?(?:\\.[cm]?[jt]sx?)?)$",
+    regex: "^(?:\\.{1,2}/|@/|/src/)+(?:main(?:\\.[cm]?[jt]sx?)?|settings(?:/main)?(?:\\.[cm]?[jt]sx?)?)(?:[?#].*)?$",
     message: "Business layers must not reverse-import composition entrypoints.",
   },
 };
@@ -68,8 +68,35 @@ function classifyLayer(relPosix) {
   return Object.hasOwn(ALLOWED_LAYER_TARGETS, seg) ? seg : "other";
 }
 
-function resolveRelFromSrc(fileAbs, specifier) {
-  const clean = specifier.replace(/^!+/, "");
+function stripQueryAndHash(specifier) {
+  const idx = specifier.search(/[?#]/);
+  return idx === -1 ? specifier : specifier.slice(0, idx);
+}
+
+function resolveGlobBaseDir(fileAbs, baseStr) {
+  const cleanBase = stripQueryAndHash(baseStr);
+  if (
+    cleanBase.startsWith("./") ||
+    cleanBase.startsWith("../") ||
+    cleanBase === "." ||
+    cleanBase === ".."
+  ) {
+    return path.resolve(path.dirname(fileAbs), cleanBase);
+  }
+  if (cleanBase.startsWith("@/")) {
+    return path.resolve(SRC_ROOT, cleanBase.slice(2));
+  }
+  if (cleanBase.startsWith("/src/")) {
+    return path.resolve(SRC_ROOT, cleanBase.slice("/src/".length));
+  }
+  if (cleanBase === "/src") {
+    return SRC_ROOT;
+  }
+  return path.resolve(path.dirname(fileAbs), cleanBase);
+}
+
+function resolveRelFromSrc(fileAbs, specifier, baseDirAbs = null) {
+  const clean = stripQueryAndHash(specifier.replace(/^!+/, ""));
   const wildcardIdx = clean.search(/[*?[{]/);
   const staticPart = wildcardIdx === -1 ? clean : clean.slice(0, wildcardIdx);
 
@@ -80,19 +107,55 @@ function resolveRelFromSrc(fileAbs, specifier) {
     staticPart === "." ||
     staticPart === ".."
   ) {
-    targetAbs = path.resolve(path.dirname(fileAbs), staticPart);
+    targetAbs = path.resolve(baseDirAbs ?? path.dirname(fileAbs), staticPart);
   } else if (staticPart.startsWith("@/")) {
     targetAbs = path.resolve(SRC_ROOT, staticPart.slice(2));
   } else if (staticPart.startsWith("/src/")) {
     targetAbs = path.resolve(SRC_ROOT, staticPart.slice("/src/".length));
   } else if (staticPart === "/src") {
     targetAbs = SRC_ROOT;
+  } else if (baseDirAbs) {
+    targetAbs = path.resolve(baseDirAbs, staticPart || ".");
   } else {
     return { rel: null, hasWildcard: wildcardIdx !== -1 };
   }
 
   const rel = toPosix(path.relative(SRC_ROOT, targetAbs));
   return { rel: rel.startsWith("../") ? null : rel, hasWildcard: wildcardIdx !== -1 };
+}
+
+function inspectGlobOptions(optionsNode) {
+  if (!optionsNode) return { status: "none", base: null };
+  if (optionsNode.type !== "ObjectExpression") {
+    return { status: "unsafe", base: null };
+  }
+  for (const prop of optionsNode.properties) {
+    if (prop.type === "SpreadElement") {
+      return { status: "unsafe", base: null };
+    }
+    const keyName =
+      prop.key?.type === "Identifier"
+        ? prop.key.name
+        : prop.key?.type === "Literal"
+          ? String(prop.key.value)
+          : null;
+    if (keyName === "base") {
+      if (prop.shorthand) return { status: "unsafe", base: null };
+      if (prop.value?.type === "Literal" && typeof prop.value.value === "string") {
+        return { status: "static", base: prop.value.value };
+      }
+      if (
+        prop.value?.type === "TemplateLiteral" &&
+        prop.value.expressions.length === 0
+      ) {
+        const text =
+          prop.value.quasis[0]?.value.cooked ?? prop.value.quasis[0]?.value.raw ?? "";
+        return { status: "static", base: text };
+      }
+      return { status: "unsafe", base: null };
+    }
+  }
+  return { status: "none", base: null };
 }
 
 function extractExprFragments(node) {
@@ -146,8 +209,8 @@ const archBoundariesPlugin = {
 
         const sourceLayer = classifyLayer(relFile);
 
-        function checkSpecifier(node, specifier, kind) {
-          const clean = specifier.replace(/^!+/, "");
+        function checkSpecifier(node, specifier, kind, baseDirAbs = null) {
+          const clean = stripQueryAndHash(specifier.replace(/^!+/, ""));
           if (clean === "@tauri-apps" || clean.startsWith("@tauri-apps/")) {
             if (sourceLayer !== "adapters" && sourceLayer !== "entrypoint") {
               context.report({
@@ -158,7 +221,7 @@ const archBoundariesPlugin = {
             return true;
           }
 
-          const { rel: targetRel, hasWildcard } = resolveRelFromSrc(fileAbs, specifier);
+          const { rel: targetRel, hasWildcard } = resolveRelFromSrc(fileAbs, specifier, baseDirAbs);
           if (targetRel === null) {
             if (kind === "glob" && sourceLayer !== "entrypoint") {
               context.report({
@@ -215,21 +278,21 @@ const archBoundariesPlugin = {
           return false;
         }
 
-        function checkDynamicExpr(node, expr, kind) {
+        function checkDynamicExpr(node, expr, kind, baseDirAbs = null) {
           if (!expr) return;
           if (expr.type === "ArrayExpression") {
             for (const el of expr.elements) {
-              if (el) checkDynamicExpr(el, el, kind);
+              if (el) checkDynamicExpr(el, el, kind, baseDirAbs);
             }
             return;
           }
           if (expr.type === "Literal" && typeof expr.value === "string") {
-            checkSpecifier(node, expr.value, kind);
+            checkSpecifier(node, expr.value, kind, baseDirAbs);
             return;
           }
           if (expr.type === "TemplateLiteral" && expr.expressions.length === 0) {
             const text = expr.quasis[0]?.value.cooked ?? expr.quasis[0]?.value.raw ?? "";
-            checkSpecifier(node, text, kind);
+            checkSpecifier(node, text, kind, baseDirAbs);
             return;
           }
 
@@ -250,9 +313,9 @@ const archBoundariesPlugin = {
           }
 
           if (prefix) {
-            const { rel } = resolveRelFromSrc(fileAbs, prefix);
+            const { rel } = resolveRelFromSrc(fileAbs, prefix, baseDirAbs);
             if (rel !== null && rel !== "") {
-              if (checkSpecifier(node, prefix, kind)) {
+              if (checkSpecifier(node, prefix, kind, baseDirAbs)) {
                 return;
               }
               const targetLayer = classifyLayer(rel);
@@ -309,7 +372,41 @@ const archBoundariesPlugin = {
               node.callee.object.property?.name === "meta" &&
               node.callee.property?.name === "glob"
             ) {
-              checkDynamicExpr(node, node.arguments[0], "glob");
+              const globOpts = inspectGlobOptions(node.arguments[1]);
+              if (globOpts.status === "unsafe") {
+                if (sourceLayer !== "entrypoint") {
+                  context.report({
+                    node: node.arguments[1] ?? node,
+                    message: `import.meta.glob options in layer '${sourceLayer}' contain non-static base or spread options.`,
+                  });
+                }
+                return;
+              }
+              let baseDirAbs = null;
+              if (globOpts.status === "static" && globOpts.base !== null) {
+                const cleanBase = stripQueryAndHash(globOpts.base);
+                if (cleanBase === "@tauri-apps" || cleanBase.startsWith("@tauri-apps/")) {
+                  if (sourceLayer !== "adapters" && sourceLayer !== "entrypoint") {
+                    context.report({
+                      node: node.arguments[1] ?? node,
+                      message: `Layer '${sourceLayer}' (glob) must not target '@tauri-apps/*' via base option.`,
+                    });
+                  }
+                  return;
+                }
+                baseDirAbs = resolveGlobBaseDir(fileAbs, globOpts.base);
+                const baseRel = toPosix(path.relative(SRC_ROOT, baseDirAbs));
+                if (baseRel.startsWith("../")) {
+                  if (sourceLayer !== "entrypoint") {
+                    context.report({
+                      node: node.arguments[1] ?? node,
+                      message: `import.meta.glob 'base' in layer '${sourceLayer}' resolves outside src/.`,
+                    });
+                  }
+                  return;
+                }
+              }
+              checkDynamicExpr(node, node.arguments[0], "glob", baseDirAbs);
             }
           },
         };

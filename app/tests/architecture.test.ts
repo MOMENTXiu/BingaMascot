@@ -377,6 +377,72 @@ describe("架构门禁 - 客户端四层边界与环路检查", () => {
       ),
     ).toEqual([]);
   });
+
+  it("BUG-23 Round 2: 两道门禁均拦截带 base 选项的 Vite glob 与 ?query/#hash 后缀导入", async () => {
+    const srcRoot = createFixtureTree({
+      "main.ts": `export const boot = () => {};`,
+      "adapters/ipc.ts": `export const ipc = () => {};`,
+      "abilities/helper.ts": `export const helper = () => {};`,
+      "activities/okGlob.ts": `
+        export const mods = import.meta.glob("./*.ts", { base: "../abilities", eager: true });
+      `,
+      "presentation/badGlobBase.ts": `
+        import { boot } from "../main.ts?round2";
+        import { ipc } from "../adapters/ipc.ts#frag";
+        export const a = boot;
+        export const b = ipc;
+        export const bad1 = import.meta.glob("./*.ts", { base: "../adapters", eager: true });
+        export const bad2 = (dyn: string) => import.meta.glob("./*.ts", { base: dyn });
+      `,
+    });
+
+    const result = checkClientArchitecture(srcRoot);
+    expect(result.ok).toBe(false);
+    expect(result.violations.some((v) => v.file.startsWith("activities/okGlob.ts:"))).toBe(false);
+
+    const presViolations = result.violations.filter((v) =>
+      v.file.startsWith("presentation/badGlobBase.ts:"),
+    );
+    expect(
+      presViolations.some((v) => v.ruleId === "CLIENT_FORBIDDEN_ENTRYPOINT_IMPORT"),
+    ).toBe(true);
+    expect(
+      presViolations.filter((v) => v.ruleId === "CLIENT_FORBIDDEN_LAYER_IMPORT").length,
+    ).toBe(2);
+    expect(
+      presViolations.some((v) => v.ruleId === "CLIENT_UNSAFE_DYNAMIC_IMPORT"),
+    ).toBe(true);
+
+    // ESLint parity check for `{ base: "../adapters" }`, dynamic `base`, and `?round2` query suffix
+    const eslint = new ESLint();
+    const [eslintBad] = await eslint.lintText(
+      [
+        `import { boot } from "../main.ts?round2";`,
+        `import { ipc } from "../adapters/ipc.ts?raw";`,
+        `export const bad1 = import.meta.glob("./*.ts", { base: "../adapters", eager: true });`,
+        `export const bad2 = (dyn: string) => import.meta.glob("./*.ts", { base: dyn });`,
+        `export { boot, ipc };`,
+      ].join("\n"),
+      { filePath: "src/presentation/round2Probe.ts" },
+    );
+    const badArchMsgs = eslintBad!.messages.filter(
+      (m) => m.ruleId === "arch/layer-boundaries" || m.ruleId === "no-restricted-imports",
+    );
+    expect(badArchMsgs.length).toBeGreaterThanOrEqual(4);
+    expect(badArchMsgs.some((m) => m.message.includes("entrypoint"))).toBe(true);
+    expect(badArchMsgs.some((m) => m.message.includes("adapters"))).toBe(true);
+    expect(badArchMsgs.some((m) => m.message.includes("non-static base"))).toBe(true);
+
+    const [eslintOk] = await eslint.lintText(
+      `export const okMods = import.meta.glob("./*.ts", { base: "../abilities", eager: true });\n`,
+      { filePath: "src/activities/round2OkProbe.ts" },
+    );
+    expect(
+      eslintOk!.messages.filter(
+        (m) => m.ruleId === "arch/layer-boundaries" || m.ruleId === "no-restricted-imports",
+      ),
+    ).toEqual([]);
+  });
 });
 
 describe("架构门禁 - Rust 后端四层边界检查", () => {
@@ -674,5 +740,66 @@ describe("架构门禁 - Rust 后端四层边界检查", () => {
           v.ruleId === "BACKEND_FORBIDDEN_LAYER_DEPENDENCY",
       ),
     ).toBe(true);
+  });
+
+  it("BUG-24 Round 2: 拦截 #![cfg(unix)] / target_family、语句级 super::super::adapters、带空格 :: 与多行 pub(crate) 行号", () => {
+    const tauriSrcRoot = createFixtureTree({
+      "domain/unix_inner.rs": [
+        "#![cfg(unix)]",
+        "pub(crate)",
+        "use std::{fs, io};",
+      ].join("\n"),
+      "providers/family_cfg.rs": [
+        "#[cfg(target_family = \"unix\")]",
+        "pub fn unix_only() {}",
+      ].join("\n"),
+      "application/pipelines/nested/stmt_leak.rs": [
+        "// 安全注释: super::super::adapters::ignored() 与 crate :: adapters :: ignored()",
+        "use crate :: adapters :: FsStore;",
+        "pub fn leak_in_body() {",
+        "    let _ = super::super::adapters::helper();",
+        "    let _ = crate :: entrypoints :: commands :: ping();",
+        "}",
+      ].join("\n"),
+    });
+
+    const result = checkBackendArchitecture(tauriSrcRoot);
+    expect(result.ok).toBe(false);
+
+    // #![cfg(unix)] and #[cfg(target_family = ...)]
+    expect(
+      result.violations.some(
+        (v) => v.file === "domain/unix_inner.rs:1" && v.ruleId === "BACKEND_FORBIDDEN_OS_CFG",
+      ),
+    ).toBe(true);
+    expect(
+      result.violations.some(
+        (v) => v.file === "providers/family_cfg.rs:1" && v.ruleId === "BACKEND_FORBIDDEN_OS_CFG",
+      ),
+    ).toBe(true);
+
+    // Multi-line pub(crate) on line 2 + use std::{fs, io}; on line 3 MUST report line 3
+    expect(
+      result.violations.some(
+        (v) => v.file === "domain/unix_inner.rs:3" && v.ruleId === "BACKEND_FORBIDDEN_STD_FS",
+      ),
+    ).toBe(true);
+    expect(
+      result.violations.some(
+        (v) => v.file === "domain/unix_inner.rs:2" && v.ruleId === "BACKEND_FORBIDDEN_STD_FS",
+      ),
+    ).toBe(false);
+
+    // Whitespace around :: in use & inline statements, plus super::super::adapters:: inside function body
+    // while ignoring line 1 comment
+    const appViolations = result.violations.filter((v) =>
+      v.file.startsWith("application/pipelines/nested/stmt_leak.rs:"),
+    );
+    expect(appViolations.some((v) => v.file.endsWith(":1"))).toBe(false);
+    expect(
+      appViolations.some((v) => v.file.endsWith(":2") && v.target === "use crate::adapters::FsStore"),
+    ).toBe(true);
+    expect(appViolations.some((v) => v.file.endsWith(":4"))).toBe(true);
+    expect(appViolations.some((v) => v.file.endsWith(":5"))).toBe(true);
   });
 });
