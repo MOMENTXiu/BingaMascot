@@ -389,6 +389,79 @@ function validateAssetJsonStructure(field, relPath, parsed, errors) {
         }
       });
     }
+    if (parsed.signalMap !== undefined) {
+      if (!Array.isArray(parsed.signalMap)) {
+        errors.push(`rig (${relPath}) signalMap must be an array`);
+      } else {
+        parsed.signalMap.forEach((rule, idx) => {
+          if (
+            !isPlainObject(rule) ||
+            typeof rule.signal !== "string" ||
+            rule.signal.trim().length === 0 ||
+            typeof rule.param !== "string" ||
+            rule.param.trim().length === 0 ||
+            typeof rule.scale !== "number" ||
+            !Number.isFinite(rule.scale)
+          ) {
+            errors.push(`rig (${relPath}) signalMap[${idx}] must be an object with signal, param, and finite scale`);
+          }
+        });
+      }
+    }
+    if (parsed.boneBindings !== undefined) {
+      if (!isPlainObject(parsed.boneBindings)) {
+        errors.push(`rig (${relPath}) boneBindings must be an object`);
+      } else {
+        for (const [boneName, bindings] of Object.entries(parsed.boneBindings)) {
+          if (!Array.isArray(bindings)) {
+            errors.push(`rig (${relPath}) boneBindings["${boneName}"] must be an array`);
+            continue;
+          }
+          bindings.forEach((b, idx) => {
+            if (
+              !isPlainObject(b) ||
+              typeof b.param !== "string" ||
+              b.param.trim().length === 0 ||
+              typeof b.axis !== "string" ||
+              b.axis.trim().length === 0 ||
+              typeof b.scale !== "number" ||
+              !Number.isFinite(b.scale)
+            ) {
+              errors.push(
+                `rig (${relPath}) boneBindings["${boneName}"][${idx}] must be an object with param, axis, and finite scale`,
+              );
+            }
+          });
+        }
+      }
+    }
+    if (parsed.physicsChains !== undefined) {
+      if (!Array.isArray(parsed.physicsChains)) {
+        errors.push(`rig (${relPath}) physicsChains must be an array`);
+      } else {
+        parsed.physicsChains.forEach((chain, idx) => {
+          if (
+            !isPlainObject(chain) ||
+            typeof chain.id !== "string" ||
+            chain.id.trim().length === 0 ||
+            typeof chain.param !== "string" ||
+            chain.param.trim().length === 0 ||
+            typeof chain.omega !== "number" ||
+            !Number.isFinite(chain.omega) ||
+            typeof chain.zeta !== "number" ||
+            !Number.isFinite(chain.zeta) ||
+            typeof chain.clampAmp !== "number" ||
+            !Number.isFinite(chain.clampAmp) ||
+            !Array.isArray(chain.inputs) ||
+            chain.inputs.some((inp) => !isPlainObject(inp))
+          ) {
+            errors.push(
+              `rig (${relPath}) physicsChains[${idx}] must have id, param, finite omega/zeta/clampAmp, and inputs objects`,
+            );
+          }
+        });
+      }
+    }
   } else if (field === "assets.atlas") {
     if (!isPlainObject(parsed.frames)) {
       errors.push(`atlas (${relPath}) must contain a frames object`);
