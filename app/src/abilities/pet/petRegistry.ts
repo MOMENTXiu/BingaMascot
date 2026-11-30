@@ -1,9 +1,13 @@
 import type { PetManifestV1, PetPackSummary, ReapetBundleV1 } from "../../types/petManifest";
-import { isBuiltinPetId } from "../../types/petManifest";
+import { isBuiltinPetId, isProceduralCatAssets } from "../../types/petManifest";
 import { MeshRigActor, type AssetResolver } from "./meshRigActor";
 import type { PetActor } from "./petActor";
 import { bundleToObjectUrls, validateReapetBundle } from "./petPackCodec";
-import { HUANGZONGZI_PALETTE, ProceduralCatActor } from "./proceduralCatActor";
+import {
+  HUANGZONGZI_PALETTE,
+  ProceduralCatActor,
+  type ExtendedCatPalette,
+} from "./proceduralCatActor";
 
 /** 内置兜底清单（在测试或静态 manifest 加载完成前提供立即可用的角色定义） */
 export const DEFAULT_BUILTIN_MANIFESTS: Record<string, PetManifestV1> = {
@@ -233,20 +237,59 @@ interface RegisteredPackEntry {
   resolveUrl: AssetResolver;
   revoke?: () => void;
   bundleLoader?: () => Promise<ReapetBundleV1>;
+  initialPalette?: ExtendedCatPalette;
 }
+
+const MAX_CACHED_MESH_ACTORS = 3;
 
 /**
  * 宠物包注册表：
  * 管理内置宠物（`/assets/pets/{id}/pet.manifest.json`）与用户导入的 `.reapet` 宠物包，
- * 负责实例化 `PetActor` 并在卸载/删除时正确释放 Blob ObjectURL。
+ * 负责实例化 `PetActor`、防并发乱序恢复、有界 LRU 显存回收，并在卸载/删除时释放 Blob ObjectURL。
  */
 export class PetRegistry {
   private packs = new Map<string, RegisteredPackEntry>();
   private actors = new Map<string, PetActor>();
+  private pinnedActorIds = new Set<string>(["bingo"]);
+  private meshActorLru: string[] = [];
+  private packGenerations = new Map<string, number>();
   private builtinsLoaded = false;
+  private disposed = false;
 
   constructor(private readonly basePetsUrl = "/assets/pets") {
     this.seedBuiltinDefaults();
+  }
+
+  private bumpGeneration(id: string): number {
+    const next = (this.packGenerations.get(id) ?? 0) + 1;
+    this.packGenerations.set(id, next);
+    return next;
+  }
+
+  private touchActorLru(id: string): void {
+    this.meshActorLru = this.meshActorLru.filter((x) => x !== id);
+    this.meshActorLru.push(id);
+  }
+
+  /** 释放最久未使用的非保护 MeshRigActor（释放其 WebGL 上下文），保留其清单条目以便再次切回时重建 */
+  evictInactiveMeshActors(keepIds: ReadonlySet<string> = new Set()): void {
+    if (this.disposed) return;
+    let activeMeshCount = 0;
+    for (const actor of this.actors.values()) {
+      if (actor.manifest.rendererKind === "mesh-rig") activeMeshCount += 1;
+    }
+    if (activeMeshCount <= MAX_CACHED_MESH_ACTORS) return;
+
+    for (const candidateId of [...this.meshActorLru]) {
+      if (activeMeshCount <= MAX_CACHED_MESH_ACTORS) break;
+      if (this.pinnedActorIds.has(candidateId) || keepIds.has(candidateId)) continue;
+      const actor = this.actors.get(candidateId);
+      if (!actor || actor.manifest.rendererKind !== "mesh-rig") continue;
+      actor.dispose();
+      this.actors.delete(candidateId);
+      this.meshActorLru = this.meshActorLru.filter((x) => x !== candidateId);
+      activeMeshCount -= 1;
+    }
   }
 
   private seedBuiltinDefaults(): void {
@@ -282,7 +325,7 @@ export class PetRegistry {
 
   /** 从 `/assets/pets/index.json` 与各自 `pet.manifest.json` 加载内置宠物清单 */
   async loadBuiltins(): Promise<void> {
-    if (this.builtinsLoaded) return;
+    if (this.disposed || this.builtinsLoaded) return;
     if (typeof fetch !== "function") {
       this.builtinsLoaded = true;
       return;
@@ -291,6 +334,7 @@ export class PetRegistry {
     let ids: string[] = ["bingo", "pig", "black", "siamese"];
     try {
       const idxRes = await fetch(`${this.basePetsUrl}/index.json`);
+      if (this.disposed) return;
       if (idxRes.ok) {
         const parsed = (await idxRes.json()) as unknown;
         if (Array.isArray(parsed) && parsed.every((x) => typeof x === "string")) {
@@ -305,9 +349,9 @@ export class PetRegistry {
       ids.map(async (id) => {
         try {
           const res = await fetch(`${this.basePetsUrl}/${id}/pet.manifest.json`);
-          if (!res.ok) return;
+          if (this.disposed || !res.ok) return;
           const manifest = (await res.json()) as PetManifestV1;
-          if (!manifest || manifest.schemaVersion !== 1 || manifest.id !== id) return;
+          if (this.disposed || !manifest || manifest.schemaVersion !== 1 || manifest.id !== id) return;
           const prevEntry = this.packs.get(id);
           const preserveExternalActor = id === "bingo" && this.actors.has(id);
           if (!preserveExternalActor) {
@@ -339,21 +383,50 @@ export class PetRegistry {
       }),
     );
 
-    this.builtinsLoaded = true;
+    if (!this.disposed) {
+      this.builtinsLoaded = true;
+    }
   }
 
   registerBundle(bundle: ReapetBundleV1): PetPackSummary {
+    if (this.disposed) {
+      throw new Error("PetRegistry 已销毁，拒绝注册宠物包");
+    }
     const check = validateReapetBundle(bundle);
     if (!check.ok) {
       throw new Error(check.error);
     }
     const { manifest } = check;
+    this.bumpGeneration(manifest.id);
     const prev = this.packs.get(manifest.id);
     if (prev?.revoke) prev.revoke();
     const prevActor = this.actors.get(manifest.id);
     if (prevActor) {
       prevActor.dispose();
       this.actors.delete(manifest.id);
+    }
+
+    let initialPalette: ExtendedCatPalette | undefined;
+    if (manifest.rendererKind === "procedural-cat" && isProceduralCatAssets(manifest.assets)) {
+      const bytes = check.decodedFiles.get(manifest.assets.palette);
+      if (bytes) {
+        try {
+          const parsed = JSON.parse(new TextDecoder("utf-8").decode(bytes)) as Partial<ExtendedCatPalette>;
+          if (parsed && typeof parsed.fur === "string" && typeof parsed.edge === "string") {
+            initialPalette = {
+              fur: parsed.fur,
+              edge: parsed.edge,
+              iris: typeof parsed.iris === "string" ? parsed.iris : "#4ba3c3",
+              whisker: typeof parsed.whisker === "string" ? parsed.whisker : "#fffdf7",
+              ...(typeof parsed.point === "string" ? { point: parsed.point } : {}),
+              ...(typeof parsed.tabby === "boolean" ? { tabby: parsed.tabby } : {}),
+              ...(typeof parsed.stripe === "string" ? { stripe: parsed.stripe } : {}),
+            };
+          }
+        } catch {
+          // ignore
+        }
+      }
     }
 
     const urlSet = bundleToObjectUrls(bundle);
@@ -371,6 +444,7 @@ export class PetRegistry {
       summary,
       resolveUrl: urlSet.resolveUrl,
       revoke: urlSet.revoke,
+      ...(initialPalette ? { initialPalette } : {}),
     });
     return summary;
   }
@@ -379,11 +453,13 @@ export class PetRegistry {
     summary: PetPackSummary,
     bundleLoader?: () => Promise<ReapetBundleV1>,
   ): void {
+    if (this.disposed) return;
     const id = summary.id;
     const existing = this.packs.get(id);
     if (existing && existing.summary.builtin && summary.builtin) {
       return;
     }
+    this.bumpGeneration(id);
     if (existing?.revoke) existing.revoke();
     const prevActor = this.actors.get(id);
     if (prevActor) {
@@ -399,11 +475,13 @@ export class PetRegistry {
 
   unregister(id: string): void {
     if (isBuiltinPetId(id)) return;
+    this.bumpGeneration(id);
     const actor = this.actors.get(id);
     if (actor) {
       actor.dispose();
       this.actors.delete(id);
     }
+    this.meshActorLru = this.meshActorLru.filter((x) => x !== id);
     const entry = this.packs.get(id);
     if (entry?.revoke) entry.revoke();
     this.packs.delete(id);
@@ -435,6 +513,8 @@ export class PetRegistry {
 
   /** 将已激活的外部 actor 实例注入注册表（供测试或 BingoController 兼容桥接使用） */
   setActor(id: string, actor: PetActor): void {
+    if (this.disposed) return;
+    this.pinnedActorIds.add(id);
     const prev = this.actors.get(id);
     if (prev && prev !== actor) prev.dispose();
     this.actors.set(id, actor);
@@ -443,26 +523,28 @@ export class PetRegistry {
   /** 获取或按需创建某宠物 ID 对应的 `PetActor` 实例 */
   getOrCreateActor(id: string): PetActor {
     const existing = this.actors.get(id);
-    if (existing) return existing;
+    if (existing) {
+      if (existing.manifest.rendererKind === "mesh-rig") this.touchActorLru(id);
+      return existing;
+    }
 
     if (id === "huangzongzi") {
       const cat = new ProceduralCatActor({
         manifest: LEGACY_HUANGZONGZI_MANIFEST,
         initialPalette: HUANGZONGZI_PALETTE,
       });
-      this.actors.set(id, cat);
+      if (!this.disposed) this.actors.set(id, cat);
       return cat;
     }
 
     const entry = this.packs.get(id);
     if (!entry) {
-      // 未知自定义 ID 尚未加载时安全回退到内置 Bingo 或默认条目
       if (id !== "bingo" && this.packs.has("bingo")) {
         return this.getOrCreateActor("bingo");
       }
       const fallback = DEFAULT_BUILTIN_MANIFESTS.bingo!;
       const actor = new MeshRigActor({ manifest: fallback });
-      this.actors.set(id, actor);
+      if (!this.disposed) this.actors.set(id, actor);
       return actor;
     }
 
@@ -471,8 +553,9 @@ export class PetRegistry {
       const cat = new ProceduralCatActor({
         manifest: summary.manifest,
         resolveAssetUrl: entry.resolveUrl,
+        ...(entry.initialPalette ? { initialPalette: entry.initialPalette } : {}),
       });
-      this.actors.set(id, cat);
+      if (!this.disposed) this.actors.set(id, cat);
       return cat;
     }
 
@@ -480,27 +563,60 @@ export class PetRegistry {
       manifest: summary.manifest,
       resolveAssetUrl: entry.resolveUrl,
     });
-    this.actors.set(id, mesh);
+    if (!this.disposed) {
+      this.actors.set(id, mesh);
+      this.touchActorLru(id);
+      this.evictInactiveMeshActors(new Set([id]));
+    }
     return mesh;
   }
 
-  /** 若该包是通过摘要延迟注册的，加载其完整 `.reapet` 资源并初始化 Actor */
+  /** 若该包是通过摘要延迟注册的，加载其完整 `.reapet` 资源并初始化 Actor（带并发删除与销毁竞态保护） */
   async ensureActorInitialized(id: string): Promise<PetActor> {
+    if (this.disposed) {
+      throw new Error("PetRegistry 已销毁");
+    }
+    const genAtStart = this.packGenerations.get(id) ?? 0;
     const entry = this.packs.get(id);
     if (entry && entry.bundleLoader && !entry.revoke) {
       const bundle = await entry.bundleLoader();
+      // 若等待期间包被删除/替换或注册表已销毁，绝不恢复已删条目或泄漏 Blob URL
+      if (
+        this.disposed ||
+        !this.packs.has(id) ||
+        (this.packGenerations.get(id) ?? 0) !== genAtStart
+      ) {
+        throw new Error(`宠物包 '${id}' 在加载完成前已被移除或失效`);
+      }
       this.registerBundle(bundle);
     }
+
+    if (this.disposed) {
+      throw new Error("PetRegistry 已销毁");
+    }
+
     const actor = this.getOrCreateActor(id);
+    const genAfterBundle = this.packGenerations.get(id) ?? 0;
     await actor.init();
+
+    if (this.disposed || (this.packGenerations.get(id) ?? 0) !== genAfterBundle) {
+      actor.dispose();
+      throw new Error(`宠物包 '${id}' 初始化期间已被移除或失效`);
+    }
     return actor;
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const id of this.packs.keys()) {
+      this.bumpGeneration(id);
+    }
     for (const actor of this.actors.values()) {
       actor.dispose();
     }
     this.actors.clear();
+    this.meshActorLru = [];
     for (const entry of this.packs.values()) {
       if (entry.revoke) entry.revoke();
     }

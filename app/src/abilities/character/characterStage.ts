@@ -1,7 +1,7 @@
 // 角色舞台编排:拥有清晰实例作用域与 dispose() 的有状态 Ability
 // 基于 PetRegistry、PetActor、SignalNormalizer 与 HandoverDirector 统一编排任意角色（Bingo / 粉色小猪 / 黑猫 / 暹罗猫 / 自定义 .reapet 包）。
 
-import type { PetPackSummary, ReapetBundleV1 } from "../../types/petManifest";
+import { isBuiltinPetId, type PetPackSummary, type ReapetBundleV1 } from "../../types/petManifest";
 import type { Breed, EllipseRegion } from "../../types/protocol";
 import { BingoController } from "../bingo/controller";
 import { HandoverDirector } from "../pet/handoverDirector";
@@ -32,6 +32,9 @@ export class CharacterStage implements CharacterRenderLayer {
   private reducedMotion = false;
   private animationEnabled = true;
   private debugWireframe = false;
+  private lastFlashAt = 0;
+  private typingPulseBoost = 0;
+  private lastLoadError: Error | null = null;
   private disposed = false;
 
   constructor(bingo?: BingoController, registry?: PetRegistry) {
@@ -57,16 +60,51 @@ export class CharacterStage implements CharacterRenderLayer {
     return this.disposed;
   }
 
+  getLastLoadError(): Error | null {
+    return this.lastLoadError;
+  }
+
+  private async initializeWithSafeFallback(breed: Breed): Promise<void> {
+    if (this.disposed) return;
+    try {
+      await this.registry.ensureActorInitialized(breed);
+      if (!this.disposed && this.activeBreed === breed) {
+        this.lastLoadError = null;
+      }
+    } catch (err) {
+      if (this.disposed) return;
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.lastLoadError = error;
+      if (breed !== "bingo") {
+        console.warn(`Failed to initialize pet actor '${breed}', falling back to 'bingo':`, error);
+        if (!isBuiltinPetId(breed)) {
+          this.registry.unregister(breed);
+        }
+        if (this.activeBreed === breed) {
+          this.activeBreed = "bingo";
+          this.handover.stop();
+          await this.registry.ensureActorInitialized("bingo").catch((fallbackErr) => {
+            console.warn("Fallback 'bingo' initialization failed:", fallbackErr);
+          });
+        }
+      } else {
+        console.warn("Failed to initialize default pet actor 'bingo':", error);
+      }
+    }
+  }
+
   async init(basePath?: string): Promise<void> {
     if (this.disposed) return;
     if (basePath) {
-      await this.bingo.init(basePath);
+      await this.bingo.init(basePath).catch((err) => {
+        console.warn("Bingo basePath init error:", err);
+      });
     }
     await this.registry.loadBuiltins();
     if (this.disposed) return;
     // 确保默认 BingoController 在 loadBuiltins 更新清单后仍保持注册（避免丢弃测试中注入的 mockRenderer）
     this.registry.setActor("bingo", this.bingo.meshActor);
-    await this.registry.ensureActorInitialized(this.activeBreed);
+    await this.initializeWithSafeFallback(this.activeBreed);
   }
 
   /** 将后端宠物包列表同步至本地注册表（惰性按需读取 .reapet 资源） */
@@ -92,7 +130,7 @@ export class CharacterStage implements CharacterRenderLayer {
     if (!this.registry.has(this.activeBreed)) {
       this.selectBreed("bingo", false);
     } else {
-      await this.registry.ensureActorInitialized(this.activeBreed);
+      await this.initializeWithSafeFallback(this.activeBreed);
     }
   }
 
@@ -100,7 +138,24 @@ export class CharacterStage implements CharacterRenderLayer {
     if (this.disposed) return;
     const actor = this.activeActor();
     if (!actor) return;
-    const signals = pose ? poseToNormalizedSignals(pose) : createZeroSignals();
+
+    if (pose && !pose.sleeping && !pose.paused) {
+      let newestFlash = this.lastFlashAt;
+      for (const [, at] of pose.flashes) {
+        if (at > newestFlash) newestFlash = at;
+      }
+      if (newestFlash > this.lastFlashAt) {
+        this.lastFlashAt = newestFlash;
+        this.typingPulseBoost = 1;
+      }
+      this.typingPulseBoost = Math.max(0, this.typingPulseBoost - dt * 5.5);
+    } else {
+      this.typingPulseBoost = 0;
+    }
+
+    const signals = pose
+      ? poseToNormalizedSignals(pose, { typingPulse: this.typingPulseBoost })
+      : createZeroSignals();
     actor.update(dt, signals, pose);
   }
 
@@ -152,9 +207,8 @@ export class CharacterStage implements CharacterRenderLayer {
       nextActor.setReducedMotion?.(this.reducedMotion);
       nextActor.setAnimationEnabled?.(this.animationEnabled);
       nextActor.setDebugWireframe?.(this.debugWireframe);
-      void this.registry.ensureActorInitialized(breed).catch((err) => {
-        console.warn(`Failed to initialize pet actor '${breed}':`, err);
-      });
+      this.registry.evictInactiveMeshActors(new Set([prev, breed]));
+      void this.initializeWithSafeFallback(breed);
     }
   }
 

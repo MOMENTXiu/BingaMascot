@@ -1,5 +1,5 @@
 import type { PetCapabilities, PetManifestV1 } from "../../types/petManifest";
-import { isProceduralCatAssets } from "../../types/petManifest";
+import { isBuiltinPetId, isProceduralCatAssets } from "../../types/petManifest";
 import type { EllipseRegion } from "../../types/protocol";
 import { drawWalkingCat, type WalkCat } from "../character/cat/handover";
 import { CAT_BREEDS, type CatPalette } from "../character/cat/palette";
@@ -109,6 +109,7 @@ export class ProceduralCatActor implements PetActor {
   private readonly onDisposeCb?: () => void;
 
   private palette: ExtendedCatPalette;
+  private readonly hasInitialPalette: boolean;
   private ready = true;
   private disposed = false;
   private loadingPromise: Promise<void> | null = null;
@@ -125,34 +126,77 @@ export class ProceduralCatActor implements PetActor {
     this.resolveUrl =
       options.resolveAssetUrl ?? ((rel) => `/assets/pets/${options.manifest.id}/${rel}`);
     this.onDisposeCb = options.onDispose;
+    this.hasInitialPalette = Boolean(options.initialPalette);
     this.palette = options.initialPalette ?? fallbackPaletteForId(options.manifest.id);
   }
 
+  private applyPaletteJson(json: Partial<ExtendedCatPalette>): boolean {
+    if (!json || typeof json.fur !== "string" || typeof json.edge !== "string") {
+      return false;
+    }
+    this.palette = {
+      fur: json.fur,
+      edge: json.edge,
+      iris: typeof json.iris === "string" ? json.iris : this.palette.iris,
+      whisker: typeof json.whisker === "string" ? json.whisker : this.palette.whisker,
+      ...(typeof json.point === "string" ? { point: json.point } : {}),
+      ...(typeof json.tabby === "boolean" ? { tabby: json.tabby } : {}),
+      ...(typeof json.stripe === "string" ? { stripe: json.stripe } : {}),
+    };
+    return true;
+  }
+
   init(): Promise<void> {
-    if (this.disposed) return Promise.resolve();
+    if (this.disposed || this.hasInitialPalette) {
+      this.ready = true;
+      return Promise.resolve();
+    }
     if (this.loadingPromise) return this.loadingPromise;
     if (!isProceduralCatAssets(this.manifest.assets)) {
       return Promise.resolve();
     }
     const paletteUrl = this.resolveUrl(this.manifest.assets.palette);
+    if (paletteUrl.startsWith("data:")) {
+      try {
+        const commaIdx = paletteUrl.indexOf(",");
+        const meta = commaIdx >= 0 ? paletteUrl.slice(0, commaIdx) : "";
+        const payload = commaIdx >= 0 ? paletteUrl.slice(commaIdx + 1) : "";
+        const rawText = meta.includes(";base64")
+          ? atob(payload)
+          : decodeURIComponent(payload);
+        const json = JSON.parse(rawText) as Partial<ExtendedCatPalette>;
+        if (this.applyPaletteJson(json) || isBuiltinPetId(this.id)) {
+          this.ready = true;
+          return Promise.resolve();
+        }
+        return Promise.reject(new Error(`自定义猫角色 '${this.id}' 色板格式无效`));
+      } catch (err) {
+        if (isBuiltinPetId(this.id)) {
+          this.ready = true;
+          return Promise.resolve();
+        }
+        return Promise.reject(err);
+      }
+    }
+
     this.loadingPromise = fetch(paletteUrl)
       .then(async (res) => {
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (!isBuiltinPetId(this.id)) {
+            throw new Error(`加载自定义猫角色 '${this.id}' 色板失败 (HTTP ${res.status})`);
+          }
+          return;
+        }
         const json = (await res.json()) as Partial<ExtendedCatPalette>;
-        if (json && typeof json.fur === "string" && typeof json.edge === "string") {
-          this.palette = {
-            fur: json.fur,
-            edge: json.edge,
-            iris: typeof json.iris === "string" ? json.iris : this.palette.iris,
-            whisker: typeof json.whisker === "string" ? json.whisker : this.palette.whisker,
-            ...(typeof json.point === "string" ? { point: json.point } : {}),
-            ...(typeof json.tabby === "boolean" ? { tabby: json.tabby } : {}),
-            ...(typeof json.stripe === "string" ? { stripe: json.stripe } : {}),
-          };
+        if (!this.applyPaletteJson(json) && !isBuiltinPetId(this.id)) {
+          throw new Error(`自定义猫角色 '${this.id}' 色板缺少 fur/edge`);
         }
       })
-      .catch(() => {
-        // 保持内置回退色板
+      .catch((err) => {
+        if (!isBuiltinPetId(this.id)) {
+          throw err;
+        }
+        // 内置猫保持回退色板
       })
       .finally(() => {
         this.ready = true;
@@ -235,11 +279,12 @@ export class ProceduralCatActor implements PetActor {
   ): void {
     if (this.disposed || transform.alpha <= 0.01) return;
 
-    // 走入/退场时使用原版四足行走猫
+    // 走入/退场时使用原版四足行走猫（保留自定义色板）
     if (transform.useWalkingSprite) {
       if (pass === "front") return;
       const walkCat: WalkCat = {
         breed: this.id === "siamese" ? "siamese" : "black",
+        palette: this.palette,
         x: transform.x,
         y: transform.y,
         stand: 1,

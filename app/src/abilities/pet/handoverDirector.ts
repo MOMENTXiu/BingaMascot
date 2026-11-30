@@ -16,10 +16,12 @@ import {
   handoverHitRegions,
   type HandoverFrame,
 } from "../character/cat/handover";
+import { paletteOf, type CatPalette } from "../character/cat/palette";
 import { lerp, norm, smooth } from "../character/cat/shared";
 import type { Pose } from "../pose/pose";
 import type { PetActor, PetTransform } from "./petActor";
 import type { PetRegistry } from "./petRegistry";
+import { ProceduralCatActor } from "./proceduralCatActor";
 
 export interface GenericHandoverActorSlot {
   actor: PetActor;
@@ -63,10 +65,19 @@ function isCatDuelActor(actor: PetActor): boolean {
   return actor.manifest.handover.duelGroup === "cat";
 }
 
+function resolveActorWorldAnchor(actor: PetActor): { x: number; y: number } {
+  if (actor.manifest.rendererKind === "procedural-cat") {
+    return actor.manifest.stageAlignment.worldAnchor ?? { x: 230, y: 330 };
+  }
+  return actor.manifest.stageAlignment.worldAnchor ?? { x: 230, y: 335 };
+}
+
 /**
  * 通用交接帧计算（适用于任意两个宠物，包括 Bingo↔Pig、Pig↔Cat、Custom↔Custom 等）：
  * - 复用紧凑有力的 `approach -> shove -> burst -> pop -> settle` 时间线；
+ * - 尊重双方 `stageAlignment.worldAnchor` 锚点落座；
  * - 若来访者/原住者支持 `walkingSprite`（如小猪 5 帧侧面行走图或四足猫），在走入阶段自动触发行走精灵；
+ * - 推挤与落座阶段对 mesh-rig 保留 `split`（back/front 分层），保证前爪始终处于键盘/鼠标之上；
  * - 若来访者为 `hop-slide` 风格，使用轻盈跃入曲线；默认为 `push-squish` 推挤弹飞。
  */
 export function computeGenericPushFrame(
@@ -77,12 +88,14 @@ export function computeGenericPushFrame(
   const T = PUSH_HANDOVER_TIMELINE;
   const t = Math.max(0, Math.min(T.end, elapsedMs));
   const useHopSlide = toActor.manifest.handover.style === "hop-slide";
+  const rAnchor = resolveActorWorldAnchor(fromActor);
+  const vAnchor = resolveActorWorldAnchor(toActor);
 
   // 1. 原住者（被推出右侧）
   let resident: GenericHandoverActorSlot | null = null;
   if (t < T.popEnd) {
-    let rx = 230;
-    let ry = 335;
+    let rx = rAnchor.x;
+    let ry = rAnchor.y;
     let rScaleX = 1;
     let rScaleY = 1;
     let rTilt = 0;
@@ -101,7 +114,7 @@ export function computeGenericPushFrame(
       const su = smooth(u);
       const bout = Math.sin(u * Math.PI * 5);
       const squeeze = su * 0.8 + Math.max(0, bout) * 0.12;
-      rx = lerp(230, 268, su) + bout * 7;
+      rx = lerp(rAnchor.x, rAnchor.x + 38, su) + bout * 7;
       rScaleX = 1 - 0.26 * squeeze;
       rScaleY = 1 + 0.19 * squeeze;
       rTilt = -0.06 + 0.05 * bout;
@@ -114,14 +127,14 @@ export function computeGenericPushFrame(
       rTension = 1;
       if (b < 0.45) {
         const w = smooth(norm(b, 0, 0.45));
-        rx = lerp(268, 256, w);
+        rx = lerp(rAnchor.x + 38, rAnchor.x + 26, w);
         rScaleX = lerp(0.76, 0.84, w);
         rScaleY = lerp(1.16, 1.08, w);
         rTilt = lerp(-0.06, -0.12, w);
         rPushBack = 0.5 * w;
       } else {
         const c = smooth(norm(b, 0.45, 1));
-        rx = lerp(256, 282, c) + Math.sin(b * 46) * 2.8 * c;
+        rx = lerp(rAnchor.x + 26, rAnchor.x + 52, c) + Math.sin(b * 46) * 2.8 * c;
         rScaleX = lerp(0.84, 0.58, c);
         rScaleY = lerp(1.08, 1.32, c);
         rTilt = lerp(-0.12, 0.04, c);
@@ -131,8 +144,8 @@ export function computeGenericPushFrame(
       const popEase = 1 - Math.pow(1 - p, 2.3);
       const damped = Math.exp(-p * 3.8) * Math.sin(p * Math.PI * 3.5);
       const springP = smooth(Math.min(1, p * 3.2));
-      rx = lerp(282, 650, popEase);
-      ry = 335 - Math.sin(Math.PI * Math.min(1, p * 1.15)) * 74;
+      rx = lerp(rAnchor.x + 52, 650, popEase);
+      ry = rAnchor.y - Math.sin(Math.PI * Math.min(1, p * 1.15)) * 74;
       rTilt = lerp(0.04, 0.36, smooth(norm(p, 0, 0.5)));
       rScaleX = lerp(0.58, 1.15, springP) + 0.12 * damped;
       rScaleY = lerp(1.32, 0.85, springP) - 0.12 * damped;
@@ -173,8 +186,8 @@ export function computeGenericPushFrame(
   }
 
   // 2. 来访者（从左侧入场并夺位）
-  let vx = 230;
-  let vy = 335;
+  let vx = vAnchor.x;
+  let vy = vAnchor.y;
   let vScaleX = 1;
   let vScaleY = 1;
   let vTilt = 0;
@@ -184,72 +197,75 @@ export function computeGenericPushFrame(
   let vWalkPhase = 0;
   let vPawWeight = 0;
   let vPawTarget: { x: number; y: number } | undefined;
-  let vPassMode: "all" | "split" = "all";
+  let vPassMode: "all" | "split" =
+    toActor.manifest.rendererKind === "mesh-rig" ? "split" : "all";
 
-  const rxForPaw = resident?.transform.x ?? 260;
+  const rxForPaw = resident?.transform.x ?? rAnchor.x + 30;
+  const pawTargetY = rAnchor.y - 57;
 
   if (t < T.approachEnd) {
     const p = smooth(norm(t, 0, T.approachEnd));
-    vx = lerp(-85, 86, p);
-    vy = 335 - Math.abs(Math.sin(Math.PI * p * (useHopSlide ? 2 : 1))) * (useHopSlide ? 26 : 14);
+    vx = lerp(-85, vAnchor.x - 144, p);
+    vy = vAnchor.y - Math.abs(Math.sin(Math.PI * p * (useHopSlide ? 2 : 1))) * (useHopSlide ? 26 : 14);
     vUseWalk = Boolean(toActor.capabilities.walkingSprite || toActor.manifest.handover.duelGroup === "cat");
     vWalkPhase = t / 1000;
+    if (vUseWalk) vPassMode = "all";
     vPawWeight = !vUseWalk && toActor.capabilities.pawIK ? lerp(0, 0.85, smooth(norm(t, 220, T.approachEnd))) : 0;
-    if (vPawWeight > 0) vPawTarget = { x: lerp(vx + 65, 178, p), y: 278 };
+    if (vPawWeight > 0) vPawTarget = { x: lerp(vx + 65, 178, p), y: pawTargetY };
   } else if (t < T.shoveEnd) {
     const u = norm(t, T.approachEnd, T.shoveEnd);
     const su = smooth(u);
     const bout = Math.sin(u * Math.PI * 5);
-    vx = lerp(86, 132, su) + bout * 13;
-    vy = 335 - Math.max(0, bout) * 6;
+    vx = lerp(vAnchor.x - 144, vAnchor.x - 98, su) + bout * 13;
+    vy = vAnchor.y - Math.max(0, bout) * 6;
     vTilt = 0.08 + bout * 0.06;
     vGazeX = 0.92;
     vPawWeight = toActor.capabilities.pawIK ? 1 : 0;
-    if (vPawWeight > 0) vPawTarget = { x: rxForPaw - 54, y: 278 };
+    if (vPawWeight > 0) vPawTarget = { x: rxForPaw - 54, y: pawTargetY };
   } else if (t < T.burstEnd) {
     const b = norm(t, T.shoveEnd, T.burstEnd);
     vGazeX = 0.95;
     vPawWeight = toActor.capabilities.pawIK ? 1 : 0;
     if (b < 0.55) {
       const w = smooth(norm(b, 0, 0.55));
-      vx = lerp(132, 92, w) + Math.sin(b * 44) * 1.5 * w;
+      vx = lerp(vAnchor.x - 98, vAnchor.x - 138, w) + Math.sin(b * 44) * 1.5 * w;
       vScaleX = lerp(1, 1.12, w);
       vScaleY = lerp(1, 0.8, w);
       vTilt = lerp(0.08, -0.14, w);
-      if (vPawWeight > 0) vPawTarget = { x: lerp(214, rxForPaw - 56, w), y: 282 };
+      if (vPawWeight > 0) vPawTarget = { x: lerp(214, rxForPaw - 56, w), y: pawTargetY + 4 };
     } else {
       const c = smooth(norm(b, 0.55, 1));
-      vx = lerp(92, 188, c);
+      vx = lerp(vAnchor.x - 138, vAnchor.x - 42, c);
       vScaleX = lerp(1.12, 0.96, c);
       vScaleY = lerp(0.8, 0.98, c);
       vTilt = lerp(-0.14, 0.16, c);
-      if (vPawWeight > 0) vPawTarget = { x: Math.min(rxForPaw - 48, vx + 132), y: 274 };
+      if (vPawWeight > 0) vPawTarget = { x: Math.min(rxForPaw - 48, vx + 132), y: pawTargetY - 4 };
     }
   } else if (t < T.popEnd) {
     const p = smooth(norm(t, T.burstEnd, T.popEnd));
-    vx = lerp(188, 204, p);
-    vy = 335 - Math.sin(Math.PI * p) * 10;
+    vx = lerp(vAnchor.x - 42, vAnchor.x - 26, p);
+    vy = vAnchor.y - Math.sin(Math.PI * p) * 10;
     vTilt = lerp(0.16, 0.05, p);
     vGazeX = lerp(0.9, 0.45, p);
     vPawWeight = toActor.capabilities.pawIK ? lerp(1, 0.3, p) : 0;
-    if (vPawWeight > 0) vPawTarget = { x: vx + 128, y: lerp(274, 288, p) };
+    if (vPawWeight > 0) vPawTarget = { x: vx + 128, y: lerp(pawTargetY - 4, pawTargetY + 10, p) };
   } else if (t < T.settleEnd) {
     const p = smooth(norm(t, T.popEnd, T.settleEnd));
-    vx = lerp(204, 230, p);
-    vy = 335 - Math.sin(Math.PI * p) * 14;
+    vx = lerp(vAnchor.x - 26, vAnchor.x, p);
+    vy = vAnchor.y - Math.sin(Math.PI * p) * 14;
     vTilt = lerp(0.05, 0, p);
     vScaleY = 1 - 0.12 * Math.sin(Math.PI * norm(p, 0.45, 1));
     vScaleX = 1 / Math.sqrt(Math.max(0.7, vScaleY));
     vGazeX = lerp(0.45, 0, p);
     vPawWeight = toActor.capabilities.pawIK ? lerp(0.3, 0, smooth(norm(p, 0, 0.45))) : 0;
     if (vPawWeight > 0.01) {
-      vPawTarget = { x: lerp(vx + 120, 294, p), y: lerp(288, 305, p) };
+      vPawTarget = { x: lerp(vx + 120, vAnchor.x + 64, p), y: lerp(pawTargetY + 10, vAnchor.y - 30, p) };
     }
     if (p > 0.68) vPassMode = "split";
   } else {
     const p = smooth(norm(t, T.settleEnd, T.end));
-    vx = 230;
-    vy = 335;
+    vx = vAnchor.x;
+    vy = vAnchor.y;
     vGazeX = 0;
     vPassMode = "split";
     vWorking = p;
@@ -283,7 +299,7 @@ export function computeGenericPushFrame(
               ParamAngleX: vGazeX * 22,
               ParamEyeBallX: vGazeX,
               ParamBodyAngle: vTilt * 14,
-              ParamBodyOffsetY: (vy - 335) * 0.8,
+              ParamBodyOffsetY: (vy - vAnchor.y) * 0.8,
             },
             signalOverrides: {
               gazeX: vGazeX,
@@ -464,6 +480,16 @@ export class HandoverDirector {
     return frame;
   }
 
+  private paletteResolver(registry: PetRegistry): (breed: Breed) => CatPalette {
+    return (breed: Breed) => {
+      const actor = registry.getOrCreateActor(breed);
+      if (actor instanceof ProceduralCatActor) {
+        return actor.getPalette();
+      }
+      return paletteOf(breed);
+    };
+  }
+
   drawBack(
     ctx: CanvasRenderingContext2D,
     registry: PetRegistry,
@@ -514,7 +540,7 @@ export class HandoverDirector {
     const catFrame = this.resolveCurrentCatFrame(now, scale);
     this.lastCatFrame = catFrame;
     if (catFrame) {
-      drawHandoverBack(ctx, catFrame, pose);
+      drawHandoverBack(ctx, catFrame, pose, this.paletteResolver(registry));
       return true;
     }
 
@@ -552,7 +578,7 @@ export class HandoverDirector {
     if (this.lastCatFrame) {
       const catFrame = this.lastCatFrame;
       this.lastCatFrame = null;
-      drawHandoverFront(ctx, catFrame, pose);
+      drawHandoverFront(ctx, catFrame, pose, this.paletteResolver(registry));
       return true;
     }
 

@@ -3,6 +3,7 @@
 export const PET_ID_REGEX = /^[a-z0-9][a-z0-9_-]{1,47}$/;
 export const SAFE_RELATIVE_PATH_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/;
 
+export const MAX_RELATIVE_PATH_LENGTH = 256;
 export const MAX_BUNDLE_FILES = 64;
 export const MAX_BUNDLE_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB per file
 export const MAX_BUNDLE_TOTAL_BYTES = 25 * 1024 * 1024; // 25 MiB decoded total
@@ -20,9 +21,11 @@ export function isBuiltinPetId(id: string): id is BuiltinPetId {
   return (BUILTIN_PET_IDS as readonly string[]).includes(id);
 }
 
-/** 校验相对路径安全性（拒绝绝对路径、盘符、空字节、反斜杠、父目录穿越与非法字符） */
+/** 校验相对路径安全性（长度 <= 256，拒绝绝对路径、盘符、空字节、反斜杠、父目录穿越与非法字符） */
 export function isSafeRelativePath(rel: unknown): rel is string {
-  if (typeof rel !== "string" || rel.length === 0) return false;
+  if (typeof rel !== "string" || rel.length === 0 || rel.length > MAX_RELATIVE_PATH_LENGTH) {
+    return false;
+  }
   if (rel.startsWith("/") || rel.startsWith("\\")) return false;
   if (rel.includes("..") || rel.includes("\\") || rel.includes("\0") || rel.includes(":")) {
     return false;

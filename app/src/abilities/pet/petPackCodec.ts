@@ -14,9 +14,27 @@ export type BundleValidationResult =
   | { ok: false; error: string };
 
 const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
+// 10 MiB raw binary -> max ~13.98 MiB base64 (with whitespace slack)
+const MAX_BASE64_STRING_LENGTH = Math.ceil(MAX_BUNDLE_FILE_BYTES / 3) * 4 + 1024 * 64;
+const VALID_HANDOVER_STYLES = new Set(["cat-duel", "push-squish", "hop-slide"]);
+const VALID_MOUTH_MODES = new Set(["continuous", "discrete", "none"]);
 
 export function decodeBase64ToBytes(b64: string): Uint8Array {
+  if (b64.length > MAX_BASE64_STRING_LENGTH * 2) {
+    throw new Error("Base64 载荷过大，超过单文件体积上限");
+  }
   const cleaned = b64.replace(/\s+/g, "");
+  if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
+    throw new Error("非法的 Base64 编码内容");
+  }
+  const pad = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
+  const estimatedBytes = Math.floor((cleaned.length * 3) / 4) - pad;
+  if (estimatedBytes > MAX_BUNDLE_FILE_BYTES) {
+    throw new Error("单个文件超过 10 MiB 限制");
+  }
+
   if (typeof atob === "function") {
     const bin = atob(cleaned);
     const out = new Uint8Array(bin.length);
@@ -48,9 +66,130 @@ export function encodeBytesToBase64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
-/** 校验 `ReapetBundleV1` 格式、ID、路径安全性、必需资源与解码体积上限 */
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function parseDecodedJson(decodedFiles: Map<string, Uint8Array>, relPath: string): unknown {
+  const bytes = decodedFiles.get(relPath);
+  if (!bytes) throw new Error(`缺少文件: ${relPath}`);
+  const text = utf8Decoder.decode(bytes);
+  return JSON.parse(text) as unknown;
+}
+
+function validateManifestFields(manifest: PetManifestV1): string | null {
+  if (!isPlainRecord(manifest.stageAlignment)) {
+    return "manifest 缺少 stageAlignment";
+  }
+  const sa = manifest.stageAlignment;
+  if (
+    !isPlainRecord(sa.sourceSize) ||
+    typeof sa.sourceSize.w !== "number" ||
+    !Number.isFinite(sa.sourceSize.w) ||
+    sa.sourceSize.w <= 0 ||
+    typeof sa.sourceSize.h !== "number" ||
+    !Number.isFinite(sa.sourceSize.h) ||
+    sa.sourceSize.h <= 0
+  ) {
+    return "manifest.stageAlignment.sourceSize 无效";
+  }
+  if (
+    !isPlainRecord(sa.groundAnchor) ||
+    typeof sa.groundAnchor.x !== "number" ||
+    !Number.isFinite(sa.groundAnchor.x) ||
+    typeof sa.groundAnchor.y !== "number" ||
+    !Number.isFinite(sa.groundAnchor.y)
+  ) {
+    return "manifest.stageAlignment.groundAnchor 无效";
+  }
+
+  if (!isPlainRecord(manifest.capabilities)) {
+    return "manifest 缺少 capabilities";
+  }
+  const cap = manifest.capabilities;
+  if (!VALID_MOUTH_MODES.has(String(cap.mouthMode))) {
+    return `非法的 capabilities.mouthMode: ${String(cap.mouthMode)}`;
+  }
+  if (
+    !Array.isArray(cap.states) ||
+    !Array.isArray(cap.expressions) ||
+    !Array.isArray(cap.motions)
+  ) {
+    return "manifest.capabilities 缺少 states/expressions/motions 数组";
+  }
+
+  if (!isPlainRecord(manifest.interactions) || !Array.isArray(manifest.interactions.hitZones)) {
+    return "manifest 缺少有效的 interactions.hitZones";
+  }
+  if (
+    !isPlainRecord(manifest.handover) ||
+    !VALID_HANDOVER_STYLES.has(String(manifest.handover.style))
+  ) {
+    return "manifest 缺少有效的 handover.style";
+  }
+  return null;
+}
+
+function validateAssetJsonStructures(
+  manifest: PetManifestV1,
+  decodedFiles: Map<string, Uint8Array>,
+): string | null {
+  if (manifest.rendererKind === "mesh-rig") {
+    const a = manifest.assets as {
+      rig: string;
+      atlas: string;
+      animations: string;
+      walkingMeta?: string;
+    };
+    try {
+      const rig = parseDecodedJson(decodedFiles, a.rig);
+      if (!isPlainRecord(rig) || !Array.isArray(rig.bones) || !Array.isArray(rig.slots)) {
+        return `${a.rig} 缺少有效的 bones 或 slots 数组`;
+      }
+      const atlas = parseDecodedJson(decodedFiles, a.atlas);
+      if (!isPlainRecord(atlas) || !isPlainRecord(atlas.frames)) {
+        return `${a.atlas} 缺少有效的 frames 对象`;
+      }
+      const anims = parseDecodedJson(decodedFiles, a.animations);
+      if (
+        !isPlainRecord(anims) ||
+        !isPlainRecord(anims.states) ||
+        !isPlainRecord(anims.parameters)
+      ) {
+        return `${a.animations} 缺少有效的 states 或 parameters 对象`;
+      }
+      if (a.walkingMeta) {
+        const walk = parseDecodedJson(decodedFiles, a.walkingMeta);
+        if (!isPlainRecord(walk) || !Array.isArray(walk.frames)) {
+          return `${a.walkingMeta} 缺少有效的 frames 数组`;
+        }
+      }
+    } catch (err) {
+      return `mesh-rig 资源 JSON 解析失败: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  } else {
+    const a = manifest.assets as { palette: string };
+    try {
+      const palette = parseDecodedJson(decodedFiles, a.palette);
+      if (
+        !isPlainRecord(palette) ||
+        typeof palette.fur !== "string" ||
+        typeof palette.edge !== "string" ||
+        typeof palette.iris !== "string" ||
+        typeof palette.whisker !== "string"
+      ) {
+        return `${a.palette} 缺少必需色板字段 (fur/edge/iris/whisker)`;
+      }
+    } catch (err) {
+      return `procedural-cat 色板 JSON 解析失败: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+  return null;
+}
+
+/** 校验 `ReapetBundleV1` 格式、ID、路径安全性、必需资源、JSON 结构与解码体积上限 */
 export function validateReapetBundle(raw: unknown): BundleValidationResult {
-  if (typeof raw !== "object" || raw === null) {
+  if (!isPlainRecord(raw)) {
     return { ok: false, error: "无效的宠物包：顶层必须是 JSON 对象" };
   }
   const bundle = raw as Partial<ReapetBundleV1>;
@@ -59,7 +198,7 @@ export function validateReapetBundle(raw: unknown): BundleValidationResult {
   }
 
   const manifest = bundle.manifest;
-  if (!manifest || typeof manifest !== "object") {
+  if (!isPlainRecord(manifest)) {
     return { ok: false, error: "缺少 manifest 清单" };
   }
   if (manifest.schemaVersion !== 1) {
@@ -75,7 +214,12 @@ export function validateReapetBundle(raw: unknown): BundleValidationResult {
     return { ok: false, error: `不支持的 rendererKind: ${String(manifest.rendererKind)}` };
   }
 
-  if (!bundle.files || typeof bundle.files !== "object") {
+  const manifestFieldErr = validateManifestFields(manifest);
+  if (manifestFieldErr) {
+    return { ok: false, error: manifestFieldErr };
+  }
+
+  if (!isPlainRecord(bundle.files)) {
     return { ok: false, error: "缺少 files 资源映射" };
   }
 
@@ -83,18 +227,31 @@ export function validateReapetBundle(raw: unknown): BundleValidationResult {
   if (entries.length === 0) {
     return { ok: false, error: "宠物包不包含任何资源文件" };
   }
-  if (entries.length > MAX_BUNDLE_FILES) {
-    return { ok: false, error: `文件数量超限（最多 ${MAX_BUNDLE_FILES} 个）` };
+
+  // 计入落盘生成的 pet.manifest.json（若 files 未显式携带）与最大 64 文件上限保持一致
+  const hasExplicitManifestFile = Object.prototype.hasOwnProperty.call(
+    bundle.files,
+    "pet.manifest.json",
+  );
+  const manifestBytesLen = hasExplicitManifestFile
+    ? 0
+    : utf8Encoder.encode(JSON.stringify(manifest)).byteLength;
+  if (manifestBytesLen > MAX_BUNDLE_FILE_BYTES) {
+    return { ok: false, error: "manifest 体积超过 10 MiB 限制" };
+  }
+  const effectiveFileCount = entries.length + (hasExplicitManifestFile ? 0 : 1);
+  if (effectiveFileCount > MAX_BUNDLE_FILES) {
+    return { ok: false, error: `文件数量超限（含 pet.manifest.json 最多 ${MAX_BUNDLE_FILES} 个）` };
   }
 
   const decodedFiles = new Map<string, Uint8Array>();
-  let totalBytes = 0;
+  let totalBytes = manifestBytesLen;
 
   for (const [relPath, entry] of entries) {
     if (!isSafeRelativePath(relPath)) {
       return { ok: false, error: `检测到非法文件路径: ${relPath}` };
     }
-    if (!entry || typeof entry !== "object") {
+    if (!isPlainRecord(entry)) {
       return { ok: false, error: `文件条目无效: ${relPath}` };
     }
     if (entry.encoding !== "utf8" && entry.encoding !== "base64") {
@@ -102,6 +259,15 @@ export function validateReapetBundle(raw: unknown): BundleValidationResult {
     }
     if (typeof entry.content !== "string") {
       return { ok: false, error: `文件内容必须为字符串: ${relPath}` };
+    }
+
+    // 在真正解码/分配字节数组前预检字符串上界
+    if (entry.encoding === "utf8") {
+      if (entry.content.length > MAX_BUNDLE_FILE_BYTES) {
+        return { ok: false, error: `单个文件超过 10 MiB 限制: ${relPath}` };
+      }
+    } else if (entry.content.length > MAX_BASE64_STRING_LENGTH * 2) {
+      return { ok: false, error: `单个文件超过 10 MiB 限制: ${relPath}` };
     }
 
     let bytes: Uint8Array;
@@ -127,7 +293,6 @@ export function validateReapetBundle(raw: unknown): BundleValidationResult {
     decodedFiles.set(relPath, bytes);
   }
 
-  // 校验 manifest 引用的必需文件存在
   const requiredPaths: string[] = [];
   if (manifest.rendererKind === "mesh-rig") {
     const a = manifest.assets as {
@@ -160,6 +325,11 @@ export function validateReapetBundle(raw: unknown): BundleValidationResult {
     if (!decodedFiles.has(reqPath)) {
       return { ok: false, error: `宠物包缺少 manifest 声明的文件: ${reqPath}` };
     }
+  }
+
+  const assetJsonErr = validateAssetJsonStructures(manifest, decodedFiles);
+  if (assetJsonErr) {
+    return { ok: false, error: assetJsonErr };
   }
 
   return { ok: true, manifest, decodedFiles };

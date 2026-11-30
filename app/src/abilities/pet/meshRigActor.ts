@@ -141,11 +141,13 @@ export class MeshRigActor implements PetActor {
   private readonly onDisposeCb?: () => void;
 
   private rig: GenericRigData | null = null;
+  private animationsData: GenericAnimationsData = DEFAULT_FALLBACK_ANIMATIONS;
   private walkingMeta: WalkingMetaData | null = null;
   private walkingImages: HTMLImageElement[] = [];
   private alignment: ResolvedStageAlignment;
   private stateMachine: GenericStateMachine;
   private params: GenericParameterStore;
+  private lastSolvedParams: Record<string, number> = {};
   private physics = new GenericPhysics();
   private lastSkelPose: GenericSkeletonPose | null = null;
   private pushCache: { transform: PetTransform; skelPose: GenericSkeletonPose } | null = null;
@@ -153,6 +155,7 @@ export class MeshRigActor implements PetActor {
 
   private ready = false;
   private disposed = false;
+  private loadError: Error | null = null;
   private loadingPromise: Promise<void> | null = null;
   private reducedMotion = false;
   private animationEnabled = true;
@@ -214,6 +217,7 @@ export class MeshRigActor implements PetActor {
     this.loadingPromise = Promise.all([loadMain, loadWalk])
       .then(([[rig, atlas, animations, image], walk]) => {
         if (this.disposed) return;
+        this.loadError = null;
         this.applyAssets({
           rig,
           atlas,
@@ -223,21 +227,31 @@ export class MeshRigActor implements PetActor {
         });
       })
       .catch((err) => {
-        console.warn(`MeshRig (${this.id}) assets load error:`, err);
+        const wrapped = err instanceof Error ? err : new Error(String(err));
+        this.loadError = wrapped;
+        this.loadingPromise = null;
+        throw wrapped;
       });
 
     return this.loadingPromise;
   }
 
+  getLoadError(): Error | null {
+    return this.loadError;
+  }
+
   applyAssets(assets: MeshRigAssets): void {
     this.rig = assets.rig;
+    this.animationsData = assets.animations;
     this.walkingMeta = assets.walkingMeta ?? null;
     this.walkingImages = assets.walkingImages ?? [];
     this.alignment = resolveStageAlignment(this.manifest.stageAlignment, assets.rig);
     this.stateMachine.setAnimations(assets.animations);
     this.params.syncFromAnimations(assets.animations);
+    this.lastSolvedParams = { ...this.params.current };
     this.physics.setChains(assets.rig.physicsChains);
     this.renderer.setAtlasImage(assets.image);
+    this.loadError = null;
     this.ready = true;
   }
 
@@ -286,7 +300,10 @@ export class MeshRigActor implements PetActor {
   playMotion(motion: string): void {
     this.emit({ type: "motionStart", motion, atMs: Date.now() });
     const diff = this.stateMachine.playMotion(motion);
-    if (motion === "surprised" || motion === "bounce") {
+    const kick = this.animationsData.motions?.[motion]?.physicsKick;
+    if (kick) {
+      this.physics.impulse(kick.sway ?? 0, kick.squash ?? 0);
+    } else if (motion === "surprised" || motion === "bounce") {
       this.physics.impulse(110, 0.45);
     } else if (motion === "wave") {
       this.physics.impulse(45, 0.15);
@@ -325,7 +342,7 @@ export class MeshRigActor implements PetActor {
   }
 
   getParameters(): Readonly<Record<string, number>> {
-    return this.params.current;
+    return this.lastSolvedParams;
   }
 
   setLipSync(openness: number, smile?: number): void {
@@ -511,11 +528,11 @@ export class MeshRigActor implements PetActor {
     const s = this.stateMachine.getState();
     if (s !== "idle" && s !== "sleep" && s !== "sleeping") return true;
     for (const ch of this.rig?.physicsChains ?? []) {
-      const val = this.params.current[ch.param] ?? 0;
+      const val = this.lastSolvedParams[ch.param] ?? this.params.current[ch.param] ?? 0;
       if (Math.abs(val) > 0.4) return true;
     }
-    if (Math.abs(this.params.current.CreamSwayR ?? 0) > 0.4) return true;
-    if (Math.abs(this.params.current.BodySquash ?? 0) > 0.02) return true;
+    if (Math.abs(this.lastSolvedParams.CreamSwayR ?? 0) > 0.4) return true;
+    if (Math.abs(this.lastSolvedParams.BodySquash ?? 0) > 0.02) return true;
     return false;
   }
 
@@ -683,8 +700,9 @@ export class MeshRigActor implements PetActor {
 
     if (!this.animationEnabled) {
       this.params.resetToDefaults();
+      this.lastSolvedParams = { ...this.params.current };
       if (this.rig) {
-        this.lastSkelPose = evaluateGenericSkeletonAndMeshes(this.rig, this.params.current, {
+        this.lastSkelPose = evaluateGenericSkeletonAndMeshes(this.rig, this.lastSolvedParams, {
           align: this.alignment,
           state: this.stateMachine.getState(),
           time: this.stateMachine.getTotalTime(),
@@ -718,6 +736,7 @@ export class MeshRigActor implements PetActor {
     const responsiveness = this.isDragging ? 22 : 14;
     this.params.smoothTowards(targets, dt, responsiveness);
 
+    // 物理偏移仅写入当帧求解快照 `solved`（不污染基础 ParameterStore.current，避免跨帧物理积分反馈）
     const solved: Record<string, number> = { ...this.params.current };
     const ranges: Record<string, { min: number; max: number }> = {};
     for (const k of this.params.getParameterNames()) {
@@ -725,17 +744,7 @@ export class MeshRigActor implements PetActor {
       if (r) ranges[k] = r;
     }
     this.physics.step(solved, dt, this.reducedMotion, ranges);
-
-    for (const ch of this.rig?.physicsChains ?? []) {
-      if (ch.param in solved) {
-        this.params.current[ch.param] = solved[ch.param]!;
-      }
-    }
-    if (!this.rig?.physicsChains) {
-      for (const k of ["CreamSwayL", "CreamSwayC", "CreamSwayR", "HandAngleL", "HandAngleR"] as const) {
-        if (k in solved) this.params.current[k] = solved[k]!;
-      }
-    }
+    this.lastSolvedParams = solved;
 
     if (this.rig) {
       const state = this.stateMachine.getState();
@@ -876,13 +885,16 @@ export class MeshRigActor implements PetActor {
 
       let ik: PawIKTargets | undefined;
       if (transform.pawTargetWorld && (transform.pawWeight ?? 0) > 0.01) {
+        // 将世界目标先绕 (transform.x, transform.y) 逆旋转再逆缩放，映射回角色局部世界坐标系
+        const dx = transform.pawTargetWorld.x - transform.x;
+        const dy = transform.pawTargetWorld.y - transform.y;
+        const cos = transform.tilt !== 0 ? Math.cos(-transform.tilt) : 1;
+        const sin = transform.tilt !== 0 ? Math.sin(-transform.tilt) : 0;
+        const rx = dx * cos - dy * sin;
+        const ry = dx * sin + dy * cos;
         const localTarget = {
-          x:
-            this.alignment.worldAnchor.x +
-            (transform.pawTargetWorld.x - transform.x) / Math.max(0.25, transform.scaleX),
-          y:
-            this.alignment.worldAnchor.y +
-            (transform.pawTargetWorld.y - transform.y) / Math.max(0.25, transform.scaleY),
+          x: this.alignment.worldAnchor.x + rx / Math.max(0.25, transform.scaleX),
+          y: this.alignment.worldAnchor.y + ry / Math.max(0.25, transform.scaleY),
         };
         const pw = Math.max(0, Math.min(1, transform.pawWeight ?? 0));
         ik = {

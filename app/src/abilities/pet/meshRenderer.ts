@@ -59,7 +59,10 @@ export class GenericMeshRenderer {
   private atlasImage: HTMLImageElement | null = null;
   private textureUploaded = false;
   private debugWireframe = false;
+  private contextLost = false;
   private disposed = false;
+  private onContextLost?: (e: Event) => void;
+  private onContextRestored?: () => void;
 
   constructor(size = 1280) {
     if (typeof document === "undefined") {
@@ -80,6 +83,21 @@ export class GenericMeshRenderer {
 
     if (gl && this.initWebGL(gl)) {
       this.gl = gl;
+      if (typeof this.offscreen.addEventListener === "function") {
+        this.onContextLost = (e: Event) => {
+          e.preventDefault?.();
+          this.contextLost = true;
+          this.textureUploaded = false;
+        };
+        this.onContextRestored = () => {
+          if (this.disposed || !this.gl) return;
+          this.contextLost = false;
+          this.textureUploaded = false;
+          this.initWebGL(this.gl);
+        };
+        this.offscreen.addEventListener("webglcontextlost", this.onContextLost);
+        this.offscreen.addEventListener("webglcontextrestored", this.onContextRestored);
+      }
     } else {
       const target2d = gl ? this.createFreshOffscreen(size) : this.offscreen;
       const ctx2d = target2d.getContext("2d");
@@ -227,7 +245,7 @@ export class GenericMeshRenderer {
     if (slots.length === 0) return;
 
     if (this.gl) {
-      if (!this.ensureTexture()) return;
+      if (this.contextLost || !this.ensureTexture()) return;
       this.renderWebGL(rig, skelPose, slots, align);
     } else if (this.ctx2d) {
       this.renderCanvas2D(rig, slots, align);
@@ -476,6 +494,12 @@ export class GenericMeshRenderer {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.offscreen && typeof this.offscreen.removeEventListener === "function") {
+      if (this.onContextLost) this.offscreen.removeEventListener("webglcontextlost", this.onContextLost);
+      if (this.onContextRestored) this.offscreen.removeEventListener("webglcontextrestored", this.onContextRestored);
+    }
+    this.onContextLost = undefined;
+    this.onContextRestored = undefined;
     const gl = this.gl;
     if (gl) {
       if (this.posBuf) gl.deleteBuffer(this.posBuf);
