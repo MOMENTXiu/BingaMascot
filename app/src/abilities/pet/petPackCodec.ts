@@ -215,8 +215,14 @@ function validateAssetJsonStructures(
           s.bone.trim().length === 0 ||
           !isPlainRecord(s.mesh) ||
           !isFiniteNumberArray(s.mesh.vertices) ||
+          s.mesh.vertices.length < 6 ||
+          s.mesh.vertices.length % 2 !== 0 ||
           !isFiniteNumberArray(s.mesh.uvs) ||
+          s.mesh.uvs.length !== s.mesh.vertices.length ||
+          !isFiniteNumberArray(s.mesh.normalized) ||
+          s.mesh.normalized.length !== s.mesh.vertices.length ||
           !isFiniteNumberArray(s.mesh.indices) ||
+          s.mesh.indices.length < 3 ||
           !isValidMeshWeights(s.mesh.weights)
         ) {
           return `${a.rig} 第 ${i} 个 slot 条目格式无效`;

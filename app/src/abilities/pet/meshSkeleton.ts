@@ -639,8 +639,8 @@ function deformGenericSlot(
   for (let i = 0; i < vCount; i++) {
     let lx = mesh.vertices[i * 2] ?? 0;
     let ly = mesh.vertices[i * 2 + 1] ?? 0;
-    const nu = mesh.normalized[i * 2] ?? 0.5;
-    const nv = mesh.normalized[i * 2 + 1] ?? 0.5;
+    const nu = mesh.normalized?.[i * 2] ?? 0.5;
+    const nv = mesh.normalized?.[i * 2 + 1] ?? 0.5;
 
     if (morph && !skipArmStretch) {
       if (morph.kind === "bodyBreathShear") {
