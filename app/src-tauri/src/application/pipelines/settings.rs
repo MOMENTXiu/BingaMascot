@@ -118,9 +118,12 @@ impl SettingsPipeline {
                 CapabilityState::Unsupported | CapabilityState::Unavailable => {}
             }
         }
-        window_res?;
-        tray_res?;
-        Ok(())
+        match (window_res, tray_res) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(w), Ok(())) => Err(w),
+            (Ok(()), Err(t)) => Err(t),
+            (Err(w), Err(t)) => Err(AppError::Tray(format!("{w}; {t}"))),
+        }
     }
 
     /// 统一设置更新管线：合并校验 → 持久化 → 提交内存态与单调版本 → 广播与本地应用。
@@ -375,6 +378,7 @@ mod tests {
         icons: Mutex<Vec<TrayIconState>>,
         synced_checks: Mutex<Vec<Settings>>,
         latest_settings: Mutex<Settings>,
+        fail_sync: AtomicBool,
         mono: AtomicBool,
         running: AtomicBool,
     }
@@ -385,6 +389,7 @@ mod tests {
                 icons: Mutex::new(Vec::new()),
                 synced_checks: Mutex::new(Vec::new()),
                 latest_settings: Mutex::new(Settings::default()),
+                fail_sync: AtomicBool::new(false),
                 mono: AtomicBool::new(false),
                 running: AtomicBool::new(true),
             }
@@ -397,6 +402,9 @@ mod tests {
         }
 
         fn sync_for_settings(&self, settings: &Settings, _revision: u64) -> Result<(), AppError> {
+            if self.fail_sync.load(Ordering::Relaxed) {
+                return Err(AppError::Tray("tray ipc failed".into()));
+            }
             *self.latest_settings.lock().unwrap() = settings.clone();
             self.sync_menu_checks(settings);
             let icon =
@@ -409,6 +417,7 @@ mod tests {
             &self,
             _fallback_settings: &Settings,
             listener_running: bool,
+            _health_revision: u64,
             _can_open_privacy_settings: bool,
             health: TrayHealthPresentation,
         ) -> Result<(), AppError> {
@@ -431,6 +440,10 @@ mod tests {
                 self.sync_menu_checks(&s);
             }
             self.icons.lock().unwrap().push(state);
+            Ok(())
+        }
+
+        fn on_system_theme_changed(&self, _light_monochrome: bool) -> Result<(), AppError> {
             Ok(())
         }
 
@@ -642,6 +655,31 @@ mod tests {
             .unwrap();
         assert_eq!(noop.revision, 2);
         assert_eq!(window.applied.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn update_settings_tray_failure_still_applies_window_and_resyncs_on_retry() {
+        let (pipeline, _store, _notifier, window, tray, _input) =
+            build_pipeline(false, CapabilityState::PermissionRequired);
+        tray.fail_sync.store(true, Ordering::Relaxed);
+
+        let err = pipeline
+            .update_settings(&serde_json::json!({ "paused": true }))
+            .expect_err("tray sync failure must propagate");
+        assert!(matches!(err, AppError::Tray(_)));
+        // 即使托盘同步失败，窗口置顶应用也不得被跳过
+        assert_eq!(window.applied.lock().unwrap().len(), 1);
+        assert!(tray.icons.lock().unwrap().is_empty());
+
+        tray.fail_sync.store(false, Ordering::Relaxed);
+        let retried = pipeline
+            .update_settings(&serde_json::json!({ "paused": true }))
+            .expect("same-value retry should resync tray");
+        assert_eq!(retried.revision, 2);
+        assert_eq!(
+            tray.icons.lock().unwrap().as_slice(),
+            &[TrayIconState::Sleep]
+        );
     }
 
     #[test]

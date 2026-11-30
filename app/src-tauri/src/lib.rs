@@ -45,23 +45,27 @@ pub fn run() {
             commands::reset_window_bounds,
         ])
         .setup(|app| composition::bootstrap(app))
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                match window.label() {
-                    settings_window_adapter::SETTINGS_LABEL => {
-                        // 设置窗口关闭 → 阻止销毁并隐藏(保活)
-                        api.prevent_close();
-                        settings_window_adapter::on_close_requested(window);
-                    }
-                    "main" => {
-                        // 主窗关闭请求:阻止销毁并隐藏，桌宠退出统一走 quit_app
-                        api.prevent_close();
-                        let _ = window.hide();
-                        let _ = window.app_handle().emit("pet-action", "hide");
-                    }
-                    _ => {}
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => match window.label() {
+                settings_window_adapter::SETTINGS_LABEL => {
+                    // 设置窗口关闭 → 阻止销毁并隐藏(保活)
+                    api.prevent_close();
+                    settings_window_adapter::on_close_requested(window);
+                }
+                "main" => {
+                    // 主窗关闭请求:阻止销毁并隐藏，桌宠退出统一走 quit_app
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let _ = window.app_handle().emit("pet-action", "hide");
+                }
+                _ => {}
+            },
+            WindowEvent::ThemeChanged(_) => {
+                if let Some(runtime) = window.app_handle().try_state::<composition::AppRuntime>() {
+                    runtime.on_system_theme_changed();
                 }
             }
+            _ => {}
         })
         .run(tauri::generate_context!())
         .expect("Tauri 运行失败");

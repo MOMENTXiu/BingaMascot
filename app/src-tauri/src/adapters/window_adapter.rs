@@ -1,8 +1,8 @@
-//! 窗口行为适配器：拖动 / 混合 DPI 主屏逻辑坐标居中重置 / 尺寸校准 / 命中区域白名单穿透 watcher。
+//! 窗口行为适配器：拖动 / 跨平台主屏居中重置 / 尺寸校准 / 命中区域白名单穿透 watcher。
 
 use std::sync::{Arc, Mutex};
 
-use tauri::{AppHandle, Emitter, LogicalPosition, Manager, PhysicalSize, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, PhysicalSize, WebviewWindow};
 
 use crate::domain::error::AppError;
 use crate::domain::input::{is_interactive_at, CursorPos, HitRegion};
@@ -55,8 +55,9 @@ pub(crate) fn begin_drag(app: &AppHandle) -> Result<(), AppError> {
         .map_err(|e| AppError::Window(e.to_string()))
 }
 
-/// 纯函数：分别基于显示器 `monitor_scale` 将主屏物理原点与物理尺寸换算为全局逻辑点坐标，
-/// 再减去由窗口自身缩放系数换算得到的逻辑宽高，消除跨屏混合 DPI（如 1x↔2x）下的错位。
+/// 纯函数（macOS 逻辑点坐标）：分别基于显示器 `monitor_scale` 将主屏物理原点与物理尺寸换算为全局逻辑点坐标，
+/// 再减去窗口自身逻辑宽高，消除跨屏混合 DPI（如 1x↔2x）下的错位。
+#[allow(dead_code)]
 pub(crate) fn compute_primary_center_logical_pos(
     monitor_pos_px: (i32, i32),
     monitor_size_px: (u32, u32),
@@ -78,6 +79,22 @@ pub(crate) fn compute_primary_center_logical_pos(
     )
 }
 
+/// 纯函数（Windows 物理像素坐标）：直接在虚拟桌面物理坐标系下用主屏物理原点、主屏物理尺寸与窗口物理尺寸计算居中坐标。
+#[allow(dead_code)]
+pub(crate) fn compute_primary_center_physical_pos(
+    monitor_pos_px: (i32, i32),
+    monitor_size_px: (u32, u32),
+    window_size_px: (u32, u32),
+) -> (i32, i32) {
+    let mx = i64::from(monitor_pos_px.0);
+    let my = i64::from(monitor_pos_px.1);
+    let mw = i64::from(monitor_size_px.0);
+    let mh = i64::from(monitor_size_px.1);
+    let ww = i64::from(window_size_px.0);
+    let wh = i64::from(window_size_px.1);
+    ((mx + (mw - ww) / 2) as i32, (my + (mh - wh) / 2) as i32)
+}
+
 pub(crate) fn apply_reset_position(app: &AppHandle) -> Result<(), AppError> {
     let win = app
         .get_webview_window("main")
@@ -90,31 +107,10 @@ pub(crate) fn apply_reset_position(app: &AppHandle) -> Result<(), AppError> {
         .or_else(|| win.current_monitor().ok().flatten());
 
     if let Some(m) = monitor {
-        let mpos = m.position();
-        let msize = m.size();
-        let mscale = m.scale_factor();
-        let win_logical = win
-            .outer_size()
-            .ok()
-            .and_then(|sz| {
-                win.scale_factor().ok().map(|ws| {
-                    let s = if ws > 0.0 && ws.is_finite() { ws } else { 1.0 };
-                    (f64::from(sz.width) / s, f64::from(sz.height) / s)
-                })
-            })
-            .unwrap_or((WINDOW_W, WINDOW_H));
-        let (x, y) = compute_primary_center_logical_pos(
-            (mpos.x, mpos.y),
-            (msize.width, msize.height),
-            mscale,
-            win_logical,
-        );
-        win.set_position(LogicalPosition::new(x, y))
-            .map_err(|e| AppError::Window(e.to_string()))?;
+        crate::adapters::platform::window::position_main_window_centered(&win, &m)
     } else {
-        win.center().map_err(|e| AppError::Window(e.to_string()))?;
+        win.center().map_err(|e| AppError::Window(e.to_string()))
     }
-    Ok(())
 }
 
 pub(crate) fn reset_window_bounds(
@@ -183,12 +179,12 @@ mod tests {
 
     #[test]
     fn compute_primary_center_logical_pos_handles_mixed_dpi_monitors() {
-        // 1x 副屏窗口 (564x480 logical) 重置到 2x Retina 主屏 (0,0), 2880x1800 physical (= 1440x900 logical)
+        // macOS：1x 副屏窗口 (564x480 logical) 重置到 2x Retina 主屏 (0,0), 2880x1800 physical (= 1440x900 logical)
         let (x, y) = compute_primary_center_logical_pos((0, 0), (2880, 1800), 2.0, (564.0, 480.0));
         assert!((x - 438.0).abs() < 1e-6);
         assert!((y - 210.0).abs() < 1e-6);
 
-        // 2x Retina 窗口 (1128x960 physical / 2.0 = 564x480 logical) 重置到 1x 主屏 (1440, 0), 1920x1080 physical
+        // macOS：2x Retina 窗口 (1128x960 physical / 2.0 = 564x480 logical) 重置到 1x 主屏 (1440, 0), 1920x1080 physical
         let (x2, y2) =
             compute_primary_center_logical_pos((1440, 0), (1920, 1080), 1.0, (564.0, 480.0));
         assert!((x2 - (1440.0 + 678.0)).abs() < 1e-6);
@@ -199,5 +195,20 @@ mod tests {
             compute_primary_center_logical_pos((-2880, 0), (2880, 1800), 2.0, (564.0, 480.0));
         assert!((x3 - (-1440.0 + 438.0)).abs() < 1e-6);
         assert!((y3 - 210.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compute_primary_center_physical_pos_handles_windows_mixed_dpi() {
+        // Windows 150% DPI 主屏 (0, 0), 3840x2160 物理像素, 窗口在主屏下真实物理尺寸 846x720 (564*1.5 x 480*1.5)
+        let (px1, py1) = compute_primary_center_physical_pos((0, 0), (3840, 2160), (846, 720));
+        assert_eq!((px1, py1), (1497, 720));
+
+        // Windows 100% DPI 副屏移回 200% DPI 主屏（位于右侧 1920, 0），使用主屏目标物理尺寸 1128x960
+        let (px2, py2) = compute_primary_center_physical_pos((1920, 0), (3840, 2160), (1128, 960));
+        assert_eq!((px2, py2), (1920 + 1356, 600));
+
+        // Windows 200% DPI 副屏移回负坐标 100% DPI 主屏 (-1920, 0), 1920x1080
+        let (px3, py3) = compute_primary_center_physical_pos((-1920, 0), (1920, 1080), (564, 480));
+        assert_eq!((px3, py3), (-1920 + 678, 300));
     }
 }

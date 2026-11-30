@@ -44,7 +44,7 @@ pub(crate) trait InputPermissionGateway: Send + Sync {
     fn open_privacy_settings(&self) -> Result<(), AppError>;
 }
 
-/// 系统托盘网关契约：封装菜单勾选状态、图标切换与悬停提示（需保证并发/主线程时序安全）。
+/// 系统托盘网关契约：封装菜单勾选状态、图标切换、健康度防回滚与系统主题同步（需保证并发/主线程时序安全）。
 pub(crate) trait TrayGateway: Send + Sync {
     fn sync_menu_checks(&self, settings: &Settings);
     fn sync_for_settings(&self, settings: &Settings, revision: u64) -> Result<(), AppError>;
@@ -52,11 +52,13 @@ pub(crate) trait TrayGateway: Send + Sync {
         &self,
         fallback_settings: &Settings,
         listener_running: bool,
+        health_revision: u64,
         can_open_privacy_settings: bool,
         health: TrayHealthPresentation,
     ) -> Result<(), AppError>;
     fn toggle_mono_mode(&self) -> Result<(), AppError>;
     fn apply_status_override(&self, state: TrayIconState) -> Result<(), AppError>;
+    fn on_system_theme_changed(&self, light_monochrome: bool) -> Result<(), AppError>;
     fn is_mono_mode(&self) -> bool;
     fn is_listener_running(&self) -> bool;
 }

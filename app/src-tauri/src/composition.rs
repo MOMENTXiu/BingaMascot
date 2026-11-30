@@ -29,6 +29,7 @@ pub(crate) struct AppRuntime {
     pub settings: Arc<SettingsPipeline>,
     pub permission: Arc<PermissionPipeline>,
     pub window: Arc<dyn WindowController>,
+    pub tray: Arc<dyn TrayGateway>,
     pub lifecycle: Arc<dyn AppLifecycle>,
 }
 
@@ -67,19 +68,27 @@ impl AppRuntime {
             }
         }
     }
+
+    pub fn on_system_theme_changed(&self) {
+        let light_mono = platform_window::tray_prefers_light_monochrome();
+        if let Err(err) = self.tray.on_system_theme_changed(light_mono) {
+            log::warn!("系统主题变更刷新托盘图标失败: {err}");
+        }
+    }
 }
 
 pub(crate) fn bootstrap(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     platform_window::configure_app_policy(app);
 
     let handle = app.handle().clone();
+    let main_thread_id = std::thread::current().id();
     let store = Arc::new(FsSettingsStore::new(handle.clone()));
     let loaded = store.load();
     let settings_state = Arc::new(Mutex::new(loaded.clone()));
     let hit_regions = Arc::new(HitRegionsState::default());
 
     let tauri_runtime = Arc::new(TauriRuntime::new(handle.clone(), Arc::clone(&hit_regions)));
-    let tray_gateway = Arc::new(TauriTrayGateway::new(handle.clone()));
+    let tray_gateway = Arc::new(TauriTrayGateway::new(handle.clone(), main_thread_id));
     let input_gateway = Arc::new(PlatformInputAdapter::new());
 
     let settings_pipeline = Arc::new(SettingsPipeline::new(
@@ -100,6 +109,7 @@ pub(crate) fn bootstrap(app: &mut tauri::App) -> Result<(), Box<dyn std::error::
         settings: settings_pipeline,
         permission: permission_pipeline,
         window: tauri_runtime.clone(),
+        tray: tray_gateway.clone(),
         lifecycle: tauri_runtime,
     };
     app.manage(runtime.clone());
