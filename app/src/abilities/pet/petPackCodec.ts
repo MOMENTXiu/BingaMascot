@@ -261,6 +261,74 @@ function validateAssetJsonStructures(
           return `${a.rig} 第 ${i} 个 slot 条目格式无效`;
         }
       }
+      if (rig.signalMap !== undefined) {
+        if (!Array.isArray(rig.signalMap)) {
+          return `${a.rig} signalMap 必须为数组`;
+        }
+        for (let i = 0; i < rig.signalMap.length; i++) {
+          const rule = rig.signalMap[i];
+          if (
+            !isPlainRecord(rule) ||
+            typeof rule.signal !== "string" ||
+            rule.signal.trim().length === 0 ||
+            typeof rule.param !== "string" ||
+            rule.param.trim().length === 0 ||
+            !isFiniteNumber(rule.scale)
+          ) {
+            return `${a.rig} signalMap[${i}] 条目格式无效`;
+          }
+        }
+      }
+      if (rig.boneBindings !== undefined) {
+        if (!isPlainRecord(rig.boneBindings)) {
+          return `${a.rig} boneBindings 必须为对象`;
+        }
+        for (const [boneName, list] of Object.entries(rig.boneBindings)) {
+          if (!Array.isArray(list)) {
+            return `${a.rig} boneBindings['${boneName}'] 必须为数组`;
+          }
+          for (let i = 0; i < list.length; i++) {
+            const rule = list[i];
+            if (
+              !isPlainRecord(rule) ||
+              typeof rule.param !== "string" ||
+              rule.param.trim().length === 0 ||
+              typeof rule.axis !== "string" ||
+              rule.axis.trim().length === 0 ||
+              !isFiniteNumber(rule.scale)
+            ) {
+              return `${a.rig} boneBindings['${boneName}'][${i}] 条目格式无效`;
+            }
+          }
+        }
+      }
+      if (rig.physicsChains !== undefined) {
+        if (!Array.isArray(rig.physicsChains)) {
+          return `${a.rig} physicsChains 必须为数组`;
+        }
+        for (let i = 0; i < rig.physicsChains.length; i++) {
+          const ch = rig.physicsChains[i];
+          if (
+            !isPlainRecord(ch) ||
+            typeof ch.id !== "string" ||
+            ch.id.trim().length === 0 ||
+            typeof ch.param !== "string" ||
+            ch.param.trim().length === 0 ||
+            !isFiniteNumber(ch.omega) ||
+            !isFiniteNumber(ch.zeta) ||
+            !isFiniteNumber(ch.clampAmp) ||
+            !Array.isArray(ch.inputs)
+          ) {
+            return `${a.rig} physicsChains[${i}] 条目格式无效`;
+          }
+          for (let j = 0; j < ch.inputs.length; j++) {
+            const inp = ch.inputs[j];
+            if (!isPlainRecord(inp)) {
+              return `${a.rig} physicsChains[${i}].inputs[${j}] 必须为对象`;
+            }
+          }
+        }
+      }
       const atlas = parseDecodedJson(decodedFiles, a.atlas);
       if (!isPlainRecord(atlas) || !isPlainRecord(atlas.frames)) {
         return `${a.atlas} 缺少有效的 frames 对象`;

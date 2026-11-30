@@ -133,6 +133,7 @@ export class GenericPhysics {
 
   private rebuildOscillators(): void {
     for (const ch of this.chains) {
+      if (!ch || typeof ch !== "object") continue;
       this.oscillators.set(ch.id, { value: 0, velocity: 0 });
     }
   }
@@ -148,6 +149,7 @@ export class GenericPhysics {
 
   impulse(swayKick: number, squashKick: number): void {
     for (const ch of this.chains) {
+      if (!ch || typeof ch !== "object") continue;
       const osc = this.oscillators.get(ch.id);
       if (!osc) continue;
       const scale = ch.impulseScale ?? 1;
@@ -182,7 +184,9 @@ export class GenericPhysics {
     // 收集全部引用到的输入参数当前值
     const inputNames = new Set<string>();
     for (const ch of this.chains) {
+      if (!ch || typeof ch !== "object" || !Array.isArray(ch.inputs)) continue;
       for (const inp of ch.inputs) {
+        if (!inp || typeof inp !== "object" || typeof inp.param !== "string") continue;
         inputNames.add(inp.param);
       }
     }
@@ -203,11 +207,13 @@ export class GenericPhysics {
     }
 
     for (const ch of this.chains) {
+      if (!ch || typeof ch !== "object" || !Array.isArray(ch.inputs)) continue;
       const osc = this.oscillators.get(ch.id);
       if (!osc) continue;
       let target = 0;
       let accel = 0;
       for (const inp of ch.inputs) {
+        if (!inp || typeof inp !== "object" || typeof inp.param !== "string") continue;
         const val = (params[inp.param] ?? 0) - (inp.ref ?? 0);
         const deriv = derivatives.get(inp.param) ?? 0;
         if (inp.targetScale) target += val * inp.targetScale;
@@ -218,6 +224,7 @@ export class GenericPhysics {
     }
 
     for (const ch of this.chains) {
+      if (!ch || typeof ch !== "object") continue;
       const osc = this.oscillators.get(ch.id);
       if (!osc) continue;
       const raw = (params[ch.param] ?? 0) + osc.value;
