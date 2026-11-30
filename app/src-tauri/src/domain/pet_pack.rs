@@ -904,6 +904,7 @@ fn validate_manifest_asset_refs_and_json(
                 }
             }
         }
+        validate_rig_extensions(rig_rel, &rig_json)?;
 
         let atlas_json = parse_json_object(atlas_rel, atlas_bytes)?;
         let frames = atlas_json
@@ -1004,6 +1005,113 @@ fn validate_manifest_asset_refs_and_json(
             if !files.contains_key(avatar) {
                 return Err(AppError::Validation(format!(
                     "缺少 manifest.avatar 指定文件: \"{avatar}\""
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_rig_extensions(
+    rig_rel: &str,
+    rig_json: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), AppError> {
+    if let Some(signal_map_val) = rig_json.get("signalMap") {
+        let arr = signal_map_val.as_array().ok_or_else(|| {
+            AppError::Validation(format!("{rig_rel}.signalMap 必须为数组"))
+        })?;
+        for (idx, item) in arr.iter().enumerate() {
+            let obj = item.as_object().ok_or_else(|| {
+                AppError::Validation(format!("{rig_rel}.signalMap[{idx}] 必须为对象"))
+            })?;
+            let valid_signal = obj
+                .get("signal")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let valid_param = obj
+                .get("param")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let valid_scale = obj
+                .get("scale")
+                .and_then(|v| v.as_f64())
+                .is_some_and(f64::is_finite);
+            if !valid_signal || !valid_param || !valid_scale {
+                return Err(AppError::Validation(format!(
+                    "{rig_rel}.signalMap[{idx}] 必须包含非空 signal、param 与有限数字 scale"
+                )));
+            }
+        }
+    }
+
+    if let Some(bone_bindings_val) = rig_json.get("boneBindings") {
+        let map = bone_bindings_val.as_object().ok_or_else(|| {
+            AppError::Validation(format!("{rig_rel}.boneBindings 必须为对象"))
+        })?;
+        for (bone_key, list_val) in map {
+            let arr = list_val.as_array().ok_or_else(|| {
+                AppError::Validation(format!("{rig_rel}.boneBindings[\"{bone_key}\"] 必须为数组"))
+            })?;
+            for (idx, item) in arr.iter().enumerate() {
+                let obj = item.as_object().ok_or_else(|| {
+                    AppError::Validation(format!(
+                        "{rig_rel}.boneBindings[\"{bone_key}\"][{idx}] 必须为对象"
+                    ))
+                })?;
+                let valid_param = obj
+                    .get("param")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty());
+                let valid_axis = obj
+                    .get("axis")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty());
+                let valid_scale = obj
+                    .get("scale")
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(f64::is_finite);
+                if !valid_param || !valid_axis || !valid_scale {
+                    return Err(AppError::Validation(format!(
+                        "{rig_rel}.boneBindings[\"{bone_key}\"][{idx}] 必须包含非空 param、axis 与有限数字 scale"
+                    )));
+                }
+            }
+        }
+    }
+
+    if let Some(chains_val) = rig_json.get("physicsChains") {
+        let arr = chains_val.as_array().ok_or_else(|| {
+            AppError::Validation(format!("{rig_rel}.physicsChains 必须为数组"))
+        })?;
+        for (idx, item) in arr.iter().enumerate() {
+            let obj = item.as_object().ok_or_else(|| {
+                AppError::Validation(format!("{rig_rel}.physicsChains[{idx}] 必须为对象"))
+            })?;
+            let valid_id = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let valid_param = obj
+                .get("param")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let valid_nums = ["omega", "zeta", "clampAmp"].iter().all(|k| {
+                obj.get(*k)
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(f64::is_finite)
+            });
+            let inputs = obj
+                .get("inputs")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    AppError::Validation(format!(
+                        "{rig_rel}.physicsChains[{idx}].inputs 必须为数组"
+                    ))
+                })?;
+            if !valid_id || !valid_param || !valid_nums || !inputs.iter().all(|i| i.is_object()) {
+                return Err(AppError::Validation(format!(
+                    "{rig_rel}.physicsChains[{idx}] 缺少有效 id、param、omega/zeta/clampAmp 或非对象 inputs"
                 )));
             }
         }
@@ -1704,5 +1812,45 @@ mod tests {
             MAX_PACK_FILE_BYTES + 1
         );
         assert!(validate_reapet_bundle(&over_10mib).is_err());
+    }
+
+    #[test]
+    fn validate_bundle_validates_rig_signal_map_bone_bindings_and_physics_chains() {
+        let mut null_signal = sample_mesh_bundle("custom-null-signal");
+        null_signal.files.insert(
+            "rig.json".into(),
+            utf8_entry(r#"{"bones":[],"slots":[],"signalMap":[null]}"#, "application/json"),
+        );
+        assert!(validate_reapet_bundle(&null_signal).is_err());
+
+        let mut bad_binding = sample_mesh_bundle("custom-bad-binding");
+        bad_binding.files.insert(
+            "rig.json".into(),
+            utf8_entry(
+                r#"{"bones":[],"slots":[],"boneBindings":{"Root":[null]}}"#,
+                "application/json",
+            ),
+        );
+        assert!(validate_reapet_bundle(&bad_binding).is_err());
+
+        let mut bad_physics = sample_mesh_bundle("custom-bad-physics");
+        bad_physics.files.insert(
+            "rig.json".into(),
+            utf8_entry(
+                r#"{"bones":[],"slots":[],"physicsChains":[{"id":"c","param":"P","omega":10,"zeta":0.3,"clampAmp":5,"inputs":[null]}]}"#,
+                "application/json",
+            ),
+        );
+        assert!(validate_reapet_bundle(&bad_physics).is_err());
+
+        let mut valid_rig_ext = sample_mesh_bundle("custom-valid-ext");
+        valid_rig_ext.files.insert(
+            "rig.json".into(),
+            utf8_entry(
+                r#"{"bones":[],"slots":[],"signalMap":[{"signal":"gazeX","param":"EyeX","scale":1}],"boneBindings":{"Root":[{"param":"DragX","axis":"dx","scale":10}]},"physicsChains":[{"id":"c","param":"P","omega":10,"zeta":0.3,"clampAmp":5,"inputs":[{"param":"DragX","forceScale":1}]}]}"#,
+                "application/json",
+            ),
+        );
+        assert!(validate_reapet_bundle(&valid_rig_ext).is_ok());
     }
 }

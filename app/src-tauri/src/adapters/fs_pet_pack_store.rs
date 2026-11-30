@@ -29,10 +29,14 @@ pub(crate) struct FsPetPackStore {
 
 impl FsPetPackStore {
     pub fn new(app: AppHandle) -> Self {
-        Self {
+        let store = Self {
             app,
             io_lock: Mutex::new(()),
+        };
+        if let Ok(root) = store.pets_root() {
+            recover_interrupted_writes_in_dir(&root);
         }
+        store
     }
 
     fn pets_root(&self) -> Result<PathBuf, AppError> {
@@ -61,6 +65,7 @@ impl PetPackStore for FsPetPackStore {
         let Ok(root) = self.pets_root() else {
             return false;
         };
+        recover_interrupted_writes_in_dir(&root);
         resolve_existing_pack_dir(&root, id)
             .and_then(|pack_dir| read_manifest_file(&pack_dir, id))
             .is_ok()
@@ -85,10 +90,110 @@ impl PetPackStore for FsPetPackStore {
     }
 }
 
+/// 崩溃恢复：若进程在上次原子覆盖或删除中途退出，恢复完整 `.bak-<id>-<pid>-<seq>` 并清理残留 `.tmp-*` / `.deleting-*` 目录。
+pub(crate) fn recover_interrupted_writes_in_dir(root: &Path) {
+    if !root.exists() {
+        return;
+    }
+    let Ok(root_meta) = fs::symlink_metadata(root) else {
+        return;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return;
+    }
+    let Ok(canonical_root) = fs::canonicalize(root) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&canonical_root) else {
+        return;
+    };
+
+    let mut backups: Vec<(String, PathBuf)> = Vec::new();
+    let mut stale_scratch: Vec<PathBuf> = Vec::new();
+
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with(".tmp-") || name.starts_with(".deleting-") {
+            stale_scratch.push(entry.path());
+        } else if let Some(id) = parse_backup_dir_id(&name) {
+            backups.push((id, entry.path()));
+        }
+    }
+
+    // 确定性顺序处理备份（多备份时优先尝试较新的 pid/seq 名称，或按路径倒序）
+    backups.sort_by(|a, b| b.1.cmp(&a.1));
+    for (id, bak_path) in backups {
+        let dest_dir = canonical_root.join(&id);
+        let dest_healthy = resolve_existing_pack_dir(&canonical_root, &id)
+            .and_then(|d| read_manifest_file(&d, &id))
+            .is_ok();
+        if dest_healthy {
+            let _ = fs::remove_dir_all(&bak_path);
+            continue;
+        }
+
+        let bak_healthy = fs::canonicalize(&bak_path)
+            .ok()
+            .filter(|c| c.starts_with(&canonical_root) && c != &canonical_root)
+            .and_then(|c| read_manifest_file(&c, &id).ok())
+            .is_some();
+        if !bak_healthy {
+            let _ = fs::remove_dir_all(&bak_path);
+            continue;
+        }
+
+        if let Ok(meta) = fs::symlink_metadata(&dest_dir) {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                let _ = fs::remove_dir_all(&dest_dir);
+            } else {
+                continue;
+            }
+        }
+        if let Err(err) = fs::rename(&bak_path, &dest_dir) {
+            log::warn!("恢复中断的宠物包备份 \"{id}\" 失败: {err}");
+        } else {
+            log::info!("已从中断备份恢复宠物包 \"{id}\"");
+        }
+    }
+
+    for scratch in stale_scratch {
+        let _ = fs::remove_dir_all(&scratch);
+    }
+}
+
+fn parse_backup_dir_id(name: &str) -> Option<String> {
+    let rest = name.strip_prefix(".bak-")?;
+    let mut parts = rest.rsplitn(3, '-');
+    let seq = parts.next()?;
+    let pid = parts.next()?;
+    let id = parts.next()?;
+    if seq.is_empty()
+        || !seq.bytes().all(|b| b.is_ascii_digit())
+        || pid.is_empty()
+        || !pid.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    if is_valid_pet_id(id) && !is_builtin_pet_id(id) {
+        Some(id.to_owned())
+    } else {
+        None
+    }
+}
+
 pub(crate) fn list_packs_in_dir(root: &Path) -> Vec<PetPackSummary> {
     if !root.exists() {
         return Vec::new();
     }
+    recover_interrupted_writes_in_dir(root);
     let Ok(root_meta) = fs::symlink_metadata(root) else {
         return Vec::new();
     };
@@ -139,6 +244,7 @@ pub(crate) fn read_bundle_from_dir(root: &Path, id: &str) -> Result<ReapetBundle
     if !is_valid_pet_id(id) {
         return Err(AppError::Validation(format!("非法角色 ID: \"{id}\"")));
     }
+    recover_interrupted_writes_in_dir(root);
     let pack_dir = resolve_existing_pack_dir(root, id).map_err(|_| {
         if is_builtin_pet_id(id) {
             AppError::InvalidInput(format!(
@@ -179,6 +285,7 @@ pub(crate) fn save_validated_bundle_to_dir(
         return Err(AppError::Persistence("宠物包根目录不是有效文件夹".into()));
     }
     let canonical_root = fs::canonicalize(root).map_err(|e| AppError::Persistence(e.to_string()))?;
+    recover_interrupted_writes_in_dir(&canonical_root);
 
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -249,6 +356,7 @@ pub(crate) fn delete_pack_in_dir(root: &Path, id: &str) -> Result<(), AppError> 
     }
     let canonical_root = fs::canonicalize(root)
         .map_err(|_| AppError::InvalidInput(format!("未找到角色包: \"{id}\"")))?;
+    recover_interrupted_writes_in_dir(&canonical_root);
     let pack_dir = resolve_existing_pack_dir(&canonical_root, id)
         .map_err(|_| AppError::InvalidInput(format!("未找到角色包: \"{id}\"")))?;
 
@@ -760,6 +868,53 @@ mod tests {
 
         let builtin = make_bundle("pig", "冒充小猪");
         assert!(validate_reapet_bundle(&builtin).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interrupted_overwrite_recovers_from_backup_and_cleans_stale_scratch_dirs() {
+        let root = temp_root("crash_recover");
+        let bundle = make_bundle("shiba-inu", "柴犬初版");
+        let validated = validate_reapet_bundle(&bundle).unwrap();
+        save_validated_bundle_to_dir(&root, &validated).unwrap();
+
+        // 模拟在 rename(target -> .bak) 之后、rename(.tmp -> target) 之前发生崩溃
+        let dest = root.join("shiba-inu");
+        let bak = root.join(".bak-shiba-inu-999-1");
+        let tmp = root.join(".tmp-shiba-inu-999-1");
+        let deleting = root.join(".deleting-old-pack-999-2");
+        fs::rename(&dest, &bak).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("partial.bin"), b"half").unwrap();
+        fs::create_dir_all(&deleting).unwrap();
+        fs::write(deleting.join("trash.bin"), b"old").unwrap();
+
+        // list_packs_in_dir 必须自动从 .bak 恢复完整旧包并清理 .tmp / .deleting
+        let recovered = list_packs_in_dir(&root);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].id, "shiba-inu");
+        assert_eq!(recovered[0].name, "柴犬初版");
+        assert!(dest.join(PET_MANIFEST_FILENAME).exists());
+        assert!(!bak.exists());
+        assert!(!tmp.exists());
+        assert!(!deleting.exists());
+
+        // 若 dest 已完整存在且有残留 .bak，恢复应清理过期 .bak 且保留新版 dest
+        let v2 = validate_reapet_bundle(&make_bundle("shiba-inu", "柴犬新版")).unwrap();
+        save_validated_bundle_to_dir(&root, &v2).unwrap();
+        let stale_bak = root.join(".bak-shiba-inu-888-3");
+        fs::create_dir_all(&stale_bak).unwrap();
+        fs::write(
+            stale_bak.join(PET_MANIFEST_FILENAME),
+            fs::read(dest.join(PET_MANIFEST_FILENAME)).unwrap(),
+        )
+        .unwrap();
+
+        let listed_v2 = list_packs_in_dir(&root);
+        assert_eq!(listed_v2.len(), 1);
+        assert_eq!(listed_v2[0].name, "柴犬新版");
+        assert!(!stale_bak.exists());
 
         let _ = fs::remove_dir_all(&root);
     }
