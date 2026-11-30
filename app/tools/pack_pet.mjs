@@ -14,9 +14,11 @@ import path from "node:path";
 const FORMAT_ID = "reapet-bundle/v1";
 const PET_ID_REGEX = /^[a-z0-9][a-z0-9_-]{1,47}$/;
 const SAFE_REL_PATH_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/;
+const MAX_REL_PATH_LEN = 256;
 const MAX_FILES = 64;
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
 const MAX_TOTAL_BYTES = 25 * 1024 * 1024; // 25 MiB
+const MAX_RAW_BUNDLE_BYTES = 40 * 1024 * 1024; // 40 MiB raw .reapet JSON cap
 
 const MIME_BY_EXT = {
   ".json": "application/json",
@@ -39,10 +41,10 @@ export function isValidPetId(id) {
 }
 
 export function isSafeRelativePath(rel) {
-  if (typeof rel !== "string" || rel.length === 0) return false;
-  if (rel.startsWith("/") || rel.startsWith("\\")) return false;
+  if (typeof rel !== "string" || rel.length === 0 || rel.length > MAX_REL_PATH_LEN) return false;
+  if (rel.startsWith("/") || rel.startsWith("\\") || rel.endsWith("/")) return false;
   if (rel.includes("..") || rel.includes("\\") || rel.includes("\0") || rel.includes(":")) return false;
-  if (rel.includes("//") || rel.endsWith("/")) return false;
+  if (rel.includes("//")) return false;
   if (!SAFE_REL_PATH_REGEX.test(rel)) return false;
   const segments = rel.split("/");
   return segments.every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
@@ -57,9 +59,27 @@ function isTextFile(relPath) {
   return TEXT_EXTS.has(path.extname(relPath).toLowerCase());
 }
 
+function countNonWhitespaceChars(str) {
+  let count = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code !== 32 && code !== 9 && code !== 10 && code !== 13 && code !== 12 && code !== 11) {
+      count++;
+    }
+  }
+  return count;
+}
+
 function validateBase64Strict(content) {
   if (typeof content !== "string") {
     throw new Error("Base64 content must be a string");
+  }
+  // Check raw/estimated decoded size BEFORE allocating cleaned string or decoded Buffer
+  if ((content.length / 4) * 3 > MAX_FILE_BYTES + 4096) {
+    const nonWs = countNonWhitespaceChars(content);
+    if (Math.floor((nonWs + 3) / 4) * 3 > MAX_FILE_BYTES + 3) {
+      throw new Error(`Decoded base64 exceeds 10 MiB limit`);
+    }
   }
   const cleaned = content.replace(/\s+/g, "");
   if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
@@ -139,10 +159,25 @@ export function validateManifest(manifest) {
   }
 
   // interactions
-  if (!manifest.interactions || typeof manifest.interactions !== "object") {
+  if (!manifest.interactions || typeof manifest.interactions !== "object" || Array.isArray(manifest.interactions)) {
     errors.push("manifest.interactions is required");
   } else if (!Array.isArray(manifest.interactions.hitZones)) {
     errors.push("interactions.hitZones must be an array");
+  } else {
+    manifest.interactions.hitZones.forEach((hz, idx) => {
+      if (!hz || typeof hz !== "object") {
+        errors.push(`interactions.hitZones[${idx}] must be an object`);
+        return;
+      }
+      if (typeof hz.id !== "string" || hz.id.trim().length === 0) {
+        errors.push(`interactions.hitZones[${idx}].id must be a non-empty string`);
+      }
+      assertFiniteNum(hz.rx, `interactions.hitZones[${idx}].rx`, errors);
+      assertFiniteNum(hz.ry, `interactions.hitZones[${idx}].ry`, errors);
+      if (hz.rx <= 0 || hz.ry <= 0) {
+        errors.push(`interactions.hitZones[${idx}] rx and ry must be > 0`);
+      }
+    });
   }
 
   // handover
@@ -219,31 +254,79 @@ function walkDirectory(rootDir, currentDir = rootDir, out = []) {
   return out;
 }
 
+function validateAssetJsonStructure(field, relPath, parsed, errors) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    errors.push(`${field} (${relPath}) must be a JSON object`);
+    return;
+  }
+  if (field === "assets.rig") {
+    if (!Array.isArray(parsed.bones) || parsed.bones.length === 0) {
+      errors.push(`rig (${relPath}) must contain a non-empty bones array`);
+    }
+    if (!Array.isArray(parsed.slots) || parsed.slots.length === 0) {
+      errors.push(`rig (${relPath}) must contain a non-empty slots array`);
+    }
+  } else if (field === "assets.atlas") {
+    if (!parsed.frames || typeof parsed.frames !== "object" || Array.isArray(parsed.frames)) {
+      errors.push(`atlas (${relPath}) must contain a frames object`);
+    }
+  } else if (field === "assets.animations") {
+    if (!parsed.states || typeof parsed.states !== "object" || Array.isArray(parsed.states)) {
+      errors.push(`animations (${relPath}) must contain a states object`);
+    }
+    if (!parsed.parameters || typeof parsed.parameters !== "object" || Array.isArray(parsed.parameters)) {
+      errors.push(`animations (${relPath}) must contain a parameters object`);
+    }
+  } else if (field === "assets.walkingMeta") {
+    if (!Array.isArray(parsed.frames)) {
+      errors.push(`walkingMeta (${relPath}) must contain a frames array`);
+    }
+  } else if (field === "assets.palette") {
+    for (const key of ["fur", "edge", "iris", "whisker"]) {
+      if (typeof parsed[key] !== "string" || parsed[key].trim().length === 0) {
+        errors.push(`palette (${relPath}) must contain non-empty string field "${key}"`);
+      }
+    }
+  }
+}
+
 export function validatePetDirectory(dirPath) {
   const absDir = path.resolve(dirPath);
   if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
     throw new Error(`Pet directory not found: ${dirPath}`);
   }
   const manifestPath = path.join(absDir, "pet.manifest.json");
-  if (!fs.existsSync(manifestPath)) {
-    throw new Error(`Missing pet.manifest.json in ${dirPath}`);
+  if (!fs.existsSync(manifestPath) || fs.lstatSync(manifestPath).isSymbolicLink()) {
+    throw new Error(`Missing or invalid pet.manifest.json in ${dirPath}`);
+  }
+  const manifestStat = fs.statSync(manifestPath);
+  if (manifestStat.size > MAX_FILE_BYTES) {
+    throw new Error(`pet.manifest.json exceeds max 10 MiB (${manifestStat.size} bytes)`);
   }
 
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   const { errors, requiredAssets } = validateManifest(manifest);
 
-  const files = walkDirectory(absDir).filter((f) => f.rel !== "pet.manifest.json");
-  if (files.length > MAX_FILES) {
-    errors.push(`Too many files (${files.length} > ${MAX_FILES})`);
+  const allFiles = walkDirectory(absDir);
+  if (allFiles.length > MAX_FILES) {
+    errors.push(`Too many files including pet.manifest.json (${allFiles.length} > ${MAX_FILES})`);
   }
 
-  let totalBytes = 0;
+  const files = allFiles.filter((f) => f.rel !== "pet.manifest.json");
+  let totalBytes = manifestStat.size;
   const fileMap = new Map();
+  const seenLower = new Set(["pet.manifest.json"]);
   for (const f of files) {
     if (!isSafeRelativePath(f.rel)) {
       errors.push(`Unsafe relative file path in directory: ${f.rel}`);
       continue;
     }
+    const lower = f.rel.toLowerCase();
+    if (seenLower.has(lower)) {
+      errors.push(`Case-colliding relative path in directory: ${f.rel}`);
+      continue;
+    }
+    seenLower.add(lower);
     const stat = fs.statSync(f.full);
     if (stat.size > MAX_FILE_BYTES) {
       errors.push(`File ${f.rel} exceeds max 10 MiB (${stat.size} bytes)`);
@@ -252,7 +335,7 @@ export function validatePetDirectory(dirPath) {
     fileMap.set(f.rel, f.full);
   }
   if (totalBytes > MAX_TOTAL_BYTES) {
-    errors.push(`Total pack size exceeds max 25 MiB (${totalBytes} bytes)`);
+    errors.push(`Total pack size including pet.manifest.json exceeds max 25 MiB (${totalBytes} bytes)`);
   }
 
   for (const req of requiredAssets) {
@@ -263,7 +346,8 @@ export function validatePetDirectory(dirPath) {
     }
     if (req.path.endsWith(".json")) {
       try {
-        JSON.parse(fs.readFileSync(full, "utf8"));
+        const parsed = JSON.parse(fs.readFileSync(full, "utf8"));
+        validateAssetJsonStructure(req.field, req.path, parsed, errors);
       } catch (err) {
         errors.push(`Invalid JSON in ${req.path}: ${err.message}`);
       }
@@ -280,6 +364,7 @@ export function validatePetDirectory(dirPath) {
     name: manifest.name,
     rendererKind: manifest.rendererKind,
     fileCount: files.length,
+    totalFileCount: allFiles.length,
     totalBytes,
     manifest,
     files,
@@ -301,22 +386,40 @@ export function validateReapetBundle(bundle, sourceLabel = "<bundle>") {
   const { errors: manifestErrors, requiredAssets } = validateManifest(bundle.manifest);
   errors.push(...manifestErrors);
 
+  const manifestBytes =
+    bundle.manifest && typeof bundle.manifest === "object"
+      ? Buffer.byteLength(JSON.stringify(bundle.manifest, null, 2) + "\n", "utf8")
+      : 0;
+  if (manifestBytes > MAX_FILE_BYTES) {
+    errors.push(`Serialized pet.manifest.json exceeds max 10 MiB (${manifestBytes} bytes)`);
+  }
+
   if (!bundle.files || typeof bundle.files !== "object" || Array.isArray(bundle.files)) {
     errors.push("bundle.files must be an object map");
   } else {
     const entries = Object.entries(bundle.files);
-    if (entries.length > MAX_FILES) {
-      errors.push(`Too many files in bundle (${entries.length} > ${MAX_FILES})`);
+    const hasManifestEntry = Object.prototype.hasOwnProperty.call(bundle.files, "pet.manifest.json");
+    const totalFileCount = entries.length + (hasManifestEntry ? 0 : 1);
+    if (totalFileCount > MAX_FILES) {
+      errors.push(`Too many files in bundle including pet.manifest.json (${totalFileCount} > ${MAX_FILES})`);
     }
 
-    let totalBytes = 0;
+    let totalBytes = hasManifestEntry ? 0 : manifestBytes;
     const decoded = new Map();
+    const seenLower = new Set(hasManifestEntry ? [] : ["pet.manifest.json"]);
 
     for (const [relPath, entry] of entries) {
       if (!isSafeRelativePath(relPath)) {
         errors.push(`Unsafe bundle file path: ${JSON.stringify(relPath)}`);
         continue;
       }
+      const lower = relPath.toLowerCase();
+      if (seenLower.has(lower)) {
+        errors.push(`Duplicate or case-colliding bundle file path: ${JSON.stringify(relPath)}`);
+        continue;
+      }
+      seenLower.add(lower);
+
       if (!entry || typeof entry !== "object") {
         errors.push(`Invalid file entry for ${relPath}`);
         continue;
@@ -335,7 +438,15 @@ export function validateReapetBundle(bundle, sourceLabel = "<bundle>") {
 
       let buf;
       try {
-        buf = entry.encoding === "base64" ? validateBase64Strict(entry.content) : Buffer.from(entry.content, "utf8");
+        if (entry.encoding === "base64") {
+          buf = validateBase64Strict(entry.content);
+        } else {
+          const byteLen = Buffer.byteLength(entry.content, "utf8");
+          if (byteLen > MAX_FILE_BYTES) {
+            throw new Error(`UTF-8 content exceeds 10 MiB (${byteLen} bytes)`);
+          }
+          buf = Buffer.from(entry.content, "utf8");
+        }
       } catch (err) {
         errors.push(`Failed decoding ${relPath}: ${err.message}`);
         continue;
@@ -345,11 +456,11 @@ export function validateReapetBundle(bundle, sourceLabel = "<bundle>") {
         errors.push(`Decoded file ${relPath} exceeds 10 MiB (${buf.byteLength} bytes)`);
       }
       totalBytes += buf.byteLength;
+      if (totalBytes > MAX_TOTAL_BYTES) {
+        errors.push(`Decoded bundle size including pet.manifest.json exceeds 25 MiB (${totalBytes} bytes)`);
+        break;
+      }
       decoded.set(relPath, buf);
-    }
-
-    if (totalBytes > MAX_TOTAL_BYTES) {
-      errors.push(`Decoded bundle size exceeds 25 MiB (${totalBytes} bytes)`);
     }
 
     for (const req of requiredAssets) {
@@ -360,7 +471,8 @@ export function validateReapetBundle(bundle, sourceLabel = "<bundle>") {
       }
       if (req.path.endsWith(".json")) {
         try {
-          JSON.parse(buf.toString("utf8"));
+          const parsed = JSON.parse(buf.toString("utf8"));
+          validateAssetJsonStructure(req.field, req.path, parsed, errors);
         } catch (err) {
           errors.push(`Invalid JSON in bundle asset ${req.path}: ${err.message}`);
         }
@@ -374,6 +486,7 @@ export function validateReapetBundle(bundle, sourceLabel = "<bundle>") {
         name: bundle.manifest.name,
         rendererKind: bundle.manifest.rendererKind,
         fileCount: entries.length,
+        totalFileCount,
         totalBytes,
         decoded,
       };
@@ -381,6 +494,21 @@ export function validateReapetBundle(bundle, sourceLabel = "<bundle>") {
   }
 
   throw new Error(`Validation failed for ${sourceLabel}:\n  - ${errors.join("\n  - ")}`);
+}
+
+function readBundleJsonSafe(filePath) {
+  const abs = path.resolve(filePath);
+  if (!fs.existsSync(abs)) {
+    throw new Error(`Target not found: ${filePath}`);
+  }
+  const stat = fs.statSync(abs);
+  if (!stat.isFile()) {
+    throw new Error(`Expected a regular file: ${filePath}`);
+  }
+  if (stat.size > MAX_RAW_BUNDLE_BYTES) {
+    throw new Error(`Bundle file ${filePath} exceeds raw size cap (${stat.size} > ${MAX_RAW_BUNDLE_BYTES} bytes)`);
+  }
+  return JSON.parse(fs.readFileSync(abs, "utf8"));
 }
 
 export function validateTarget(targetPath) {
@@ -392,8 +520,7 @@ export function validateTarget(targetPath) {
   if (stat.isDirectory()) {
     return validatePetDirectory(abs);
   }
-  const raw = fs.readFileSync(abs, "utf8");
-  const bundle = JSON.parse(raw);
+  const bundle = readBundleJsonSafe(abs);
   return validateReapetBundle(bundle, targetPath);
 }
 
@@ -430,30 +557,81 @@ export function packPet(petDir, outPath) {
   };
 }
 
+function assertSafeUnpackDestination(canonicalOut, relPath) {
+  const segments = relPath.split("/");
+  let current = canonicalOut;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    current = path.join(current, seg);
+    const isFinal = i === segments.length - 1;
+    if (fs.existsSync(current)) {
+      const lstat = fs.lstatSync(current);
+      if (lstat.isSymbolicLink()) {
+        throw new Error(`Refusing to unpack through symlink at "${path.relative(canonicalOut, current)}"`);
+      }
+      if (isFinal) {
+        if (lstat.isDirectory()) {
+          throw new Error(`Refusing to overwrite directory with file at "${relPath}"`);
+        }
+      } else if (!lstat.isDirectory()) {
+        throw new Error(`Expected directory at "${path.relative(canonicalOut, current)}"`);
+      }
+      const realCurrent = fs.realpathSync(current);
+      if (realCurrent !== canonicalOut && !realCurrent.startsWith(canonicalOut + path.sep)) {
+        throw new Error(`Refusing path traversal write outside target directory: ${relPath}`);
+      }
+    } else {
+      const parentReal = fs.realpathSync(path.dirname(current));
+      if (parentReal !== canonicalOut && !parentReal.startsWith(canonicalOut + path.sep)) {
+        throw new Error(`Refusing path traversal outside target directory: ${relPath}`);
+      }
+      break;
+    }
+  }
+  const dest = path.resolve(canonicalOut, relPath);
+  if (!dest.startsWith(canonicalOut + path.sep)) {
+    throw new Error(`Refusing path traversal write outside target directory: ${relPath}`);
+  }
+  return dest;
+}
+
 export function unpackPet(inPath, outDir) {
-  const absIn = path.resolve(inPath);
-  const bundle = JSON.parse(fs.readFileSync(absIn, "utf8"));
+  const bundle = readBundleJsonSafe(inPath);
   const info = validateReapetBundle(bundle, inPath);
 
   const absOut = path.resolve(outDir);
-  fs.mkdirSync(absOut, { recursive: true });
+  if (fs.existsSync(absOut)) {
+    const lstat = fs.lstatSync(absOut);
+    if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+      throw new Error(`Destination must be a real directory (not a symlink or file): ${outDir}`);
+    }
+  } else {
+    fs.mkdirSync(absOut, { recursive: true });
+  }
+  const canonicalOut = fs.realpathSync(absOut);
 
-  fs.writeFileSync(
-    path.join(absOut, "pet.manifest.json"),
-    JSON.stringify(bundle.manifest, null, 2) + "\n",
-    "utf8",
-  );
-
+  // Preflight symlink & canonical path checks for every file BEFORE creating/writing anything
+  const manifestDest = assertSafeUnpackDestination(canonicalOut, "pet.manifest.json");
+  const fileWrites = [];
   for (const [relPath, buf] of info.decoded.entries()) {
-    const dest = path.resolve(absOut, relPath);
-    if (!dest.startsWith(absOut + path.sep)) {
+    if (relPath === "pet.manifest.json") continue;
+    const dest = assertSafeUnpackDestination(canonicalOut, relPath);
+    fileWrites.push({ relPath, dest, buf });
+  }
+
+  fs.writeFileSync(manifestDest, JSON.stringify(bundle.manifest, null, 2) + "\n", "utf8");
+
+  for (const { relPath, dest, buf } of fileWrites) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    // Re-verify parent & target after mkdirSync to prevent intermediate race/symlink creation
+    const realParent = fs.realpathSync(path.dirname(dest));
+    if (realParent !== canonicalOut && !realParent.startsWith(canonicalOut + path.sep)) {
       throw new Error(`Refusing path traversal write outside target directory: ${relPath}`);
     }
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(dest, buf);
   }
 
-  return validatePetDirectory(absOut);
+  return validatePetDirectory(canonicalOut);
 }
 
 function printUsage() {

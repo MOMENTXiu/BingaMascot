@@ -4,7 +4,8 @@
  * Universal Pet Pack under `app/public/assets/pets/pig/`.
  *
  * Usage:
- *   node app/tools/convert_pig_pet.mjs [--src <Pig_Live2D_dir>] [--out <out_dir>]
+ *   node app/tools/convert_pig_pet.mjs --src <path/to/Pig_Live2D> [--out <out_dir>]
+ *   PIG_LIVE2D_DIR=<path/to/Pig_Live2D> node app/tools/convert_pig_pet.mjs
  */
 
 import fs from "node:fs";
@@ -13,11 +14,24 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKTREE_ROOT = path.resolve(__dirname, "../..");
-const DEFAULT_SRC = "/Users/memoless/CodeSpace/Processing_Project/temp/REA-Clack/Pig_Live2D";
 const DEFAULT_OUT = path.join(WORKTREE_ROOT, "app/public/assets/pets/pig");
 
+function resolveDefaultSrc() {
+  const candidates = [
+    process.env.PIG_LIVE2D_DIR,
+    path.join(WORKTREE_ROOT, "Pig_Live2D"),
+    path.resolve(WORKTREE_ROOT, "../Pig_Live2D"),
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, "model/Pig_Live2D.rig.json"))) {
+      return path.resolve(dir);
+    }
+  }
+  return "";
+}
+
 function parseArgs(argv) {
-  let src = DEFAULT_SRC;
+  let src = "";
   let out = DEFAULT_OUT;
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === "--src" && argv[i + 1]) {
@@ -25,6 +39,14 @@ function parseArgs(argv) {
     } else if (argv[i] === "--out" && argv[i + 1]) {
       out = path.resolve(argv[++i]);
     }
+  }
+  if (!src) {
+    src = resolveDefaultSrc();
+  }
+  if (!src || !fs.existsSync(path.join(src, "model/Pig_Live2D.rig.json"))) {
+    throw new Error(
+      "Pig_Live2D source directory not found. Pass --src <path/to/Pig_Live2D> or set PIG_LIVE2D_DIR.",
+    );
   }
   return { src, out };
 }
@@ -407,7 +429,7 @@ function convertPig(srcDir, outDir) {
       leftHandBone: "Paw_Left",
       rightArmBone: "Arm_Right",
       rightHandBone: "Paw_Right",
-      maxReach: 360,
+      maxReach: 520,
       stretchLimit: 4.6,
       handAimScale: 0.25,
     },

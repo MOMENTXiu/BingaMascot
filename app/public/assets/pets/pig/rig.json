@@ -13209,7 +13209,7 @@
     "leftHandBone": "Paw_Left",
     "rightArmBone": "Arm_Right",
     "rightHandBone": "Paw_Right",
-    "maxReach": 360,
+    "maxReach": 520,
     "stretchLimit": 4.6,
     "handAimScale": 0.25
   },
