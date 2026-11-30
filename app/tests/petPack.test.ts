@@ -3403,4 +3403,205 @@ describe("Codex 审查回归测试", () => {
       cleanup();
     }
   });
+
+  it("Round 13 回归: 满配额首次导入报错不静默成功、回滚亦失败时不保留内存幽灵包、且拦截无效 rig.signalMap/boneBindings/physicsChains", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    const prevBroadcast = (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+    const prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+    try {
+      // 1. validateReapetBundle 严格拦截 rig.signalMap / boneBindings / physicsChains 损坏条目
+      const bingoBase = await buildBuiltinReapetBundle("bingo");
+      const rigBase = JSON.parse(bingoBase.files["rig.json"]!.content) as Record<string, unknown>;
+
+      const badSignalMapBundle = {
+        ...bingoBase,
+        manifest: { ...bingoBase.manifest, id: "bad_signal_map" },
+        files: {
+          ...bingoBase.files,
+          "rig.json": { encoding: "utf8" as const, content: JSON.stringify({ ...rigBase, signalMap: [null] }) },
+        },
+      };
+      const resSignal = validateReapetBundle(badSignalMapBundle);
+      expect(resSignal.ok).toBe(false);
+      if (!resSignal.ok) {
+        expect(resSignal.error).toContain("signalMap[0]");
+      }
+
+      const badBoneBindingsBundle = {
+        ...bingoBase,
+        manifest: { ...bingoBase.manifest, id: "bad_bone_bindings" },
+        files: {
+          ...bingoBase.files,
+          "rig.json": {
+            encoding: "utf8" as const,
+            content: JSON.stringify({
+              ...rigBase,
+              boneBindings: { Body: [null] },
+            }),
+          },
+        },
+      };
+      const resBoneBindings = validateReapetBundle(badBoneBindingsBundle);
+      expect(resBoneBindings.ok).toBe(false);
+      if (!resBoneBindings.ok) {
+        expect(resBoneBindings.error).toContain("boneBindings");
+      }
+
+      const badPhysicsChainsBundle = {
+        ...bingoBase,
+        manifest: { ...bingoBase.manifest, id: "bad_physics_chains" },
+        files: {
+          ...bingoBase.files,
+          "rig.json": { encoding: "utf8" as const, content: JSON.stringify({ ...rigBase, physicsChains: [null] }) },
+        },
+      };
+      const resPhysics = validateReapetBundle(badPhysicsChainsBundle);
+      expect(resPhysics.ok).toBe(false);
+      if (!resPhysics.ok) {
+        expect(resPhysics.error).toContain("physicsChains[0]");
+      }
+
+      // 2. 无 IndexedDB 下：首次导入遇满配额 localStorage 拒绝静默成功；而 localStorage 缺失/不可读仍降级内存模式
+      const catBase = await buildBuiltinReapetBundle("black");
+      delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: {} });
+
+      // 2a. localStorage === undefined 时仍可降级到共享内存模式
+      delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+      vi.resetModules();
+      const { PreviewPetPackAdapter: MemMod } = await import("../src/adapters/previewPetPackAdapter");
+      const memAdapter = new MemMod("/assets/pets", "round13-no-ls");
+      await memAdapter.importPack({
+        ...catBase,
+        manifest: { ...catBase.manifest, id: "mem_fallback_cat", name: "Memory Fallback Cat" },
+      });
+      expect((await memAdapter.listPacks()).map((p) => p.id)).toEqual(["mem_fallback_cat"]);
+      memAdapter.dispose();
+
+      // 2b. localStorage 存在但满配额：首次导入必须抛错，且内存不保留、不触发变更通知
+      const lsKey = "round13-full-first-and-rollback-fail";
+      const lsBacking = new Map<string, string>();
+      const totalChars = () =>
+        Array.from(lsBacking.entries()).reduce((acc, [k, v]) => acc + k.length + v.length, 0);
+      let quotaLimit = 32; // 已满，首次写入必定触发 QuotaExceededError
+      let onRemoveHook: ((k: string) => void) | null = null;
+
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          get length() {
+            return lsBacking.size;
+          },
+          key: (idx: number) => Array.from(lsBacking.keys())[idx] ?? null,
+          getItem: (k: string) => lsBacking.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            const prevLen = lsBacking.has(k) ? k.length + lsBacking.get(k)!.length : 0;
+            const nextTotal = totalChars() - prevLen + k.length + v.length;
+            if (nextTotal > quotaLimit) {
+              throw new Error("QuotaExceededError: localStorage full");
+            }
+            lsBacking.set(k, v);
+          },
+          removeItem: (k: string) => {
+            const deleted = lsBacking.delete(k);
+            if (deleted && onRemoveHook) {
+              onRemoveHook(k);
+            }
+          },
+        },
+      });
+
+      vi.resetModules();
+      const { PreviewPetPackAdapter: FullMod } = await import("../src/adapters/previewPetPackAdapter");
+      const fullAdapter = new FullMod("/assets/pets", lsKey);
+      const firstImportListener = vi.fn();
+      const unlistenFirst = await fullAdapter.onPacksChanged(firstImportListener);
+
+      await expect(
+        fullAdapter.importPack({
+          ...catBase,
+          manifest: { ...catBase.manifest, id: "first_full_cat", name: "First Full Cat" },
+        }),
+      ).rejects.toThrow("浏览器本地存储空间不足，无法保存角色包");
+      expect(firstImportListener).not.toHaveBeenCalled();
+      expect(await fullAdapter.listPacks()).toEqual([]);
+      await expect(fullAdapter.readPack("first_full_cat")).rejects.toThrow("未找到角色包");
+      unlistenFirst();
+
+      // 3. 替换重试与备份回滚同时因其他标签页抢占配额而失败时：importPack 拒绝且内存不残留幽灵包，与重载视图一致
+      quotaLimit = Number.POSITIVE_INFINITY;
+      await fullAdapter.importPack({
+        ...catBase,
+        manifest: {
+          ...catBase.manifest,
+          id: "ghost_check_cat",
+          name: "Original Durable Cat",
+          subtitle: "v".repeat(300),
+        },
+      });
+      const durableKey = Array.from(lsBacking.keys()).find((k) =>
+        k.startsWith(`${lsKey}:op:ghost_check_cat:`),
+      );
+      expect(durableKey).toBeTruthy();
+
+      const originalChars = totalChars();
+      // 设配额为刚好容纳原包（或同等大小略小替换），首次 setItem 失败后进入 compactLocalStorageForId
+      quotaLimit = originalChars + 200;
+      let stoleQuota = false;
+      onRemoveHook = (k: string) => {
+        if (k === durableKey && !stoleQuota) {
+          stoleQuota = true;
+          // 模拟无 Web Locks 下另一标签页立刻占满刚释放的配额，导致后续替换重试与备份恢复都失败
+          lsBacking.set("other_tab:steal_quota", "s".repeat(originalChars));
+        }
+      };
+
+      const listener = vi.fn();
+      const unlistenReplace = await fullAdapter.onPacksChanged(listener);
+      await expect(
+        fullAdapter.importPack({
+          ...catBase,
+          manifest: {
+            ...catBase.manifest,
+            id: "ghost_check_cat",
+            name: "Same Size Replacement",
+            subtitle: "r".repeat(250),
+          },
+        }),
+      ).rejects.toThrow("浏览器本地存储空间不足，无法替换角色包");
+      expect(stoleQuota).toBe(true);
+      expect(listener).toHaveBeenCalled();
+      // 内存绝不能保留幽灵包（必须与持久化视图一致）
+      expect(await fullAdapter.listPacks()).toEqual([]);
+      await expect(fullAdapter.readPack("ghost_check_cat")).rejects.toThrow("未找到角色包");
+      unlistenReplace();
+      fullAdapter.dispose();
+
+      // 独立重载验证同样无幽灵包
+      vi.resetModules();
+      const { PreviewPetPackAdapter: FreshMod } = await import("../src/adapters/previewPetPackAdapter");
+      const reloaded = new FreshMod("/assets/pets", lsKey);
+      expect(await reloaded.listPacks()).toEqual([]);
+      reloaded.dispose();
+    } finally {
+      if (prevNavigatorDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavigatorDesc);
+      } else {
+        delete (globalThis as unknown as { navigator?: unknown }).navigator;
+      }
+      if (prevLocalStorageDesc) {
+        Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
+      } else {
+        delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+      }
+      if (prevBroadcast === undefined) {
+        delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      } else {
+        (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = prevBroadcast;
+      }
+      cleanup();
+    }
+  });
 });
