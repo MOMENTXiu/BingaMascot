@@ -27,7 +27,7 @@ impl PermissionPipeline {
         }
     }
 
-    /// 按能力发现决定是否触发输入监控授权请求，并返回最新输入快照。
+    /// 按能力发现触发输入监控授权请求；若系统未弹窗导致仍缺权限，则自动打开隐私设置兜底。
     pub fn request_input_monitoring(&self) -> InputFrame {
         if !self
             .input_gateway
@@ -38,6 +38,13 @@ impl PermissionPipeline {
                 == CapabilityState::PermissionRequired
         {
             self.input_gateway.request_input_monitoring();
+            if self
+                .input_gateway
+                .capability_state(InputCapability::InputMonitoringPermission)
+                == CapabilityState::PermissionRequired
+            {
+                let _ = self.input_gateway.open_privacy_settings();
+            }
         }
         self.input_gateway.snapshot_frame()
     }
@@ -83,29 +90,36 @@ mod tests {
     use std::sync::Mutex;
 
     struct MockInputGateway {
-        perm_cap: CapabilityState,
+        perm_cap: Mutex<CapabilityState>,
+        grant_on_request: bool,
         requests: AtomicUsize,
         open_calls: AtomicUsize,
         fail_open: bool,
     }
 
     impl MockInputGateway {
-        fn new(perm_cap: CapabilityState, fail_open: bool) -> Self {
+        fn new(perm_cap: CapabilityState, grant_on_request: bool, fail_open: bool) -> Self {
             Self {
-                perm_cap,
+                perm_cap: Mutex::new(perm_cap),
+                grant_on_request,
                 requests: AtomicUsize::new(0),
                 open_calls: AtomicUsize::new(0),
                 fail_open,
             }
         }
+
+        fn current_cap(&self) -> CapabilityState {
+            *self.perm_cap.lock().unwrap()
+        }
     }
 
     impl InputPermissionGateway for MockInputGateway {
         fn capability_state(&self, cap: InputCapability) -> CapabilityState {
+            let current = self.current_cap();
             match cap {
-                InputCapability::InputMonitoringPermission => self.perm_cap,
+                InputCapability::InputMonitoringPermission => current,
                 InputCapability::TrackpadGesture => {
-                    if self.perm_cap == CapabilityState::Unsupported {
+                    if current == CapabilityState::Unsupported {
                         CapabilityState::Unsupported
                     } else {
                         CapabilityState::Available
@@ -116,7 +130,8 @@ mod tests {
         }
 
         fn snapshot_frame(&self) -> InputFrame {
-            let supported = self.perm_cap != CapabilityState::Unsupported;
+            let current = self.current_cap();
+            let supported = current != CapabilityState::Unsupported;
             InputFrame {
                 seq: 0,
                 keys: vec![],
@@ -129,11 +144,11 @@ mod tests {
                 typing_active: false,
                 paused: false,
                 permissions: Permissions {
-                    input_monitoring: self.perm_cap == CapabilityState::Available,
+                    input_monitoring: current == CapabilityState::Available,
                     accessibility: false,
                     supported,
                     listener_running: false,
-                    message: if self.perm_cap == CapabilityState::PermissionRequired {
+                    message: if current == CapabilityState::PermissionRequired {
                         "需要授权".into()
                     } else {
                         String::new()
@@ -144,6 +159,9 @@ mod tests {
 
         fn request_input_monitoring(&self) {
             self.requests.fetch_add(1, Ordering::Relaxed);
+            if self.grant_on_request {
+                *self.perm_cap.lock().unwrap() = CapabilityState::Available;
+            }
         }
 
         fn open_privacy_settings(&self) -> Result<(), AppError> {
@@ -213,9 +231,10 @@ mod tests {
     }
 
     #[test]
-    fn request_input_monitoring_invokes_gateway_when_permission_required() {
+    fn request_input_monitoring_falls_back_to_open_privacy_when_still_required() {
         let input = Arc::new(MockInputGateway::new(
             CapabilityState::PermissionRequired,
+            false,
             false,
         ));
         let tray = Arc::new(MockTray::default());
@@ -227,13 +246,35 @@ mod tests {
 
         let frame = pipeline.request_input_monitoring();
         assert_eq!(input.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(input.open_calls.load(Ordering::Relaxed), 1);
         assert!(!frame.permissions.input_monitoring);
         assert_eq!(frame.permissions.message, "需要授权");
     }
 
     #[test]
+    fn request_input_monitoring_skips_privacy_fallback_when_granted() {
+        let input = Arc::new(MockInputGateway::new(
+            CapabilityState::PermissionRequired,
+            true,
+            false,
+        ));
+        let tray = Arc::new(MockTray::default());
+        let notifier = Arc::new(MockNotifier::default());
+        let pipeline = PermissionPipeline::new(input.clone(), tray, notifier);
+
+        let frame = pipeline.request_input_monitoring();
+        assert_eq!(input.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(input.open_calls.load(Ordering::Relaxed), 0);
+        assert!(frame.permissions.input_monitoring);
+    }
+
+    #[test]
     fn unsupported_extended_capabilities_degrade_naturally() {
-        let input = Arc::new(MockInputGateway::new(CapabilityState::Unsupported, true));
+        let input = Arc::new(MockInputGateway::new(
+            CapabilityState::Unsupported,
+            false,
+            true,
+        ));
         let tray = Arc::new(MockTray::default());
         let notifier = Arc::new(MockNotifier::default());
         let pipeline = PermissionPipeline::new(input.clone(), tray, notifier);
@@ -243,6 +284,7 @@ mod tests {
 
         let frame = pipeline.request_input_monitoring();
         assert_eq!(input.requests.load(Ordering::Relaxed), 0);
+        assert_eq!(input.open_calls.load(Ordering::Relaxed), 0);
         assert!(!frame.permissions.supported);
 
         // Unsupported 平台调用 open_privacy_settings 应自然降级成功且不触发系统命令
@@ -254,6 +296,7 @@ mod tests {
     fn open_privacy_settings_propagates_execution_failure_when_supported() {
         let input = Arc::new(MockInputGateway::new(
             CapabilityState::PermissionRequired,
+            false,
             true,
         ));
         let tray = Arc::new(MockTray::default());
@@ -271,6 +314,7 @@ mod tests {
     fn sync_input_health_updates_tray_alert_tooltip_and_panel_status() {
         let input = Arc::new(MockInputGateway::new(
             CapabilityState::PermissionRequired,
+            false,
             false,
         ));
         let tray = Arc::new(MockTray::default());

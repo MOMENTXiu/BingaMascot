@@ -46,14 +46,16 @@ pub fn run() {
         ])
         .setup(|app| composition::bootstrap(app))
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { .. } = event {
+            if let WindowEvent::CloseRequested { api, .. } = event {
                 match window.label() {
                     settings_window_adapter::SETTINGS_LABEL => {
-                        // 设置窗口关闭 → 隐藏(保活)
+                        // 设置窗口关闭 → 阻止销毁并隐藏(保活)
+                        api.prevent_close();
                         settings_window_adapter::on_close_requested(window);
                     }
                     "main" => {
-                        // 主窗关闭请求:桌宠退出统一走 quit_app,防止误关
+                        // 主窗关闭请求:阻止销毁并隐藏，桌宠退出统一走 quit_app
+                        api.prevent_close();
                         let _ = window.hide();
                         let _ = window.app_handle().emit("pet-action", "hide");
                     }
