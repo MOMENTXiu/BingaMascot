@@ -1,10 +1,11 @@
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import js from "@eslint/js";
 import tseslint from "typescript-eslint";
 
 const APP_ROOT = path.dirname(fileURLToPath(import.meta.url));
-const SRC_ROOT = path.resolve(APP_ROOT, "src");
+const DEFAULT_SRC_ROOT = path.resolve(APP_ROOT, "src");
 
 const TAURI_PATTERN = {
   regex: "^@tauri-apps(/|$)",
@@ -50,7 +51,18 @@ const ALLOWED_LAYER_TARGETS = {
   other: null,
 };
 
+const CLIENT_LAYER_LIST = [
+  "types",
+  "ports",
+  "abilities",
+  "activities",
+  "presentation",
+  "adapters",
+];
+
+const CLIENT_ENTRYPOINTS = new Set(["main.ts", "settings/main.ts", "settings.ts"]);
 const ENTRYPOINT_STEMS = new Set(["main", "settings/main", "settings"]);
+const SOURCE_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 
 function toPosix(p) {
   return p.split(path.sep).join("/");
@@ -73,7 +85,96 @@ function stripQueryAndHash(specifier) {
   return idx === -1 ? specifier : specifier.slice(0, idx);
 }
 
-function resolveGlobBaseDir(fileAbs, baseStr) {
+function isTauriSpecifier(specifier, stripQuery = true) {
+  const clean = stripQuery ? stripQueryAndHash(specifier) : specifier;
+  return clean === "@tauri-apps" || clean.startsWith("@tauri-apps/");
+}
+
+function expandGlobBraces(pattern) {
+  const results = [];
+  function expand(pat) {
+    let start = -1;
+    let depth = 0;
+    let commas = [];
+    for (let i = 0; i < pat.length; i += 1) {
+      const ch = pat[i];
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === "{") {
+        if (depth === 0) {
+          start = i;
+          commas = [];
+        }
+        depth += 1;
+      } else if (ch === "," && depth === 1) {
+        commas.push(i);
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0 && start !== -1) {
+          const prefix = pat.slice(0, start);
+          const suffix = pat.slice(i + 1);
+          const inner = pat.slice(start + 1, i);
+          if (commas.length === 0) {
+            expand(prefix + inner + suffix);
+            return;
+          }
+          const cleanParts = [];
+          let cursor = start + 1;
+          for (const cIdx of commas) {
+            cleanParts.push(pat.slice(cursor, cIdx));
+            cursor = cIdx + 1;
+          }
+          cleanParts.push(pat.slice(cursor, i));
+          for (const alt of cleanParts) {
+            expand(prefix + alt + suffix);
+          }
+          return;
+        }
+      }
+    }
+    results.push(pat);
+  }
+  expand(pattern);
+  return results;
+}
+
+function globToRegExp(globPosix) {
+  const normalized = globPosix.replace(/^\.\//, "");
+  let re = "^";
+  let i = 0;
+  while (i < normalized.length) {
+    const ch = normalized[i];
+    if (ch === "*") {
+      if (normalized[i + 1] === "*") {
+        if (normalized[i + 2] === "/") {
+          re += "(?:.+/)?";
+          i += 3;
+        } else {
+          re += ".*";
+          i += 2;
+        }
+      } else {
+        re += "[^/]*";
+        i += 1;
+      }
+    } else if (ch === "?") {
+      re += "[^/]";
+      i += 1;
+    } else if ("\\^$.|+()[]{}".includes(ch)) {
+      re += `\\${ch}`;
+      i += 1;
+    } else {
+      re += ch;
+      i += 1;
+    }
+  }
+  re += "$";
+  return new RegExp(re);
+}
+
+function resolveGlobBaseDir(fileAbs, baseStr, srcRoot) {
   const cleanBase = stripQueryAndHash(baseStr);
   if (
     cleanBase.startsWith("./") ||
@@ -84,44 +185,121 @@ function resolveGlobBaseDir(fileAbs, baseStr) {
     return path.resolve(path.dirname(fileAbs), cleanBase);
   }
   if (cleanBase.startsWith("@/")) {
-    return path.resolve(SRC_ROOT, cleanBase.slice(2));
+    return path.resolve(srcRoot, cleanBase.slice(2));
   }
   if (cleanBase.startsWith("/src/")) {
-    return path.resolve(SRC_ROOT, cleanBase.slice("/src/".length));
+    return path.resolve(srcRoot, cleanBase.slice("/src/".length));
   }
   if (cleanBase === "/src") {
-    return SRC_ROOT;
+    return srcRoot;
   }
   return path.resolve(path.dirname(fileAbs), cleanBase);
 }
 
-function resolveRelFromSrc(fileAbs, specifier, baseDirAbs = null) {
-  const clean = stripQueryAndHash(specifier.replace(/^!+/, ""));
-  const wildcardIdx = clean.search(/[*?[{]/);
-  const staticPart = wildcardIdx === -1 ? clean : clean.slice(0, wildcardIdx);
+function normalizeGlobPatternFromSrc(fileAbs, rawPattern, srcRoot, baseDirAbs) {
+  const isNegated = rawPattern.startsWith("!");
+  const body = isNegated ? rawPattern.slice(1) : rawPattern;
+  const expandedList = expandGlobBraces(body);
+  const out = [];
 
-  let targetAbs = null;
-  if (
-    staticPart.startsWith("./") ||
-    staticPart.startsWith("../") ||
-    staticPart === "." ||
-    staticPart === ".."
-  ) {
-    targetAbs = path.resolve(baseDirAbs ?? path.dirname(fileAbs), staticPart);
-  } else if (staticPart.startsWith("@/")) {
-    targetAbs = path.resolve(SRC_ROOT, staticPart.slice(2));
-  } else if (staticPart.startsWith("/src/")) {
-    targetAbs = path.resolve(SRC_ROOT, staticPart.slice("/src/".length));
-  } else if (staticPart === "/src") {
-    targetAbs = SRC_ROOT;
-  } else if (baseDirAbs) {
-    targetAbs = path.resolve(baseDirAbs, staticPart || ".");
-  } else {
-    return { rel: null, hasWildcard: wildcardIdx !== -1 };
+  for (const pat of expandedList) {
+    if (isTauriSpecifier(pat, false)) {
+      out.push({ isNegated, isTauri: true, outsideSrc: false, normalized: pat });
+      continue;
+    }
+
+    let anchorAbs;
+    let relPat;
+    if (pat.startsWith("/src/")) {
+      anchorAbs = srcRoot;
+      relPat = pat.slice("/src/".length);
+    } else if (pat === "/src") {
+      anchorAbs = srcRoot;
+      relPat = "";
+    } else if (pat.startsWith("@/")) {
+      anchorAbs = srcRoot;
+      relPat = pat.slice(2);
+    } else if (pat.startsWith("/")) {
+      out.push({ isNegated, isTauri: false, outsideSrc: true, normalized: pat });
+      continue;
+    } else {
+      anchorAbs = baseDirAbs ?? path.dirname(fileAbs);
+      relPat = pat;
+    }
+
+    const anchorRel = toPosix(path.relative(srcRoot, anchorAbs));
+    if (anchorRel.startsWith("../")) {
+      out.push({ isNegated, isTauri: false, outsideSrc: true, normalized: pat });
+      continue;
+    }
+
+    const joined = anchorRel ? `${anchorRel}/${relPat}` : relPat;
+    const normalized = path.posix.normalize(joined).replace(/^\.\//, "");
+    if (normalized === ".." || normalized.startsWith("../")) {
+      out.push({ isNegated, isTauri: false, outsideSrc: true, normalized });
+      continue;
+    }
+    out.push({ isNegated, isTauri: false, outsideSrc: false, normalized });
   }
 
-  const rel = toPosix(path.relative(SRC_ROOT, targetAbs));
-  return { rel: rel.startsWith("../") ? null : rel, hasWildcard: wildcardIdx !== -1 };
+  return out;
+}
+
+function collectClientRelPaths(srcRoot) {
+  const results = [];
+  if (!fs.existsSync(srcRoot)) return results;
+  try {
+    if (!fs.statSync(srcRoot).isDirectory()) return results;
+  } catch {
+    return results;
+  }
+  function walk(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (
+        entry.name === "node_modules" ||
+        entry.name === "dist" ||
+        entry.name === ".git"
+      ) {
+        continue;
+      }
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (
+        entry.isFile() &&
+        !entry.name.endsWith(".d.ts") &&
+        SOURCE_EXTS.has(path.extname(entry.name))
+      ) {
+        results.push(toPosix(path.relative(srcRoot, full)));
+      }
+    }
+  }
+  walk(srcRoot);
+  return results;
+}
+
+function resolveRelFromSrc(fileAbs, specifier, srcRoot) {
+  const clean = stripQueryAndHash(specifier);
+  let targetAbs = null;
+  if (
+    clean.startsWith("./") ||
+    clean.startsWith("../") ||
+    clean === "." ||
+    clean === ".."
+  ) {
+    targetAbs = path.resolve(path.dirname(fileAbs), clean);
+  } else if (clean.startsWith("@/")) {
+    targetAbs = path.resolve(srcRoot, clean.slice(2));
+  } else if (clean.startsWith("/src/")) {
+    targetAbs = path.resolve(srcRoot, clean.slice("/src/".length));
+  } else if (clean === "/src") {
+    targetAbs = srcRoot;
+  } else {
+    return null;
+  }
+
+  const rel = toPosix(path.relative(srcRoot, targetAbs));
+  return rel.startsWith("../") ? null : rel;
 }
 
 function inspectGlobOptions(optionsNode) {
@@ -198,52 +376,22 @@ const archBoundariesPlugin = {
         schema: [],
       },
       create(context) {
+        const effectiveAppRoot = context.cwd || APP_ROOT;
+        const srcRoot = fs.existsSync(path.resolve(effectiveAppRoot, "src"))
+          ? path.resolve(effectiveAppRoot, "src")
+          : DEFAULT_SRC_ROOT;
         const rawFilename = context.filename ?? "";
         const fileAbs = path.isAbsolute(rawFilename)
           ? rawFilename
-          : path.resolve(APP_ROOT, rawFilename);
-        const relFile = toPosix(path.relative(SRC_ROOT, fileAbs));
+          : path.resolve(effectiveAppRoot, rawFilename);
+        const relFile = toPosix(path.relative(srcRoot, fileAbs));
         if (relFile.startsWith("../")) {
           return {};
         }
 
         const sourceLayer = classifyLayer(relFile);
 
-        function checkSpecifier(node, specifier, kind, baseDirAbs = null) {
-          const clean = stripQueryAndHash(specifier.replace(/^!+/, ""));
-          if (clean === "@tauri-apps" || clean.startsWith("@tauri-apps/")) {
-            if (sourceLayer !== "adapters" && sourceLayer !== "entrypoint") {
-              context.report({
-                node,
-                message: `Layer '${sourceLayer}' (${kind}) must not import '@tauri-apps/*'.`,
-              });
-            }
-            return true;
-          }
-
-          const { rel: targetRel, hasWildcard } = resolveRelFromSrc(fileAbs, specifier, baseDirAbs);
-          if (targetRel === null) {
-            if (kind === "glob" && sourceLayer !== "entrypoint") {
-              context.report({
-                node,
-                message: `Glob pattern '${specifier}' outside src/ cannot be verified against layer boundaries.`,
-              });
-              return true;
-            }
-            return false;
-          }
-
-          if (targetRel === "" && hasWildcard) {
-            if (sourceLayer !== "entrypoint") {
-              context.report({
-                node,
-                message: `Layer '${sourceLayer}' cannot use root-level import.meta.glob('${specifier}').`,
-              });
-              return true;
-            }
-            return false;
-          }
-
+        function checkTargetRel(node, targetRel, kind) {
           const targetLayer = classifyLayer(targetRel);
           if (targetLayer === "entrypoint" && sourceLayer !== "entrypoint") {
             context.report({
@@ -278,28 +426,41 @@ const archBoundariesPlugin = {
           return false;
         }
 
-        function checkDynamicExpr(node, expr, kind, baseDirAbs = null) {
-          if (!expr) return;
-          if (expr.type === "ArrayExpression") {
-            for (const el of expr.elements) {
-              if (el) checkDynamicExpr(el, el, kind, baseDirAbs);
+        function checkSpecifier(node, specifier, kind) {
+          if (isTauriSpecifier(specifier)) {
+            if (sourceLayer !== "adapters" && sourceLayer !== "entrypoint") {
+              context.report({
+                node,
+                message: `Layer '${sourceLayer}' (${kind}) must not import '@tauri-apps/*'.`,
+              });
             }
-            return;
+            return true;
           }
+
+          const targetRel = resolveRelFromSrc(fileAbs, specifier, srcRoot);
+          if (targetRel === null) {
+            return false;
+          }
+
+          return checkTargetRel(node, targetRel, kind);
+        }
+
+        function checkDynamicImport(node, expr, kind) {
+          if (!expr) return;
           if (expr.type === "Literal" && typeof expr.value === "string") {
-            checkSpecifier(node, expr.value, kind, baseDirAbs);
+            checkSpecifier(node, expr.value, kind);
             return;
           }
           if (expr.type === "TemplateLiteral" && expr.expressions.length === 0) {
             const text = expr.quasis[0]?.value.cooked ?? expr.quasis[0]?.value.raw ?? "";
-            checkSpecifier(node, text, kind, baseDirAbs);
+            checkSpecifier(node, text, kind);
             return;
           }
 
           const fragments = extractExprFragments(expr);
           const prefix = extractLeadingPrefix(expr);
           if (
-            prefix.startsWith("@tauri-apps") ||
+            isTauriSpecifier(prefix) ||
             fragments.some((f) => f.includes("@tauri-apps")) ||
             fragments.join("").includes("@tauri-apps")
           ) {
@@ -313,9 +474,9 @@ const archBoundariesPlugin = {
           }
 
           if (prefix) {
-            const { rel } = resolveRelFromSrc(fileAbs, prefix, baseDirAbs);
+            const rel = resolveRelFromSrc(fileAbs, prefix, srcRoot);
             if (rel !== null && rel !== "") {
-              if (checkSpecifier(node, prefix, kind, baseDirAbs)) {
+              if (checkTargetRel(node, rel, kind)) {
                 return;
               }
               const targetLayer = classifyLayer(rel);
@@ -330,6 +491,151 @@ const archBoundariesPlugin = {
               node,
               message: `Non-literal ${kind} in layer '${sourceLayer}' cannot be statically verified against layer boundaries.`,
             });
+          }
+        }
+
+        function checkGlobCall(callNode) {
+          const globOpts = inspectGlobOptions(callNode.arguments[1]);
+          if (globOpts.status === "unsafe") {
+            if (sourceLayer !== "entrypoint") {
+              context.report({
+                node: callNode.arguments[1] ?? callNode,
+                message: `import.meta.glob options in layer '${sourceLayer}' contain non-static base or spread options.`,
+              });
+            }
+            return;
+          }
+
+          let baseDirAbs = null;
+          if (globOpts.status === "static" && globOpts.base !== null) {
+            if (isTauriSpecifier(globOpts.base)) {
+              if (sourceLayer !== "adapters" && sourceLayer !== "entrypoint") {
+                context.report({
+                  node: callNode.arguments[1] ?? callNode,
+                  message: `Layer '${sourceLayer}' (glob) must not target '@tauri-apps/*' via base option.`,
+                });
+              }
+              return;
+            }
+            baseDirAbs = resolveGlobBaseDir(fileAbs, globOpts.base, srcRoot);
+            const baseRel = toPosix(path.relative(srcRoot, baseDirAbs));
+            if (baseRel.startsWith("../")) {
+              if (sourceLayer !== "entrypoint") {
+                context.report({
+                  node: callNode.arguments[1] ?? callNode,
+                  message: `import.meta.glob 'base' in layer '${sourceLayer}' resolves outside src/.`,
+                });
+              }
+              return;
+            }
+          }
+
+          const patArg = callNode.arguments[0];
+          const patNodes =
+            patArg?.type === "ArrayExpression" ? patArg.elements : [patArg];
+
+          const positivePatterns = [];
+          const negativePatterns = [];
+
+          for (const itemNode of patNodes) {
+            if (!itemNode) continue;
+            let rawPattern = null;
+            if (itemNode.type === "Literal" && typeof itemNode.value === "string") {
+              rawPattern = itemNode.value;
+            } else if (
+              itemNode.type === "TemplateLiteral" &&
+              itemNode.expressions.length === 0
+            ) {
+              rawPattern =
+                itemNode.quasis[0]?.value.cooked ?? itemNode.quasis[0]?.value.raw ?? "";
+            }
+
+            if (rawPattern === null) {
+              const fragments = extractExprFragments(itemNode);
+              const prefix = extractLeadingPrefix(itemNode);
+              if (
+                isTauriSpecifier(prefix, false) ||
+                fragments.some((f) => f.includes("@tauri-apps")) ||
+                fragments.join("").includes("@tauri-apps")
+              ) {
+                if (sourceLayer !== "adapters" && sourceLayer !== "entrypoint") {
+                  context.report({
+                    node: itemNode,
+                    message: `Layer '${sourceLayer}' (glob) must not dynamically match '@tauri-apps/*'.`,
+                  });
+                }
+                continue;
+              }
+              if (sourceLayer !== "entrypoint") {
+                context.report({
+                  node: itemNode,
+                  message: `Non-literal glob pattern in layer '${sourceLayer}' cannot be statically verified.`,
+                });
+              }
+              return;
+            }
+
+            const entries = normalizeGlobPatternFromSrc(
+              fileAbs,
+              rawPattern,
+              srcRoot,
+              baseDirAbs,
+            );
+            for (const entry of entries) {
+              if (entry.isTauri) {
+                if (!entry.isNegated && sourceLayer !== "adapters" && sourceLayer !== "entrypoint") {
+                  context.report({
+                    node: itemNode,
+                    message: `Layer '${sourceLayer}' (glob) must not import '@tauri-apps/*'.`,
+                  });
+                }
+                continue;
+              }
+              if (entry.outsideSrc) {
+                if (!entry.isNegated && sourceLayer !== "entrypoint") {
+                  context.report({
+                    node: itemNode,
+                    message: `Glob pattern '${rawPattern}' outside src/ cannot be verified against layer boundaries.`,
+                  });
+                }
+                continue;
+              }
+              const regex = globToRegExp(entry.normalized);
+              if (entry.isNegated) {
+                negativePatterns.push(regex);
+              } else {
+                positivePatterns.push(regex);
+              }
+            }
+          }
+
+          if (positivePatterns.length === 0) return;
+
+          const allRelPaths = collectClientRelPaths(srcRoot);
+          const presentLayers = new Set(allRelPaths.map((p) => classifyLayer(p)));
+          const candidates = [...allRelPaths];
+          for (const layer of CLIENT_LAYER_LIST) {
+            if (!presentLayers.has(layer)) {
+              candidates.push(`${layer}/__probe__.ts`);
+            }
+          }
+          for (const ep of CLIENT_ENTRYPOINTS) {
+            if (!allRelPaths.includes(ep)) {
+              candidates.push(ep);
+            }
+          }
+
+          const reportedLayers = new Set();
+          for (const candidate of candidates) {
+            if (candidate === relFile) continue;
+            if (!positivePatterns.some((re) => re.test(candidate))) continue;
+            if (negativePatterns.some((re) => re.test(candidate))) continue;
+            const targetLayer = classifyLayer(candidate);
+            const dedupKey = targetLayer === "entrypoint" ? candidate : targetLayer;
+            if (reportedLayers.has(dedupKey)) continue;
+            if (checkTargetRel(callNode, candidate, "glob")) {
+              reportedLayers.add(dedupKey);
+            }
           }
         }
 
@@ -362,7 +668,7 @@ const archBoundariesPlugin = {
             }
           },
           ImportExpression(node) {
-            checkDynamicExpr(node, node.source, "dynamic import()");
+            checkDynamicImport(node, node.source, "dynamic import()");
           },
           CallExpression(node) {
             if (
@@ -372,41 +678,7 @@ const archBoundariesPlugin = {
               node.callee.object.property?.name === "meta" &&
               node.callee.property?.name === "glob"
             ) {
-              const globOpts = inspectGlobOptions(node.arguments[1]);
-              if (globOpts.status === "unsafe") {
-                if (sourceLayer !== "entrypoint") {
-                  context.report({
-                    node: node.arguments[1] ?? node,
-                    message: `import.meta.glob options in layer '${sourceLayer}' contain non-static base or spread options.`,
-                  });
-                }
-                return;
-              }
-              let baseDirAbs = null;
-              if (globOpts.status === "static" && globOpts.base !== null) {
-                const cleanBase = stripQueryAndHash(globOpts.base);
-                if (cleanBase === "@tauri-apps" || cleanBase.startsWith("@tauri-apps/")) {
-                  if (sourceLayer !== "adapters" && sourceLayer !== "entrypoint") {
-                    context.report({
-                      node: node.arguments[1] ?? node,
-                      message: `Layer '${sourceLayer}' (glob) must not target '@tauri-apps/*' via base option.`,
-                    });
-                  }
-                  return;
-                }
-                baseDirAbs = resolveGlobBaseDir(fileAbs, globOpts.base);
-                const baseRel = toPosix(path.relative(SRC_ROOT, baseDirAbs));
-                if (baseRel.startsWith("../")) {
-                  if (sourceLayer !== "entrypoint") {
-                    context.report({
-                      node: node.arguments[1] ?? node,
-                      message: `import.meta.glob 'base' in layer '${sourceLayer}' resolves outside src/.`,
-                    });
-                  }
-                  return;
-                }
-              }
-              checkDynamicExpr(node, node.arguments[0], "glob", baseDirAbs);
+              checkGlobCall(node);
             }
           },
         };

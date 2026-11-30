@@ -303,7 +303,7 @@ describe("架构门禁 - 客户端四层边界与环路检查", () => {
           void bootLegacySettings;
           await import(dynamicMod);
           await import(\`../\${layer}/x\`);
-          return import.meta.glob("../*.ts");
+          return import.meta.glob("../**/*.ts");
         }
       `,
       "activities/bad.ts": `
@@ -442,6 +442,62 @@ describe("架构门禁 - 客户端四层边界与环路检查", () => {
         (m) => m.ruleId === "arch/layer-boundaries" || m.ruleId === "no-restricted-imports",
       ),
     ).toEqual([]);
+  });
+
+  it("BUG-23 Round 3: 真实展开 ? 通配、{a,b} 花括号与 ! 否定排除 glob（双门禁一致）", async () => {
+    const srcRoot = createFixtureTree({
+      "types/model.ts": `export type Model = string;`,
+      "adapters/ipc.ts": `export const ipc = () => {};`,
+      "presentation/okNegated.ts": `
+        export const safe1 = import.meta.glob(["./*.ts", "!../adapters/*.ts"]);
+        export const safe2 = import.meta.glob(["./*/*.ts", "!./adapters/*.ts", "!./main.ts", "!./settings/*.ts", "!./settings.ts"], { base: "/src" });
+      `,
+      "presentation/badWildcardAndBrace.ts": `
+        export const q = import.meta.glob("./ad?pters/*.ts", { base: "/src" });
+        export const b = import.meta.glob("./{adapters,types}/*.ts", { base: "/src" });
+      `,
+    });
+
+    const result = checkClientArchitecture(srcRoot);
+    expect(result.ok).toBe(false);
+    expect(result.violations.some((v) => v.file.startsWith("presentation/okNegated.ts:"))).toBe(
+      false,
+    );
+    const badViolations = result.violations.filter((v) =>
+      v.file.startsWith("presentation/badWildcardAndBrace.ts:"),
+    );
+    expect(badViolations.length).toBe(2);
+    expect(
+      badViolations.every((v) => v.ruleId === "CLIENT_FORBIDDEN_LAYER_IMPORT"),
+    ).toBe(true);
+
+    // ESLint parity check on the real project / virtual lintText
+    const eslint = new ESLint();
+    const [eslintOk] = await eslint.lintText(
+      [
+        `export const safe1 = import.meta.glob(["./*.ts", "!../adapters/*.ts"]);`,
+        `export const safe2 = import.meta.glob(["./*/*.ts", "!./adapters/*.ts", "!./settings/*.ts"], { base: "/src" });`,
+      ].join("\n"),
+      { filePath: "src/presentation/round3Ok.ts" },
+    );
+    expect(
+      eslintOk!.messages.filter(
+        (m) => m.ruleId === "arch/layer-boundaries" || m.ruleId === "no-restricted-imports",
+      ),
+    ).toEqual([]);
+
+    const [eslintBad] = await eslint.lintText(
+      [
+        `export const q = import.meta.glob("./ad?pters/*.ts", { base: "/src" });`,
+        `export const b = import.meta.glob("./{adapters,types}/*.ts", { base: "/src" });`,
+      ].join("\n"),
+      { filePath: "src/presentation/round3Bad.ts" },
+    );
+    const badMsgs = eslintBad!.messages.filter(
+      (m) => m.ruleId === "arch/layer-boundaries" || m.ruleId === "no-restricted-imports",
+    );
+    expect(badMsgs.length).toBe(2);
+    expect(badMsgs.every((m) => m.message.includes("adapters"))).toBe(true);
   });
 });
 
@@ -801,5 +857,50 @@ describe("架构门禁 - Rust 后端四层边界检查", () => {
     ).toBe(true);
     expect(appViolations.some((v) => v.file.endsWith(":4"))).toBe(true);
     expect(appViolations.some((v) => v.file.endsWith(":5"))).toBe(true);
+  });
+
+  it("BUG-24 Round 3: 拦截 r# 原始标识符、同行多条 use 拆分、#![cfg(target_arch)] 与 #![cfg(target_env)]", () => {
+    const tauriSrcRoot = createFixtureTree({
+      "domain/arch_cfg.rs": [
+        `#![cfg(target_arch = "aarch64")]`,
+        `pub struct ArchOnly;`,
+      ].join("\n"),
+      "providers/env_cfg.rs": [
+        `#![cfg(target_env = "msvc")]`,
+        `pub trait EnvOnly {}`,
+      ].join("\n"),
+      "application/raw_and_multi_use.rs": [
+        `use crate::r#adapters::platform;`,
+        `use crate::domain;use crate::{adapters};`,
+      ].join("\n"),
+    });
+
+    const result = checkBackendArchitecture(tauriSrcRoot);
+    expect(result.ok).toBe(false);
+
+    expect(
+      result.violations.some(
+        (v) => v.file === "domain/arch_cfg.rs:1" && v.ruleId === "BACKEND_FORBIDDEN_OS_CFG",
+      ),
+    ).toBe(true);
+    expect(
+      result.violations.some(
+        (v) => v.file === "providers/env_cfg.rs:1" && v.ruleId === "BACKEND_FORBIDDEN_OS_CFG",
+      ),
+    ).toBe(true);
+    expect(
+      result.violations.some(
+        (v) =>
+          v.file === "application/raw_and_multi_use.rs:1" &&
+          v.target === "use crate::adapters::platform",
+      ),
+    ).toBe(true);
+    expect(
+      result.violations.some(
+        (v) =>
+          v.file === "application/raw_and_multi_use.rs:2" &&
+          v.target === "use crate::adapters",
+      ),
+    ).toBe(true);
   });
 });
