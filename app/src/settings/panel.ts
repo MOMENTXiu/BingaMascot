@@ -10,6 +10,7 @@ interface PanelCallbacks {
   resetPosition?(): Promise<void>;
   requestInputPermission?(): Promise<PanelStatus | null>;
   openPrivacySettings?(): Promise<void>;
+  restartApp?(): Promise<void>;
   close?(): void;
 }
 
@@ -277,6 +278,7 @@ export class SettingsPanel {
             <div class="status-actions" id="perm-actions" hidden>
               <button type="button" class="btn" id="btn-req-perm">请求授权</button>
               <button type="button" class="btn" id="btn-open-privacy">打开输入监控设置</button>
+              <button type="button" class="btn" id="btn-restart-app">重启应用</button>
             </div>
           </div>
 
@@ -366,6 +368,9 @@ export class SettingsPanel {
     });
     this.root.querySelector("#btn-open-privacy")?.addEventListener("click", () => {
       void this.cb.openPrivacySettings?.();
+    });
+    this.root.querySelector("#btn-restart-app")?.addEventListener("click", () => {
+      void this.cb.restartApp?.();
     });
     // 键盘 / 鼠标音色分段按钮
     for (const btn of this.root.querySelectorAll<HTMLButtonElement>("[data-kb-tone]")) {

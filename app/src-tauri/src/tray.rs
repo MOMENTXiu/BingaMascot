@@ -32,6 +32,7 @@ pub const MI_RESET_POS: &str = "mi-resetpos";
 pub const MI_QUIT: &str = "mi-quit";
 
 static MONO_TEMPLATE_MODE: AtomicBool = AtomicBool::new(false);
+static LAST_LISTENER_RUNNING: AtomicBool = AtomicBool::new(true);
 
 struct TrayMenuHandles {
     char_bingo: CheckMenuItem<Wry>,
@@ -121,7 +122,7 @@ pub fn load_icon(state: TrayIconState) -> tauri::Result<Image<'static>> {
     Ok(img.to_owned())
 }
 
-pub fn tray_state_for_settings(s: &Settings) -> TrayIconState {
+pub fn tray_state_with_health(s: &Settings, listener_running: bool) -> TrayIconState {
     if MONO_TEMPLATE_MODE.load(Ordering::Relaxed) {
         return TrayIconState::Template;
     }
@@ -129,11 +130,17 @@ pub fn tray_state_for_settings(s: &Settings) -> TrayIconState {
         TrayIconState::Sleep
     } else if s.privacy_mode {
         TrayIconState::Alert
+    } else if s.input_sync_enabled && !listener_running {
+        TrayIconState::Alert
     } else if s.input_sync_enabled {
         TrayIconState::Running
     } else {
         TrayIconState::Default
     }
+}
+
+pub fn tray_state_for_settings(s: &Settings) -> TrayIconState {
+    tray_state_with_health(s, LAST_LISTENER_RUNNING.load(Ordering::Relaxed))
 }
 
 pub fn sync_menu_checks(s: &Settings) {
@@ -176,6 +183,28 @@ pub fn update_icon_for_settings(app: &AppHandle, s: &Settings) {
     let state = tray_state_for_settings(s);
     if let Err(e) = apply_tray_icon(app, state) {
         log::warn!("更新托盘图标失败: {e}");
+    }
+}
+
+/// 同步输入监听健康度到托盘图标与悬停提示（掉权限/未启动时显示 Alert 与引导文案）
+pub fn sync_input_health(app: &AppHandle, enabled: bool, paused: bool, listener_running: bool) {
+    LAST_LISTENER_RUNNING.store(listener_running, Ordering::Relaxed);
+    let settings_snapshot = {
+        let state = app.state::<SharedState>();
+        let cloned = state.settings.lock().unwrap().clone();
+        cloned
+    };
+    let icon_state = tray_state_with_health(&settings_snapshot, listener_running);
+    if let Err(e) = apply_tray_icon(app, icon_state) {
+        log::warn!("同步输入监听托盘图标失败: {e}");
+    }
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let tip = if enabled && !paused && !listener_running {
+            "REA Clack Pet — 输入监控未生效（打开设置重新授权）"
+        } else {
+            "REA Clack Pet"
+        };
+        let _ = tray.set_tooltip(Some(tip));
     }
 }
 
@@ -464,12 +493,13 @@ mod tests {
         assert_eq!(TrayIconState::from_str_name("unknown"), None);
 
         let mut s = Settings::default();
-        assert_eq!(tray_state_for_settings(&s), TrayIconState::Default);
+        assert_eq!(tray_state_with_health(&s, true), TrayIconState::Default);
         s.input_sync_enabled = true;
-        assert_eq!(tray_state_for_settings(&s), TrayIconState::Running);
+        assert_eq!(tray_state_with_health(&s, true), TrayIconState::Running);
+        assert_eq!(tray_state_with_health(&s, false), TrayIconState::Alert);
         s.privacy_mode = true;
-        assert_eq!(tray_state_for_settings(&s), TrayIconState::Alert);
+        assert_eq!(tray_state_with_health(&s, true), TrayIconState::Alert);
         s.paused = true;
-        assert_eq!(tray_state_for_settings(&s), TrayIconState::Sleep);
+        assert_eq!(tray_state_with_health(&s, false), TrayIconState::Sleep);
     }
 }

@@ -110,6 +110,13 @@ pub fn quit_app(app: AppHandle) {
     app.exit(0);
 }
 
+/// restart_app:权限授权或配置更新后一键重启应用
+#[tauri::command]
+pub fn restart_app(app: AppHandle) {
+    log::info!("restart_app 请求重启应用");
+    app.restart();
+}
+
 /// app_version:诊断用
 #[tauri::command]
 pub fn app_version() -> String {

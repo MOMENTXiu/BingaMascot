@@ -79,10 +79,10 @@ fn permissions(
     let allowed = input_mon || ax_trusted;
     let message = match (enabled, allowed, paused, running, tap_failed) {
         (false, ..) => "全局输入同步已关闭",
-        (true, false, ..) => "请在系统设置 → 隐私与安全性 → 输入监控中勾选 REA Clack Pet",
+        (true, false, ..) => "全局输入同步已开启但未取得权限：若覆盖安装前已授权，请先在「输入监控」中取消勾选或移除旧项后重新添加并重启",
         (true, true, true, ..) => "已暂停 · 休息中",
         (true, true, false, false, true) => {
-            "监听未启动：请在「输入监控」中重新勾选 REA Clack Pet 后重启应用"
+            "监听未启动：请在「输入监控」中取消勾选或移除旧项后重新勾选 REA Clack Pet 并重启应用"
         }
         (true, true, false, false, false) => "正在连接输入监听",
         (true, true, false, true, _) => "",
@@ -601,6 +601,7 @@ fn input_loop(app: AppHandle) {
             changed
         };
         if status_changed {
+            crate::tray::sync_input_health(&app, enabled, paused, running);
             let _ = app.emit_to("settings", "panel-status", &status);
         }
         if previous_frame.as_ref() != Some(&frame) {

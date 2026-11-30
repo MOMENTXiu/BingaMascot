@@ -40,6 +40,7 @@ pub fn run() {
             commands::get_settings_state,
             commands::update_settings,
             commands::quit_app,
+            commands::restart_app,
             commands::app_version,
             commands::main_window_visible,
             commands::open_settings,

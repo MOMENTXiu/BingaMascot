@@ -18,6 +18,7 @@ export interface IpcBridge {
   resetWindowBounds(width: number, height: number): Promise<string>;
   setTrayStatus(status: string): Promise<void>;
   quitApp(): Promise<void>;
+  restartApp?(): Promise<void>;
   dispose(): void;
 }
 
@@ -110,6 +111,11 @@ class NativeIpc implements IpcBridge {
   async quitApp(): Promise<void> {
     const { invoke } = await this.tauri();
     await invoke("quit_app");
+  }
+
+  async restartApp(): Promise<void> {
+    const { invoke } = await this.tauri();
+    await invoke("restart_app");
   }
 
   dispose(): void {

@@ -37,6 +37,11 @@ const panel = new SettingsPanel(root, {
     panel.toast("正在打开系统设置 → 输入监控（预览模式）");
     return Promise.resolve();
   },
+  restartApp: () => {
+    if (isNative) return invoke("restart_app");
+    panel.toast("已触发重启应用（预览模式）");
+    return Promise.resolve();
+  },
   close: () => {
     if (!isNative) return;
     void invoke("plugin:window|close", { label: "settings" }).catch(() => invoke("plugin:window|close", {}));
