@@ -10,7 +10,9 @@ use windows::core::w;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
-use crate::adapters::window_adapter::{compute_primary_center_physical_pos, WINDOW_H, WINDOW_W};
+use crate::adapters::window_adapter::{
+    compute_primary_center_physical_from_logical, WINDOW_H, WINDOW_W,
+};
 use crate::adapters::windows::input;
 use crate::domain::error::AppError;
 use crate::domain::settings::Settings;
@@ -51,7 +53,8 @@ pub(crate) fn cursor_scale(win: &WebviewWindow) -> Option<f64> {
     win.scale_factor().ok()
 }
 
-/// Windows 虚拟桌面采用物理像素坐标系：结合主屏物理原点、主屏物理尺寸与窗口物理尺寸居中定位。
+/// Windows 虚拟桌面采用物理像素坐标系：先按目标主屏缩放预估目标物理尺寸完成首次迁移，
+/// 再在跨屏 DPI 缩放生效后按实际 `outer_size` 与 `scale_factor` 二次校准居中位置。
 pub(crate) fn position_main_window_centered(
     win: &WebviewWindow,
     monitor: &Monitor,
@@ -59,21 +62,43 @@ pub(crate) fn position_main_window_centered(
     let mpos = monitor.position();
     let msize = monitor.size();
     let mscale = monitor.scale_factor();
+    let fallback_scale = if mscale > 0.0 && mscale.is_finite() {
+        mscale
+    } else {
+        1.0
+    };
+    let current_scale = win.scale_factor().unwrap_or(fallback_scale);
     let win_phys = win.outer_size().unwrap_or_else(|_| {
-        let s = if mscale > 0.0 && mscale.is_finite() {
-            mscale
-        } else {
-            1.0
-        };
-        PhysicalSize::new((WINDOW_W * s).round() as u32, (WINDOW_H * s).round() as u32)
+        PhysicalSize::new(
+            (WINDOW_W * current_scale).round() as u32,
+            (WINDOW_H * current_scale).round() as u32,
+        )
     });
-    let (x, y) = compute_primary_center_physical_pos(
+    let (x1, y1) = compute_primary_center_physical_from_logical(
         (mpos.x, mpos.y),
         (msize.width, msize.height),
+        mscale,
         (win_phys.width, win_phys.height),
+        current_scale,
     );
-    win.set_position(PhysicalPosition::new(x, y))
-        .map_err(|e| AppError::Window(e.to_string()))
+    win.set_position(PhysicalPosition::new(x1, y1))
+        .map_err(|e| AppError::Window(e.to_string()))?;
+
+    let post_scale = win.scale_factor().unwrap_or(fallback_scale);
+    if let Ok(post_phys) = win.outer_size() {
+        let (x2, y2) = compute_primary_center_physical_from_logical(
+            (mpos.x, mpos.y),
+            (msize.width, msize.height),
+            mscale,
+            (post_phys.width, post_phys.height),
+            post_scale,
+        );
+        if (x2, y2) != (x1, y1) {
+            win.set_position(PhysicalPosition::new(x2, y2))
+                .map_err(|e| AppError::Window(e.to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn apply_input_settings(app: &AppHandle, settings: &Settings) -> Result<(), AppError> {

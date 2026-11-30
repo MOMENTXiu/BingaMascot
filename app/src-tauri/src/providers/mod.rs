@@ -21,9 +21,10 @@ pub(crate) trait SettingsNotifier: Send + Sync {
     fn emit_panel_status(&self, status: &PanelStatus) -> Result<(), AppError>;
 }
 
-/// 窗口控制契约：抽象主窗口与设置窗口的可见性、拖动、尺寸与穿透区域。
+/// 窗口与输入运行时控制契约：拆分为独立副作用入口以便失败隔离与精准重试。
 pub(crate) trait WindowController: Send + Sync {
-    fn apply_settings(&self, settings: &Settings) -> Result<(), AppError>;
+    fn apply_window_settings(&self, settings: &Settings) -> Result<(), AppError>;
+    fn apply_input_settings(&self, settings: &Settings) -> Result<(), AppError>;
     fn is_main_visible(&self) -> Result<bool, AppError>;
     fn toggle_main_visibility(&self) -> Result<(), AppError>;
     fn open_settings(&self) -> Result<bool, AppError>;

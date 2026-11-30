@@ -1,5 +1,6 @@
 //! 系统托盘适配器 —— 主线程同步回传错误、单锁最新三元组、health_revision 防回滚与主题切换响应。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -202,10 +203,14 @@ impl TrayStateInner {
     }
 }
 
+const TRAY_RETRY_MAX_ATTEMPTS: usize = 5;
+const TRAY_RETRY_DELAY: Duration = Duration::from_secs(1);
+
 pub(crate) struct TauriTrayGateway {
     app: AppHandle,
     main_thread_id: ThreadId,
     shared: Arc<Mutex<TrayStateInner>>,
+    retry_scheduled: Arc<AtomicBool>,
 }
 
 impl TauriTrayGateway {
@@ -215,6 +220,7 @@ impl TauriTrayGateway {
             app,
             main_thread_id,
             shared: Arc::new(Mutex::new(TrayStateInner::with_theme(initial_light_mono))),
+            retry_scheduled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -224,28 +230,65 @@ impl TauriTrayGateway {
         }
     }
 
-    /// 在主线程直接执行或从工作线程通过有界 `sync_channel` 同步等待主线程结果，绝不静默吞错。
+    fn refresh_non_templated_theme(&self) {
+        refresh_non_templated_theme_into(&self.shared);
+    }
+
+    fn flush_once(&self) -> Result<(), AppError> {
+        self.refresh_non_templated_theme();
+        flush_via_app_or_main(&self.app, self.main_thread_id, &self.shared)
+    }
+
+    /// 在主线程直接执行或从工作线程通过有界 `sync_channel` 同步等待主线程结果；
+    /// 失败时启动单实例有界后台恢复任务（最多 5 次、每次间隔 1s）尝试自愈 `failed_generation`。
     fn flush_sync(&self) -> Result<(), AppError> {
-        if std::thread::current().id() == self.main_thread_id {
-            return flush_latest_tray_state(&self.shared, |icon, tooltip, light_mono| {
-                apply_tray_on_main(&self.app, icon, tooltip, light_mono)
-            });
+        let res = self.flush_once();
+        if res.is_err() {
+            self.schedule_recovery_retry();
         }
+        res
+    }
 
+    fn schedule_recovery_retry(&self) {
+        if self
+            .retry_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
         let app = self.app.clone();
+        let main_thread_id = self.main_thread_id;
         let shared = Arc::clone(&self.shared);
-        let (tx, rx) = mpsc::sync_channel::<Result<(), AppError>>(1);
-        self.app
-            .run_on_main_thread(move || {
-                let res = flush_latest_tray_state(&shared, |icon, tooltip, light_mono| {
-                    apply_tray_on_main(&app, icon, tooltip, light_mono)
-                });
-                let _ = tx.send(res);
+        let retry_flag = Arc::clone(&self.retry_scheduled);
+        if std::thread::Builder::new()
+            .name("tray-recovery-retry".into())
+            .spawn(move || {
+                struct ResetFlag(Arc<AtomicBool>);
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = ResetFlag(retry_flag);
+                let _ = run_bounded_tray_retry(
+                    TRAY_RETRY_MAX_ATTEMPTS,
+                    TRAY_RETRY_DELAY,
+                    || {
+                        refresh_non_templated_theme_into(&shared);
+                        if shared.lock().unwrap().failed_generation.is_none() {
+                            return Ok(true);
+                        }
+                        flush_via_app_or_main(&app, main_thread_id, &shared)?;
+                        Ok(shared.lock().unwrap().failed_generation.is_none())
+                    },
+                    std::thread::sleep,
+                );
             })
-            .map_err(|e| AppError::Tray(e.to_string()))?;
-
-        rx.recv_timeout(Duration::from_secs(2))
-            .map_err(|e| AppError::Tray(format!("等待主线程刷新托盘超时或通道关闭: {e}")))?
+            .is_err()
+        {
+            self.retry_scheduled.store(false, Ordering::Release);
+        }
     }
 
     fn sync_menu_checks_inner(&self, s: &Settings, mono_mode: bool) {
@@ -279,6 +322,68 @@ impl TauriTrayGateway {
             let _ = self.app.run_on_main_thread(update_checks);
         }
     }
+}
+
+fn refresh_non_templated_theme_into(shared: &Arc<Mutex<TrayStateInner>>) {
+    if !crate::adapters::platform::window::TRAY_PREFERS_TEMPLATED {
+        let light_mono = crate::adapters::platform::window::tray_prefers_light_monochrome();
+        if let Ok(mut guard) = shared.lock() {
+            guard.record_theme_changed(light_mono);
+        }
+    }
+}
+
+fn flush_via_app_or_main(
+    app: &AppHandle,
+    main_thread_id: ThreadId,
+    shared: &Arc<Mutex<TrayStateInner>>,
+) -> Result<(), AppError> {
+    if std::thread::current().id() == main_thread_id {
+        return flush_latest_tray_state(shared, |icon, tooltip, light_mono| {
+            apply_tray_on_main(app, icon, tooltip, light_mono)
+        });
+    }
+
+    let app_cloned = app.clone();
+    let shared_cloned = Arc::clone(shared);
+    let (tx, rx) = mpsc::sync_channel::<Result<(), AppError>>(1);
+    app.run_on_main_thread(move || {
+        let res = flush_latest_tray_state(&shared_cloned, |icon, tooltip, light_mono| {
+            apply_tray_on_main(&app_cloned, icon, tooltip, light_mono)
+        });
+        let _ = tx.send(res);
+    })
+    .map_err(|e| AppError::Tray(e.to_string()))?;
+
+    rx.recv_timeout(Duration::from_secs(2))
+        .map_err(|e| AppError::Tray(format!("等待主线程刷新托盘超时或通道关闭: {e}")))?
+}
+
+fn run_bounded_tray_retry<F, S>(
+    max_attempts: usize,
+    delay: Duration,
+    mut attempt_fn: F,
+    mut sleep_fn: S,
+) -> bool
+where
+    F: FnMut() -> Result<bool, AppError>,
+    S: FnMut(Duration),
+{
+    for attempt in 0..max_attempts {
+        sleep_fn(delay);
+        match attempt_fn() {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(e) => {
+                log::warn!(
+                    "托盘失败代际第 {}/{} 次恢复重试失败: {e}",
+                    attempt + 1,
+                    max_attempts
+                );
+            }
+        }
+    }
+    false
 }
 
 /// 在单锁下按最新 generation 与最新三元组刷新托盘图标与 tooltip，记录成功或失败代际并向上传播错误。
@@ -937,5 +1042,77 @@ mod tests {
             parsed_sizes.push(w);
         }
         assert_eq!(parsed_sizes, expected_sizes);
+    }
+
+    #[test]
+    fn bounded_tray_retry_recovers_after_transient_failure_and_clears_failed_generation() {
+        let shared = Arc::new(Mutex::new(TrayStateInner::with_theme(true)));
+        {
+            let mut g = shared.lock().unwrap();
+            g.record_settings(&Settings::default(), 1);
+        }
+
+        let mut attempts = 0usize;
+        // 首次触发失败记录 failed_generation
+        let first = flush_latest_tray_state(&shared, |_, _, _| {
+            attempts += 1;
+            Err(AppError::Tray("transient fail".into()))
+        });
+        assert!(first.is_err());
+        assert_eq!(shared.lock().unwrap().failed_generation, Some(1));
+
+        // 后台有界重试：前 2 次继续失败，第 3 次成功恢复并清空 failed_generation
+        let mut sleeps = 0usize;
+        let recovered = run_bounded_tray_retry(
+            5,
+            Duration::from_millis(10),
+            || {
+                flush_latest_tray_state(&shared, |_, _, _| {
+                    attempts += 1;
+                    if attempts < 4 {
+                        Err(AppError::Tray("still busy".into()))
+                    } else {
+                        Ok(())
+                    }
+                })?;
+                Ok(shared.lock().unwrap().failed_generation.is_none())
+            },
+            |_| sleeps += 1,
+        );
+
+        assert!(recovered);
+        assert_eq!(sleeps, 3);
+        assert_eq!(attempts, 4);
+        assert_eq!(shared.lock().unwrap().failed_generation, None);
+    }
+
+    #[test]
+    fn bounded_tray_retry_stops_at_max_attempts_without_infinite_loop() {
+        let shared = Arc::new(Mutex::new(TrayStateInner::with_theme(false)));
+        {
+            let mut g = shared.lock().unwrap();
+            g.record_settings(&Settings::default(), 1);
+        }
+        let _ = flush_latest_tray_state(&shared, |_, _, _| Err(AppError::Tray("down".into())));
+
+        let mut attempts = 0usize;
+        let mut sleeps = 0usize;
+        let recovered = run_bounded_tray_retry(
+            5,
+            Duration::from_millis(10),
+            || {
+                attempts += 1;
+                flush_latest_tray_state(&shared, |_, _, _| {
+                    Err(AppError::Tray("still down".into()))
+                })?;
+                Ok(shared.lock().unwrap().failed_generation.is_none())
+            },
+            |_| sleeps += 1,
+        );
+
+        assert!(!recovered);
+        assert_eq!(attempts, 5);
+        assert_eq!(sleeps, 5);
+        assert_eq!(shared.lock().unwrap().failed_generation, Some(1));
     }
 }

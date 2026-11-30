@@ -60,7 +60,7 @@ pub fn run() {
                 }
                 _ => {}
             },
-            WindowEvent::ThemeChanged(_) => {
+            WindowEvent::ThemeChanged(_) | WindowEvent::Focused(true) => {
                 if let Some(runtime) = window.app_handle().try_state::<composition::AppRuntime>() {
                     runtime.on_system_theme_changed();
                 }

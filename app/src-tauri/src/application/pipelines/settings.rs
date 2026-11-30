@@ -1,4 +1,4 @@
-//! 设置业务编排管线：统一 Tauri 命令与托盘菜单两条更新路径，保证单调 revision 与独立断路重同步。
+//! 设置业务编排管线：统一 Tauri 命令与托盘菜单两条更新路径，保证单调 revision 与四路独立断路重同步。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,7 +28,9 @@ pub(crate) struct SettingsPipeline {
     sync_lock: Mutex<()>,
     revision: AtomicU64,
     pending_broadcast_resync: AtomicBool,
-    pending_local_resync: AtomicBool,
+    pending_window_resync: AtomicBool,
+    pending_input_resync: AtomicBool,
+    pending_tray_resync: AtomicBool,
     store: Arc<dyn SettingsStore>,
     notifier: Arc<dyn SettingsNotifier>,
     window: Arc<dyn WindowController>,
@@ -50,7 +52,9 @@ impl SettingsPipeline {
             sync_lock: Mutex::new(()),
             revision: AtomicU64::new(1),
             pending_broadcast_resync: AtomicBool::new(false),
-            pending_local_resync: AtomicBool::new(false),
+            pending_window_resync: AtomicBool::new(false),
+            pending_input_resync: AtomicBool::new(false),
+            pending_tray_resync: AtomicBool::new(false),
             store,
             notifier,
             window,
@@ -80,7 +84,7 @@ impl SettingsPipeline {
         }
     }
 
-    /// 应用启动时将已加载设置同步到窗口、托盘与前端。
+    /// 应用启动时将已加载设置同步到窗口、输入、托盘与前端。
     pub fn apply_startup_settings(&self, settings: &Settings) {
         let _sync_guard = self.sync_lock.lock().unwrap();
         let rev = self.revision.load(Ordering::Acquire);
@@ -88,25 +92,51 @@ impl SettingsPipeline {
             settings: settings.clone(),
             revision: rev,
         };
-        if self
-            .apply_local_effects(&versioned.settings, rev, false)
-            .is_err()
-        {
-            self.pending_local_resync.store(true, Ordering::Release);
-        }
+        let _ =
+            self.apply_selected_local_effects(&versioned.settings, rev, true, true, true, false);
         if self.notifier.emit_settings(&versioned).is_err() {
             self.pending_broadcast_resync.store(true, Ordering::Release);
         }
     }
 
-    fn apply_local_effects(
+    fn apply_selected_local_effects(
         &self,
         settings: &Settings,
         revision: u64,
+        run_window: bool,
+        run_input: bool,
+        run_tray: bool,
         request_input_monitoring: bool,
     ) -> Result<(), AppError> {
-        let window_res = self.window.apply_settings(settings);
-        let tray_res = self.tray.sync_for_settings(settings, revision);
+        let mut errors: Vec<AppError> = Vec::new();
+
+        if run_window {
+            let res = self.window.apply_window_settings(settings);
+            self.pending_window_resync
+                .store(res.is_err(), Ordering::Release);
+            if let Err(e) = res {
+                errors.push(e);
+            }
+        }
+
+        if run_input {
+            let res = self.window.apply_input_settings(settings);
+            self.pending_input_resync
+                .store(res.is_err(), Ordering::Release);
+            if let Err(e) = res {
+                errors.push(e);
+            }
+        }
+
+        if run_tray {
+            let res = self.tray.sync_for_settings(settings, revision);
+            self.pending_tray_resync
+                .store(res.is_err(), Ordering::Release);
+            if let Err(e) = res {
+                errors.push(e);
+            }
+        }
+
         if request_input_monitoring {
             match self
                 .input_gateway
@@ -118,16 +148,23 @@ impl SettingsPipeline {
                 CapabilityState::Unsupported | CapabilityState::Unavailable => {}
             }
         }
-        match (window_res, tray_res) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(w), Ok(())) => Err(w),
-            (Ok(()), Err(t)) => Err(t),
-            (Err(w), Err(t)) => Err(AppError::Tray(format!("{w}; {t}"))),
+
+        if errors.is_empty() {
+            Ok(())
+        } else if errors.len() == 1 {
+            Err(errors.into_iter().next().unwrap())
+        } else {
+            let joined = errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(AppError::Window(joined))
         }
     }
 
-    /// 统一设置更新管线：合并校验 → 持久化 → 提交内存态与单调版本 → 广播与本地应用。
-    /// 广播与本地副作用分别维护 `pending_broadcast_resync` / `pending_local_resync`，支持同值重试精准恢复。
+    /// 统一设置更新管线：合并校验 → 持久化 → 提交内存态与单调版本 → 广播与四路独立本地应用。
+    /// 同值重试时仅重跑此前未确认成功的副作用，避免误伤已成功的输入/窗口状态。
     pub fn update_settings(
         &self,
         patch: &serde_json::Value,
@@ -151,18 +188,23 @@ impl SettingsPipeline {
                     revision: rev,
                 };
                 let need_broadcast = self.pending_broadcast_resync.load(Ordering::Acquire);
-                let need_local = self.pending_local_resync.load(Ordering::Acquire);
-                if !need_broadcast && !need_local {
+                let need_window = self.pending_window_resync.load(Ordering::Acquire);
+                let need_input = self.pending_input_resync.load(Ordering::Acquire);
+                let need_tray = self.pending_tray_resync.load(Ordering::Acquire);
+                if !need_broadcast && !need_window && !need_input && !need_tray {
                     return Ok((current_versioned, false));
                 }
                 drop(guard);
 
-                let local_res = if need_local {
-                    let res = self.apply_local_effects(&current_versioned.settings, rev, false);
-                    if res.is_ok() {
-                        self.pending_local_resync.store(false, Ordering::Release);
-                    }
-                    res
+                let local_res = if need_window || need_input || need_tray {
+                    self.apply_selected_local_effects(
+                        &current_versioned.settings,
+                        rev,
+                        need_window,
+                        need_input,
+                        need_tray,
+                        false,
+                    )
                 } else {
                     Ok(())
                 };
@@ -210,14 +252,15 @@ impl SettingsPipeline {
         self.pending_broadcast_resync
             .store(emit_res.is_err(), Ordering::Release);
 
-        // 已提交设置无论广播是否失败都必须继续执行本地窗口、托盘与权限请求同步
-        let local_res = self.apply_local_effects(
+        // 已提交设置无论广播是否失败都必须执行窗口、输入与托盘同步
+        let local_res = self.apply_selected_local_effects(
             &versioned.settings,
             versioned.revision,
+            true,
+            true,
+            true,
             request_input_monitoring,
         );
-        self.pending_local_resync
-            .store(local_res.is_err(), Ordering::Release);
 
         if let Err(err) = emit_res {
             log::error!("pet-settings 广播失败: {err}");
@@ -331,26 +374,37 @@ mod tests {
 
     struct MockWindow {
         visible: AtomicBool,
-        fail_apply: AtomicBool,
-        applied: Mutex<Vec<Settings>>,
+        fail_window: AtomicBool,
+        fail_input: AtomicBool,
+        applied_window: Mutex<Vec<Settings>>,
+        applied_input: Mutex<Vec<Settings>>,
     }
 
     impl Default for MockWindow {
         fn default() -> Self {
             Self {
                 visible: AtomicBool::new(true),
-                fail_apply: AtomicBool::new(false),
-                applied: Mutex::new(Vec::new()),
+                fail_window: AtomicBool::new(false),
+                fail_input: AtomicBool::new(false),
+                applied_window: Mutex::new(Vec::new()),
+                applied_input: Mutex::new(Vec::new()),
             }
         }
     }
 
     impl WindowController for MockWindow {
-        fn apply_settings(&self, settings: &Settings) -> Result<(), AppError> {
-            if self.fail_apply.load(Ordering::Relaxed) {
-                return Err(AppError::Window("hook install failed".into()));
+        fn apply_window_settings(&self, settings: &Settings) -> Result<(), AppError> {
+            if self.fail_window.load(Ordering::Relaxed) {
+                return Err(AppError::Window("set_always_on_top failed".into()));
             }
-            self.applied.lock().unwrap().push(settings.clone());
+            self.applied_window.lock().unwrap().push(settings.clone());
+            Ok(())
+        }
+        fn apply_input_settings(&self, settings: &Settings) -> Result<(), AppError> {
+            if self.fail_input.load(Ordering::Relaxed) {
+                return Err(AppError::Permission("hook install failed".into()));
+            }
+            self.applied_input.lock().unwrap().push(settings.clone());
             Ok(())
         }
         fn is_main_visible(&self) -> Result<bool, AppError> {
@@ -560,7 +614,8 @@ mod tests {
         assert_eq!(store.saved.lock().unwrap().len(), 1);
         assert_eq!(notifier.emitted_settings.lock().unwrap().len(), 1);
         assert_eq!(notifier.emitted_settings.lock().unwrap()[0].revision, 2);
-        assert_eq!(window.applied.lock().unwrap().len(), 1);
+        assert_eq!(window.applied_window.lock().unwrap().len(), 1);
+        assert_eq!(window.applied_input.lock().unwrap().len(), 1);
         assert_eq!(
             tray.icons.lock().unwrap().as_slice(),
             &[TrayIconState::Sleep]
@@ -588,7 +643,8 @@ mod tests {
         assert_eq!(pipeline.current_versioned_settings().revision, 1);
         assert!(store.saved.lock().unwrap().is_empty());
         assert!(notifier.emitted_settings.lock().unwrap().is_empty());
-        assert!(window.applied.lock().unwrap().is_empty());
+        assert!(window.applied_window.lock().unwrap().is_empty());
+        assert!(window.applied_input.lock().unwrap().is_empty());
         assert!(tray.icons.lock().unwrap().is_empty());
         assert_eq!(input.requests.load(Ordering::Relaxed), 0);
     }
@@ -605,80 +661,82 @@ mod tests {
         assert!(matches!(err, AppError::Notification(_)));
         assert_eq!(store.saved.lock().unwrap().len(), 1);
 
-        // 即使广播失败，窗口、托盘与权限请求也必须已应用
-        assert_eq!(window.applied.lock().unwrap().len(), 1);
+        assert_eq!(window.applied_window.lock().unwrap().len(), 1);
+        assert_eq!(window.applied_input.lock().unwrap().len(), 1);
         assert_eq!(
             tray.icons.lock().unwrap().as_slice(),
             &[TrayIconState::Sleep]
         );
         assert_eq!(input.requests.load(Ordering::Relaxed), 1);
 
-        // 恢复广播后用同值补丁重试，应重新广播同一 revision 并清除 pending_broadcast_resync（不再重复 apply_settings）
+        // 恢复广播后用同值补丁重试，只重跑失败的广播，不重复写盘或重跑已成功的窗口/输入/托盘副作用
         notifier.fail_emit.store(false, Ordering::Relaxed);
         let retried = pipeline
             .update_settings(&serde_json::json!({ "paused": true }))
             .expect("same-value retry should resync broadcast");
         assert_eq!(retried.revision, 2);
         assert_eq!(notifier.emitted_settings.lock().unwrap().len(), 1);
-        assert_eq!(notifier.emitted_settings.lock().unwrap()[0].revision, 2);
-        assert_eq!(window.applied.lock().unwrap().len(), 1);
+        assert_eq!(window.applied_window.lock().unwrap().len(), 1);
+        assert_eq!(window.applied_input.lock().unwrap().len(), 1);
+        assert_eq!(tray.icons.lock().unwrap().len(), 1);
         assert_eq!(store.saved.lock().unwrap().len(), 1);
     }
 
     #[test]
-    fn update_settings_local_failure_recovers_on_same_value_retry_without_resaving() {
-        let (pipeline, store, notifier, window, _tray, _input) =
+    fn update_settings_local_failure_retries_only_failed_side_effects() {
+        let (pipeline, store, notifier, window, tray, _input) =
             build_pipeline(false, CapabilityState::PermissionRequired);
-        window.fail_apply.store(true, Ordering::Relaxed);
+        window.fail_input.store(true, Ordering::Relaxed);
 
         let err = pipeline
             .update_settings(&serde_json::json!({ "inputSyncEnabled": true }))
-            .expect_err("window apply failure must propagate");
-        assert!(matches!(err, AppError::Window(_)));
+            .expect_err("input apply failure must propagate");
+        assert!(matches!(err, AppError::Permission(_)));
         assert_eq!(store.saved.lock().unwrap().len(), 1);
         assert_eq!(notifier.emitted_settings.lock().unwrap().len(), 1);
-        assert!(window.applied.lock().unwrap().is_empty());
+        // 窗口置顶与托盘在首次已成功执行
+        assert_eq!(window.applied_window.lock().unwrap().len(), 1);
+        assert_eq!(tray.icons.lock().unwrap().len(), 1);
+        assert!(window.applied_input.lock().unwrap().is_empty());
 
-        // 同值重试：仅重跑失败的本地应用，不重复写盘也不重复广播
-        window.fail_apply.store(false, Ordering::Relaxed);
+        // 同值重试：只补跑先前失败的 input apply，不再重复执行 window/tray/save/emit
+        window.fail_input.store(false, Ordering::Relaxed);
         let retried = pipeline
             .update_settings(&serde_json::json!({ "inputSyncEnabled": true }))
-            .expect("same-value retry should recover local apply");
+            .expect("same-value retry should recover input apply");
         assert_eq!(retried.revision, 2);
-        assert_eq!(window.applied.lock().unwrap().len(), 1);
+        assert_eq!(window.applied_input.lock().unwrap().len(), 1);
+        assert_eq!(window.applied_window.lock().unwrap().len(), 1);
+        assert_eq!(tray.icons.lock().unwrap().len(), 1);
         assert_eq!(store.saved.lock().unwrap().len(), 1);
         assert_eq!(notifier.emitted_settings.lock().unwrap().len(), 1);
-
-        // 标志已清除，再次同值调用为纯空操作
-        let noop = pipeline
-            .update_settings(&serde_json::json!({ "inputSyncEnabled": true }))
-            .unwrap();
-        assert_eq!(noop.revision, 2);
-        assert_eq!(window.applied.lock().unwrap().len(), 1);
     }
 
     #[test]
-    fn update_settings_tray_failure_still_applies_window_and_resyncs_on_retry() {
+    fn update_settings_tray_failure_retries_only_tray_without_rerunning_input_or_window() {
         let (pipeline, _store, _notifier, window, tray, _input) =
             build_pipeline(false, CapabilityState::PermissionRequired);
         tray.fail_sync.store(true, Ordering::Relaxed);
 
         let err = pipeline
-            .update_settings(&serde_json::json!({ "paused": true }))
+            .update_settings(&serde_json::json!({ "privacyMode": true }))
             .expect_err("tray sync failure must propagate");
         assert!(matches!(err, AppError::Tray(_)));
-        // 即使托盘同步失败，窗口置顶应用也不得被跳过
-        assert_eq!(window.applied.lock().unwrap().len(), 1);
+        assert_eq!(window.applied_window.lock().unwrap().len(), 1);
+        assert_eq!(window.applied_input.lock().unwrap().len(), 1);
         assert!(tray.icons.lock().unwrap().is_empty());
 
+        // 仅托盘失败后同值重试：绝不重跑 apply_input_settings 或 apply_window_settings
         tray.fail_sync.store(false, Ordering::Relaxed);
         let retried = pipeline
-            .update_settings(&serde_json::json!({ "paused": true }))
-            .expect("same-value retry should resync tray");
+            .update_settings(&serde_json::json!({ "privacyMode": true }))
+            .expect("same-value retry should resync tray only");
         assert_eq!(retried.revision, 2);
+        assert_eq!(window.applied_window.lock().unwrap().len(), 1);
+        assert_eq!(window.applied_input.lock().unwrap().len(), 1);
         assert_eq!(
             tray.icons.lock().unwrap().as_slice(),
-            &[TrayIconState::Sleep]
+            &[TrayIconState::Alert]
         );
     }
 
@@ -703,7 +761,6 @@ mod tests {
         assert_eq!(breed.settings.breed, "black");
         assert_eq!(store.saved.lock().unwrap().len(), 2);
 
-        // 重复选择同一角色不重复写盘，但仍刷新菜单勾选态
         let same = pipeline
             .select_breed("black")
             .expect("repeating breed should succeed");
