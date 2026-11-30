@@ -1,9 +1,9 @@
 // PoseEngine 状态机与弹簧物理测试(M3 验收项)
 import { describe, expect, it } from "vitest";
-import { PoseEngine, springStep } from "../src/animation/engine";
-import { defaultPose } from "../src/animation/pose";
-import { DEFAULT_SETTINGS } from "../src/settings/defaults";
-import { keyCapCenterProjection, MOUSE_BOUNDS } from "../src/scene/layout";
+import { PoseEngine, springStep } from "../src/abilities/pose/engine";
+import { defaultPose } from "../src/abilities/pose/pose";
+import { DEFAULT_SETTINGS } from "../src/types/settings";
+import { keyCapCenterProjection, MOUSE_BOUNDS } from "../src/abilities/scene/layout";
 
 function mkEngine(over: Partial<typeof DEFAULT_SETTINGS> = {}): PoseEngine {
   const s = { ...DEFAULT_SETTINGS, ...over };

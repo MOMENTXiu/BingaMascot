@@ -83,6 +83,15 @@ export interface HitRegion {
   recovery?: boolean;
 }
 
+/** 椭圆命中区域 */
+export interface EllipseRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  kind: "ellipse";
+}
+
 export interface UpdateProgress {
   downloaded: number;
   total: number;

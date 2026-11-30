@@ -7,9 +7,9 @@ import {
   projectKeyPoint,
   KEYCAPS,
   KEYBOARD_RECT,
-} from "../src/scene/layout";
-import { DEFAULT_SETTINGS, mergeSettings } from "../src/settings/defaults";
-import { defaultPose, poseMode } from "../src/animation/pose";
+} from "../src/abilities/scene/layout";
+import { DEFAULT_SETTINGS, mergeSettings } from "../src/types/settings";
+import { defaultPose, poseMode } from "../src/abilities/pose/pose";
 
 describe("键盘布局", () => {
   it("生成 5 行键位,含方向键拆分", () => {
