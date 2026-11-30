@@ -43,6 +43,7 @@ export class CharacterStage implements CharacterRenderLayer {
     this.registry = registry ?? new PetRegistry();
     this.bingo = bingo ?? new BingoController();
     this.registry.setActor("bingo", this.bingo.meshActor);
+    this.registry.setActiveBreed(this.activeBreed);
   }
 
   /** 注册角色实例变更回调（含异步水合替换与异常回退），供上层刷新全局调试句柄 */
@@ -104,6 +105,7 @@ export class CharacterStage implements CharacterRenderLayer {
         }
         if (this.activeBreed === breed) {
           this.activeBreed = "bingo";
+          this.registry.setActiveBreed("bingo");
           this.handover.stop();
           const fallbackActor = await this.registry
             .ensureActorInitialized("bingo")
@@ -234,6 +236,7 @@ export class CharacterStage implements CharacterRenderLayer {
     if (this.disposed) return;
     const prev = this.activeBreed;
     this.activeBreed = breed;
+    this.registry.setActiveBreed(breed);
     const epoch = ++this.initEpoch;
     this.handover.start(this.registry, prev, breed, animate, now);
 

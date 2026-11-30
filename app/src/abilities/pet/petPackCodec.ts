@@ -94,6 +94,25 @@ function isValidExpressionRecord(v: unknown): boolean {
   });
 }
 
+function isValidMeshWeights(v: unknown): boolean {
+  if (!Array.isArray(v)) return false;
+  for (const vertexWeights of v) {
+    if (!Array.isArray(vertexWeights)) return false;
+    for (const pair of vertexWeights) {
+      if (
+        !Array.isArray(pair) ||
+        pair.length !== 2 ||
+        typeof pair[0] !== "string" ||
+        pair[0].trim().length === 0 ||
+        !isFiniteNumber(pair[1])
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function parseDecodedJson(decodedFiles: Map<string, Uint8Array>, relPath: string): unknown {
   const bytes = decodedFiles.get(relPath);
   if (!bytes) throw new Error(`缺少文件: ${relPath}`);
@@ -198,7 +217,7 @@ function validateAssetJsonStructures(
           !isFiniteNumberArray(s.mesh.vertices) ||
           !isFiniteNumberArray(s.mesh.uvs) ||
           !isFiniteNumberArray(s.mesh.indices) ||
-          !Array.isArray(s.mesh.weights)
+          !isValidMeshWeights(s.mesh.weights)
         ) {
           return `${a.rig} 第 ${i} 个 slot 条目格式无效`;
         }
@@ -227,19 +246,17 @@ function validateAssetJsonStructures(
         if (v.base !== undefined && !isFiniteNumberRecord(v.base)) {
           return `${a.animations} state '${k}'.base 必须为有限数值映射`;
         }
-        if (v.tracks !== undefined) {
-          if (!isPlainRecord(v.tracks)) {
-            return `${a.animations} state '${k}'.tracks 必须为对象`;
+        if (!isPlainRecord(v.tracks)) {
+          return `${a.animations} state '${k}'.tracks 必须为对象`;
+        }
+        for (const [paramName, keyframes] of Object.entries(v.tracks)) {
+          if (!Array.isArray(keyframes)) {
+            return `${a.animations} state '${k}'.tracks['${paramName}'] 必须为数组`;
           }
-          for (const [paramName, keyframes] of Object.entries(v.tracks)) {
-            if (!Array.isArray(keyframes)) {
-              return `${a.animations} state '${k}'.tracks['${paramName}'] 必须为数组`;
-            }
-            for (let ki = 0; ki < keyframes.length; ki++) {
-              const kf = keyframes[ki];
-              if (!isPlainRecord(kf) || !isFiniteNumber(kf.t) || !isFiniteNumber(kf.v)) {
-                return `${a.animations} state '${k}'.tracks['${paramName}'][${ki}] 关键帧无效`;
-              }
+          for (let ki = 0; ki < keyframes.length; ki++) {
+            const kf = keyframes[ki];
+            if (!isPlainRecord(kf) || !isFiniteNumber(kf.t) || !isFiniteNumber(kf.v)) {
+              return `${a.animations} state '${k}'.tracks['${paramName}'][${ki}] 关键帧无效`;
             }
           }
         }

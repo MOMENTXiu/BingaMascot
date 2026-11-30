@@ -40,8 +40,9 @@ function evaluateClip(
     out[key] = clip?.base?.[key] ?? defaults[key]!;
   }
   if (!clip) return;
-  for (const key of Object.keys(clip.tracks)) {
-    const track = clip.tracks[key];
+  const tracks = clip.tracks ?? {};
+  for (const key of Object.keys(tracks)) {
+    const track = tracks[key];
     if (track && track.length > 0) {
       out[key] = sampleTrack(track, elapsed, clip.duration, clip.loop);
     }

@@ -261,6 +261,7 @@ export class PetRegistry {
   private meshActorLru: string[] = [];
   private packGenerations = new Map<string, number>();
   private inflightInits = new Map<string, Promise<PetActor>>();
+  private activeBreedId: string | null = null;
   private builtinsLoaded = false;
   private disposed = false;
 
@@ -279,9 +280,17 @@ export class PetRegistry {
     this.meshActorLru.push(id);
   }
 
+  setActiveBreed(id: string | null): void {
+    this.activeBreedId = id;
+  }
+
   /** 释放最久未使用的非保护 MeshRigActor（释放其 WebGL 上下文），保留其清单条目以便再次切回时重建 */
   evictInactiveMeshActors(keepIds: ReadonlySet<string> = new Set()): void {
     if (this.disposed) return;
+    // 若由后台较晚完成的非当前角色加载触发，则绝不驱逐当前选中的激活角色
+    if (this.activeBreedId !== null && !keepIds.has(this.activeBreedId)) {
+      return;
+    }
     let activeMeshCount = 0;
     for (const actor of this.actors.values()) {
       if (actor.manifest.rendererKind === "mesh-rig") activeMeshCount += 1;
@@ -293,6 +302,7 @@ export class PetRegistry {
       if (
         this.pinnedActorIds.has(candidateId) ||
         keepIds.has(candidateId) ||
+        candidateId === this.activeBreedId ||
         this.inflightInits.has(candidateId)
       ) {
         continue;
