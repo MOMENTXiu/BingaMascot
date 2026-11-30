@@ -8,12 +8,12 @@
 
 #![cfg(windows)]
 
-use serde::Serialize;
+pub use crate::input_frame::{CursorPos, InputFrame, Permissions, PulseEvent};
+use crate::input_frame::now_ms;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Emitter, Manager};
 use windows::core::PCWSTR;
@@ -46,46 +46,6 @@ struct InputShared {
     system_privacy: bool,
 }
 
-#[derive(Clone, Serialize)]
-pub struct PulseEvent {
-    id: u64,
-    code: String,
-    #[serde(rename = "atMs")]
-    at_ms: u64,
-}
-
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct Permissions {
-    pub input_monitoring: bool,
-    pub accessibility: bool,
-    pub supported: bool,
-    pub listener_running: bool,
-    pub message: String,
-}
-
-#[derive(Serialize, Clone, Copy)]
-pub struct CursorPos {
-    pub x: f64,
-    pub y: f64,
-}
-
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct InputFrame {
-    pub seq: u64,
-    pub keys: Vec<String>,
-    pub buttons: Vec<String>,
-    /// 协议契约:对象 {x,y}(前端 PetInputFrame.cursor);不要改为数组
-    pub cursor: CursorPos,
-    pub pulses: Vec<PulseEvent>,
-    pub privacy: bool,
-    pub system_privacy: bool,
-    pub typing_active: bool,
-    pub paused: bool,
-    pub permissions: Permissions,
-}
-
 pub fn empty_frame_json() -> serde_json::Value {
     serde_json::json!({
         "seq": 0, "keys": [], "buttons": [], "cursor": {"x": -10000, "y": -10000},
@@ -94,13 +54,6 @@ pub fn empty_frame_json() -> serde_json::Value {
         "permissions": {"inputMonitoring": false, "accessibility": false,
             "supported": true, "listenerRunning": false, "message": ""}
     })
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 // ---------------- 全局钩子句柄与线程 ----------------

@@ -4,8 +4,9 @@
 //! - 命中区域(猫身/键盘/恢复按钮)内光标 → 恢复交互;离开 → 回到穿透
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, LogicalPosition, Manager};
+use tauri::{AppHandle, Emitter, LogicalPosition, Manager, WebviewWindow};
 
+use crate::input_frame::CursorPos;
 use crate::settings::Settings;
 use crate::state::{HitRegionsState, SharedState};
 
@@ -81,16 +82,30 @@ pub fn apply_reset_position(app: &AppHandle) {
 pub fn apply_settings(app: &AppHandle, s: &Settings) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_always_on_top(s.always_on_top);
-        if !s.click_through {
-            // 关闭穿透:立即恢复交互
-            let _ = win.set_ignore_cursor_events(false);
-        }
-        // 穿透开启时由 watcher 线程按命中区域动态决定
     }
     // 全局输入同步授权门控:仅在用户显式开启时运行
-    crate::input::apply_enabled(app, s.input_sync_enabled);
-    crate::input::apply_flags(s.privacy_mode, s.paused);
+    #[cfg(windows)]
+    {
+        crate::input::apply_enabled(app, s.input_sync_enabled);
+        crate::input::apply_flags(s.privacy_mode, s.paused);
+    }
+    crate::tray::update_icon_for_settings(app, s);
     let _ = app.emit("pet-settings", s);
+}
+
+pub(crate) fn cursor_in_window(win: &WebviewWindow) -> Option<CursorPos> {
+    let cursor = win.cursor_position().ok()?;
+    let origin = win.outer_position().ok()?;
+    let window_scale = win.scale_factor().ok()?;
+    #[cfg(windows)]
+    let cursor_scale = window_scale;
+    // Tao scales the macOS cursor by the primary monitor and the window by its own monitor.
+    #[cfg(target_os = "macos")]
+    let cursor_scale = win.primary_monitor().ok().flatten()?.scale_factor();
+    Some(CursorPos {
+        x: cursor.x / cursor_scale - f64::from(origin.x) / window_scale,
+        y: cursor.y / cursor_scale - f64::from(origin.y) / window_scale,
+    })
 }
 
 /// 穿透 watcher:命中区域白名单**常驻生效**(33ms 轮询,对齐逆向推送节奏)。
@@ -109,18 +124,9 @@ pub fn spawn_clickthrough_watcher(app: AppHandle) {
                 let guard = state.settings.lock().unwrap();
                 guard.click_through
             };
-            let cursor = match win.cursor_position() {
-                Ok(p) => p,
-                Err(_) => continue,
+            let Some(cursor) = cursor_in_window(&win) else {
+                continue;
             };
-            let win_pos = match win.outer_position() {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            // 光标 → 窗口内逻辑坐标
-            let scale = win.scale_factor().unwrap_or(1.0);
-            let rel_x = (cursor.x - f64::from(win_pos.x)) / scale;
-            let rel_y = (cursor.y - f64::from(win_pos.y)) / scale;
 
             // 画布坐标即窗口逻辑坐标(画布铺满窗口;前端已按用户缩放换算)
             let regions = app
@@ -131,10 +137,10 @@ pub fn spawn_clickthrough_watcher(app: AppHandle) {
                 .clone();
             let interactive = if click_through {
                 // 完全穿透:仅恢复按钮
-                regions.iter().any(|r| r.recovery && hit_test(r, rel_x, rel_y))
+                regions.iter().any(|r| r.recovery && hit_test(r, cursor.x, cursor.y))
             } else {
                 // 标准模式:白名单区域(猫+30px 边距 / 键盘 / 鼠标设备 / 恢复按钮)
-                regions.iter().any(|r| hit_test(r, rel_x, rel_y))
+                regions.iter().any(|r| hit_test(r, cursor.x, cursor.y))
             };
 
             if last_interactive != Some(interactive) {
