@@ -216,6 +216,13 @@ mod tests {
 
     impl TrayGateway for MockTray {
         fn sync_menu_checks(&self, _settings: &Settings) {}
+        fn refresh_breeds(
+            &self,
+            _settings: &Settings,
+            _packs: &[crate::domain::pet_pack::PetPackSummary],
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
         fn sync_for_settings(&self, _settings: &Settings, _revision: u64) -> Result<(), AppError> {
             Ok(())
         }
@@ -264,6 +271,9 @@ mod tests {
         }
         fn emit_panel_status(&self, status: &PanelStatus) -> Result<(), AppError> {
             self.panel_statuses.lock().unwrap().push(status.clone());
+            Ok(())
+        }
+        fn emit_pet_packs_changed(&self) -> Result<(), AppError> {
             Ok(())
         }
     }

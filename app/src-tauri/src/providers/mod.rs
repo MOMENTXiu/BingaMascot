@@ -2,8 +2,17 @@
 
 use crate::domain::error::AppError;
 use crate::domain::input::{CapabilityState, HitRegion, InputCapability, InputFrame, PanelStatus};
+use crate::domain::pet_pack::{PetPackSummary, ReapetBundleV1};
 use crate::domain::settings::{Settings, VersionedSettings};
 use crate::domain::tray::{TrayHealthPresentation, TrayIconState};
+
+/// 宠物包持久化存储契约：负责用户导入宠物包的列表、读取、原子写入与删除。
+pub(crate) trait PetPackStore: Send + Sync {
+    fn list(&self) -> Vec<PetPackSummary>;
+    fn read_bundle(&self, id: &str) -> Result<ReapetBundleV1, AppError>;
+    fn save_bundle(&self, bundle: &ReapetBundleV1) -> Result<PetPackSummary, AppError>;
+    fn delete(&self, id: &str) -> Result<(), AppError>;
+}
 
 /// 设置持久化存储契约：负责从持久介质加载与原子写盘。
 pub(crate) trait SettingsStore: Send + Sync {
@@ -19,6 +28,8 @@ pub(crate) trait SettingsNotifier: Send + Sync {
     fn emit_settings(&self, payload: &VersionedSettings) -> Result<(), AppError>;
     /// 向设置面板推送权限与隐私状态（`panel-status`）。
     fn emit_panel_status(&self, status: &PanelStatus) -> Result<(), AppError>;
+    /// 广播宠物包列表变更通知（`pet-packs-changed`）。
+    fn emit_pet_packs_changed(&self) -> Result<(), AppError>;
 }
 
 /// 窗口与输入运行时控制契约：拆分为独立副作用入口以便失败隔离与精准重试。
@@ -48,6 +59,11 @@ pub(crate) trait InputPermissionGateway: Send + Sync {
 /// 系统托盘网关契约：封装菜单勾选状态、图标切换、健康度防回滚与系统主题同步（需保证并发/主线程时序安全）。
 pub(crate) trait TrayGateway: Send + Sync {
     fn sync_menu_checks(&self, settings: &Settings);
+    fn refresh_breeds(
+        &self,
+        settings: &Settings,
+        packs: &[PetPackSummary],
+    ) -> Result<(), AppError>;
     fn sync_for_settings(&self, settings: &Settings, revision: u64) -> Result<(), AppError>;
     fn sync_health(
         &self,
