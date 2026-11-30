@@ -1,4 +1,4 @@
-//! 系统托盘适配器 —— 主线程序列化渲染 + 单锁状态快照，消除健康回调与单色切换并发竞态。
+//! 系统托盘适配器 —— 主线程序列化渲染 + 单锁最新三元组状态，彻底消除设置/健康/单色并发竞态。
 
 use std::sync::{Arc, Mutex};
 
@@ -11,7 +11,9 @@ use tauri::{
 
 use crate::domain::error::AppError;
 use crate::domain::settings::Settings;
-use crate::domain::tray::{tray_state_for_mode, TrayAction, TrayHealthPresentation, TrayIconState};
+use crate::domain::tray::{
+    tray_state_for_mode, tray_tooltip, TrayAction, TrayHealthPresentation, TrayIconState,
+};
 use crate::providers::TrayGateway;
 
 pub(crate) const TRAY_ID: &str = "rea-clack-tray";
@@ -63,10 +65,13 @@ struct TrayMenuHandles {
 }
 
 struct TrayStateInner {
-    mono_mode: bool,
+    latest_settings: Settings,
+    settings_revision: u64,
     listener_running: bool,
-    desired_icon: TrayIconState,
-    desired_tooltip: Option<String>,
+    can_open_privacy_settings: bool,
+    mono_mode: bool,
+    status_override: Option<TrayIconState>,
+    has_health_tooltip: bool,
     desired_generation: u64,
     applied_generation: u64,
     handles: Option<TrayMenuHandles>,
@@ -75,14 +80,86 @@ struct TrayStateInner {
 impl Default for TrayStateInner {
     fn default() -> Self {
         Self {
-            mono_mode: false,
+            latest_settings: Settings::default(),
+            settings_revision: 0,
             listener_running: true,
-            desired_icon: TrayIconState::Default,
-            desired_tooltip: None,
+            can_open_privacy_settings: true,
+            mono_mode: false,
+            status_override: None,
+            has_health_tooltip: false,
             desired_generation: 0,
             applied_generation: 0,
             handles: None,
         }
+    }
+}
+
+impl TrayStateInner {
+    fn record_settings(&mut self, settings: &Settings, revision: u64) {
+        if revision == 0 || revision >= self.settings_revision {
+            self.latest_settings = settings.clone();
+            self.settings_revision = revision.max(1);
+        }
+        self.status_override = None;
+        self.desired_generation += 1;
+    }
+
+    fn record_health(
+        &mut self,
+        fallback_settings: &Settings,
+        listener_running: bool,
+        can_open_privacy_settings: bool,
+    ) {
+        // 一旦已同步权威设置版本，健康回调绝不再用线程内可能过时的快照反写 latest_settings
+        if self.settings_revision == 0 {
+            self.latest_settings = fallback_settings.clone();
+        }
+        self.listener_running = listener_running;
+        self.can_open_privacy_settings = can_open_privacy_settings;
+        self.has_health_tooltip = true;
+        self.status_override = None;
+        self.desired_generation += 1;
+    }
+
+    fn toggle_mono(&mut self) -> (Settings, bool) {
+        self.mono_mode = !self.mono_mode;
+        self.status_override = None;
+        self.desired_generation += 1;
+        (self.latest_settings.clone(), self.mono_mode)
+    }
+
+    fn apply_override(&mut self, state: TrayIconState) -> Option<(Settings, bool)> {
+        let switched_to_template = state == TrayIconState::Template;
+        if switched_to_template {
+            self.mono_mode = true;
+            self.status_override = None;
+        } else {
+            self.status_override = Some(state);
+        }
+        self.desired_generation += 1;
+        if switched_to_template {
+            Some((self.latest_settings.clone(), true))
+        } else {
+            None
+        }
+    }
+
+    /// 始终依据当前锁内最新三元组 `(latest_settings, listener_running, mono_mode)` 计算真实图标与悬停提示。
+    fn resolve_presentation(&self) -> (TrayIconState, Option<&'static str>) {
+        let icon = self.status_override.unwrap_or_else(|| {
+            tray_state_for_mode(&self.latest_settings, self.listener_running, self.mono_mode)
+        });
+        let tooltip = if self.has_health_tooltip {
+            Some(tray_tooltip(
+                self.latest_settings.input_sync_enabled,
+                self.latest_settings.paused,
+                self.listener_running,
+                self.can_open_privacy_settings,
+            ))
+        } else {
+            None
+        };
+        (icon, tooltip)
     }
 }
 
@@ -111,7 +188,7 @@ impl TauriTrayGateway {
         self.app
             .run_on_main_thread(move || {
                 let _ = flush_latest_tray_state(&shared, |icon, tooltip| {
-                    apply_tray_on_main(&app, icon, tooltip.as_deref())
+                    apply_tray_on_main(&app, icon, tooltip)
                 });
             })
             .map_err(|e| AppError::Tray(e.to_string()))
@@ -144,24 +221,21 @@ impl TauriTrayGateway {
     }
 }
 
-/// 在单锁下按最新 generation 刷新托盘图标与 tooltip，保证乱序到达的异步任务绝不会回滚最新状态。
+/// 在单锁下按最新 generation 与最新三元组刷新托盘图标与 tooltip，保证乱序到达的异步任务绝不会回滚最新状态。
 fn flush_latest_tray_state<F>(
     shared: &Arc<Mutex<TrayStateInner>>,
     mut apply_fn: F,
 ) -> Result<(), AppError>
 where
-    F: FnMut(TrayIconState, Option<String>) -> Result<(), AppError>,
+    F: FnMut(TrayIconState, Option<&'static str>) -> Result<(), AppError>,
 {
     let (generation, icon, tooltip) = {
         let guard = shared.lock().unwrap();
         if guard.applied_generation >= guard.desired_generation {
             return Ok(());
         }
-        (
-            guard.desired_generation,
-            guard.desired_icon,
-            guard.desired_tooltip.clone(),
-        )
+        let (icon, tooltip) = guard.resolve_presentation();
+        (guard.desired_generation, icon, tooltip)
     };
 
     apply_fn(icon, tooltip)?;
@@ -201,65 +275,50 @@ impl TrayGateway for TauriTrayGateway {
         self.sync_menu_checks_inner(s, mono);
     }
 
-    fn sync_for_settings(&self, s: &Settings) -> Result<(), AppError> {
-        let mono = {
+    fn sync_for_settings(&self, s: &Settings, revision: u64) -> Result<(), AppError> {
+        let (latest, mono) = {
             let mut guard = self.shared.lock().unwrap();
-            let icon = tray_state_for_mode(s, guard.listener_running, guard.mono_mode);
-            guard.desired_icon = icon;
-            guard.desired_generation += 1;
-            guard.mono_mode
+            guard.record_settings(s, revision);
+            (guard.latest_settings.clone(), guard.mono_mode)
         };
-        self.sync_menu_checks_inner(s, mono);
+        self.sync_menu_checks_inner(&latest, mono);
         self.schedule_flush()
     }
 
     fn sync_health(
         &self,
-        settings: &Settings,
+        fallback_settings: &Settings,
         listener_running: bool,
-        health: TrayHealthPresentation,
+        can_open_privacy_settings: bool,
+        _health: TrayHealthPresentation,
     ) -> Result<(), AppError> {
         {
             let mut guard = self.shared.lock().unwrap();
-            guard.listener_running = listener_running;
-            // 在锁内按最新 mono_mode 重新仲裁，防止健康回调使用锁外过期快照覆盖单色图标
-            guard.desired_icon = tray_state_for_mode(settings, listener_running, guard.mono_mode);
-            guard.desired_tooltip = Some(health.tooltip.to_string());
-            guard.desired_generation += 1;
+            guard.record_health(
+                fallback_settings,
+                listener_running,
+                can_open_privacy_settings,
+            );
         }
         self.schedule_flush()
     }
 
-    fn toggle_mono_mode(&self, settings: &Settings) -> Result<(), AppError> {
-        let mono = {
+    fn toggle_mono_mode(&self) -> Result<(), AppError> {
+        let (latest, mono) = {
             let mut guard = self.shared.lock().unwrap();
-            guard.mono_mode = !guard.mono_mode;
-            guard.desired_icon =
-                tray_state_for_mode(settings, guard.listener_running, guard.mono_mode);
-            guard.desired_generation += 1;
-            guard.mono_mode
+            guard.toggle_mono()
         };
-        self.sync_menu_checks_inner(settings, mono);
+        self.sync_menu_checks_inner(&latest, mono);
         self.schedule_flush()
     }
 
-    fn apply_status_override(
-        &self,
-        state: TrayIconState,
-        settings: &Settings,
-    ) -> Result<(), AppError> {
-        let mono_enabled = {
+    fn apply_status_override(&self, state: TrayIconState) -> Result<(), AppError> {
+        let menu_sync = {
             let mut guard = self.shared.lock().unwrap();
-            let switched_to_template = state == TrayIconState::Template;
-            if switched_to_template {
-                guard.mono_mode = true;
-            }
-            guard.desired_icon = state;
-            guard.desired_generation += 1;
-            switched_to_template
+            guard.apply_override(state)
         };
-        if mono_enabled {
-            self.sync_menu_checks_inner(settings, true);
+        if let Some((latest, mono)) = menu_sync {
+            self.sync_menu_checks_inner(&latest, mono);
         }
         self.schedule_flush()
     }
@@ -550,6 +609,66 @@ mod tests {
     }
 
     #[test]
+    fn stale_health_flush_never_overwrites_mono_template_or_paused_sleep_icon() {
+        let shared = Arc::new(Mutex::new(TrayStateInner::default()));
+        let active_settings = Settings {
+            input_sync_enabled: true,
+            paused: false,
+            ..Settings::default()
+        };
+        let paused_settings = Settings {
+            input_sync_enabled: true,
+            paused: true,
+            ..Settings::default()
+        };
+
+        // 场景 A：后台健康刷新与单色模式并发竞争
+        shared.lock().unwrap().record_settings(&active_settings, 1);
+        shared
+            .lock()
+            .unwrap()
+            .record_health(&active_settings, true, true);
+        let queued_task_1 = Arc::clone(&shared);
+
+        shared.lock().unwrap().toggle_mono();
+        let queued_task_2 = Arc::clone(&shared);
+
+        let mut applied_icons = Vec::new();
+        flush_latest_tray_state(&queued_task_1, |icon, _tip| {
+            applied_icons.push(icon);
+            Ok(())
+        })
+        .unwrap();
+        flush_latest_tray_state(&queued_task_2, |icon, _tip| {
+            applied_icons.push(icon);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(applied_icons, vec![TrayIconState::Template]);
+
+        // 场景 B：关闭单色后，主线程先提交 paused=true (rev=2)，输入线程随后带过期 paused=false 触发健康回调
+        shared.lock().unwrap().toggle_mono();
+        shared.lock().unwrap().record_settings(&paused_settings, 2);
+        // 输入线程仍持有旧快照 active_settings (paused=false) 上报 listener_running=false
+        shared
+            .lock()
+            .unwrap()
+            .record_health(&active_settings, false, true);
+
+        let mut applied_b = Vec::new();
+        flush_latest_tray_state(&shared, |icon, tip| {
+            applied_b.push((icon, tip));
+            Ok(())
+        })
+        .unwrap();
+        // 必须保持 latest_settings.paused == true → Sleep 图标 + 正常 tooltip（绝不被过期 paused=false 覆写为 Alert）
+        assert_eq!(
+            applied_b,
+            vec![(TrayIconState::Sleep, Some("REA Clack Pet"))]
+        );
+    }
+
+    #[test]
     fn all_tray_matrix_variants_decode_with_exact_dimensions() {
         let states = [
             TrayIconState::Default,
@@ -640,72 +759,5 @@ mod tests {
             parsed_sizes.push(w);
         }
         assert_eq!(parsed_sizes, expected_sizes);
-    }
-
-    #[test]
-    fn stale_health_flush_never_overwrites_mono_template_icon() {
-        let shared = Arc::new(Mutex::new(TrayStateInner::default()));
-        let settings = Settings {
-            input_sync_enabled: true,
-            ..Settings::default()
-        };
-
-        // 1. 后台输入线程先触发健康同步（此时 mono_mode=false，生成 Running 期望），但主线程回调尚未执行
-        {
-            let mut guard = shared.lock().unwrap();
-            guard.listener_running = true;
-            guard.desired_icon =
-                tray_state_for_mode(&settings, guard.listener_running, guard.mono_mode);
-            guard.desired_tooltip = Some("REA Clack Pet".into());
-            guard.desired_generation += 1;
-        }
-        let queued_task_1 = Arc::clone(&shared);
-
-        // 2. 在 task 1 尚未上主线程执行前，用户点击托盘「单色托盘图标」切换 mono_mode=true
-        {
-            let mut guard = shared.lock().unwrap();
-            guard.mono_mode = true;
-            guard.desired_icon =
-                tray_state_for_mode(&settings, guard.listener_running, guard.mono_mode);
-            guard.desired_generation += 1;
-        }
-        let queued_task_2 = Arc::clone(&shared);
-
-        // 3. 按原始顺序执行两次延迟主线程刷新，记录实际渲染的图标序列
-        let mut applied_icons = Vec::new();
-        flush_latest_tray_state(&queued_task_1, |icon, _tip| {
-            applied_icons.push(icon);
-            Ok(())
-        })
-        .unwrap();
-        flush_latest_tray_state(&queued_task_2, |icon, _tip| {
-            applied_icons.push(icon);
-            Ok(())
-        })
-        .unwrap();
-
-        // 第一次执行已读取最新 Template（generation 2），第二次直接跳过，绝不出现彩色 Running 覆盖 Template
-        assert_eq!(applied_icons, vec![TrayIconState::Template]);
-
-        // 4. 关闭 mono_mode 后，再次健康刷新应恢复到最新真实运行态（如 Alert）
-        {
-            let mut guard = shared.lock().unwrap();
-            guard.mono_mode = false;
-            guard.listener_running = false;
-            guard.desired_icon =
-                tray_state_for_mode(&settings, guard.listener_running, guard.mono_mode);
-            guard.desired_tooltip =
-                Some("REA Clack Pet — 输入监控未生效（打开设置重新授权）".into());
-            guard.desired_generation += 1;
-        }
-        flush_latest_tray_state(&shared, |icon, _tip| {
-            applied_icons.push(icon);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(
-            applied_icons,
-            vec![TrayIconState::Template, TrayIconState::Alert]
-        );
     }
 }

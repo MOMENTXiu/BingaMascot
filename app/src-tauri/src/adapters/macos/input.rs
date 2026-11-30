@@ -141,23 +141,36 @@ pub(crate) fn request_input_monitoring() {
 }
 
 pub(crate) fn open_privacy_settings() -> Result<(), AppError> {
+    // 先显式激活「系统设置」（即使在后台/最小化也能置前），失败直接透传错误
+    match std::process::Command::new("/usr/bin/open")
+        .args(["-b", "com.apple.systempreferences"])
+        .output()
+    {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(AppError::Permission(format!(
+                "无法激活系统设置: exit={:?}, stderr={stderr}",
+                out.status.code()
+            )));
+        }
+        Err(err) => {
+            return Err(AppError::Permission(format!("无法激活系统设置: {err}")));
+        }
+    }
+
     const MODERN_URI: &str =
         "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ListenEvent";
     const LEGACY_URI: &str =
         "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
 
     let mut errors = Vec::new();
-    let mut opened = false;
-
     for uri in [MODERN_URI, LEGACY_URI] {
         match std::process::Command::new("/usr/bin/open")
             .arg(uri)
             .output()
         {
-            Ok(out) if out.status.success() => {
-                opened = true;
-                break;
-            }
+            Ok(out) if out.status.success() => return Ok(()),
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 errors.push(format!(
@@ -171,18 +184,10 @@ pub(crate) fn open_privacy_settings() -> Result<(), AppError> {
         }
     }
 
-    if !opened {
-        return Err(AppError::Permission(format!(
-            "无法打开系统设置（输入监控）: {}",
-            errors.join("; ")
-        )));
-    }
-
-    // 确保「系统设置」即使已在后台运行或最小化时也能被激活到前台
-    let _ = std::process::Command::new("/usr/bin/open")
-        .args(["-b", "com.apple.systempreferences"])
-        .output();
-    Ok(())
+    Err(AppError::Permission(format!(
+        "无法打开系统设置（输入监控）: {}",
+        errors.join("; ")
+    )))
 }
 
 pub(crate) struct InputService;

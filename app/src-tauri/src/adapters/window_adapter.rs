@@ -1,8 +1,8 @@
-//! 窗口行为适配器：拖动 / 主屏物理坐标居中重置 / 尺寸校准 / 命中区域白名单穿透 watcher。
+//! 窗口行为适配器：拖动 / 混合 DPI 主屏逻辑坐标居中重置 / 尺寸校准 / 命中区域白名单穿透 watcher。
 
 use std::sync::{Arc, Mutex};
 
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+use tauri::{AppHandle, Emitter, LogicalPosition, Manager, PhysicalSize, WebviewWindow};
 
 use crate::domain::error::AppError;
 use crate::domain::input::{is_interactive_at, CursorPos, HitRegion};
@@ -55,19 +55,27 @@ pub(crate) fn begin_drag(app: &AppHandle) -> Result<(), AppError> {
         .map_err(|e| AppError::Window(e.to_string()))
 }
 
-/// 纯函数：根据显示器物理原点、物理尺寸与窗口物理尺寸，计算同一物理坐标系下的居中坐标。
-pub(crate) fn compute_primary_center_pos(
-    monitor_pos: (i32, i32),
-    monitor_size: (u32, u32),
-    window_size: (u32, u32),
-) -> (i32, i32) {
-    let mx = i64::from(monitor_pos.0);
-    let my = i64::from(monitor_pos.1);
-    let mw = i64::from(monitor_size.0);
-    let mh = i64::from(monitor_size.1);
-    let ww = i64::from(window_size.0);
-    let wh = i64::from(window_size.1);
-    ((mx + (mw - ww) / 2) as i32, (my + (mh - wh) / 2) as i32)
+/// 纯函数：分别基于显示器 `monitor_scale` 将主屏物理原点与物理尺寸换算为全局逻辑点坐标，
+/// 再减去由窗口自身缩放系数换算得到的逻辑宽高，消除跨屏混合 DPI（如 1x↔2x）下的错位。
+pub(crate) fn compute_primary_center_logical_pos(
+    monitor_pos_px: (i32, i32),
+    monitor_size_px: (u32, u32),
+    monitor_scale: f64,
+    window_logical_size: (f64, f64),
+) -> (f64, f64) {
+    let scale = if monitor_scale > 0.0 && monitor_scale.is_finite() {
+        monitor_scale
+    } else {
+        1.0
+    };
+    let mx = f64::from(monitor_pos_px.0) / scale;
+    let my = f64::from(monitor_pos_px.1) / scale;
+    let mw = f64::from(monitor_size_px.0) / scale;
+    let mh = f64::from(monitor_size_px.1) / scale;
+    (
+        mx + (mw - window_logical_size.0) / 2.0,
+        my + (mh - window_logical_size.1) / 2.0,
+    )
 }
 
 pub(crate) fn apply_reset_position(app: &AppHandle) -> Result<(), AppError> {
@@ -84,16 +92,24 @@ pub(crate) fn apply_reset_position(app: &AppHandle) -> Result<(), AppError> {
     if let Some(m) = monitor {
         let mpos = m.position();
         let msize = m.size();
-        let wsize = win.outer_size().unwrap_or_else(|_| {
-            let s = m.scale_factor();
-            PhysicalSize::new((WINDOW_W * s).round() as u32, (WINDOW_H * s).round() as u32)
-        });
-        let (x, y) = compute_primary_center_pos(
+        let mscale = m.scale_factor();
+        let win_logical = win
+            .outer_size()
+            .ok()
+            .and_then(|sz| {
+                win.scale_factor().ok().map(|ws| {
+                    let s = if ws > 0.0 && ws.is_finite() { ws } else { 1.0 };
+                    (f64::from(sz.width) / s, f64::from(sz.height) / s)
+                })
+            })
+            .unwrap_or((WINDOW_W, WINDOW_H));
+        let (x, y) = compute_primary_center_logical_pos(
             (mpos.x, mpos.y),
             (msize.width, msize.height),
-            (wsize.width, wsize.height),
+            mscale,
+            win_logical,
         );
-        win.set_position(PhysicalPosition::new(x, y))
+        win.set_position(LogicalPosition::new(x, y))
             .map_err(|e| AppError::Window(e.to_string()))?;
     } else {
         win.center().map_err(|e| AppError::Window(e.to_string()))?;
@@ -113,10 +129,12 @@ pub(crate) fn reset_window_bounds(
         .map_err(|e| AppError::Window(e.to_string()))
 }
 
-pub(crate) fn apply_main_window_settings(app: &AppHandle, s: &Settings) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.set_always_on_top(s.always_on_top);
-    }
+pub(crate) fn apply_main_window_settings(app: &AppHandle, s: &Settings) -> Result<(), AppError> {
+    let win = app
+        .get_webview_window("main")
+        .ok_or_else(|| AppError::Window("main 窗口不存在".into()))?;
+    win.set_always_on_top(s.always_on_top)
+        .map_err(|e| AppError::Window(e.to_string()))
 }
 
 pub(crate) fn cursor_in_window(win: &WebviewWindow) -> Option<CursorPos> {
@@ -164,25 +182,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compute_primary_center_pos_handles_origin_and_multi_monitor_offsets() {
-        // 标准主屏 (0,0), 1920x1080, 窗口 564x480
-        assert_eq!(
-            compute_primary_center_pos((0, 0), (1920, 1080), (564, 480)),
-            (678, 300)
-        );
+    fn compute_primary_center_logical_pos_handles_mixed_dpi_monitors() {
+        // 1x 副屏窗口 (564x480 logical) 重置到 2x Retina 主屏 (0,0), 2880x1800 physical (= 1440x900 logical)
+        let (x, y) = compute_primary_center_logical_pos((0, 0), (2880, 1800), 2.0, (564.0, 480.0));
+        assert!((x - 438.0).abs() < 1e-6);
+        assert!((y - 210.0).abs() < 1e-6);
 
-        // Retina 2x 主屏 (0,0), 2880x1800, 窗口 1128x960
-        assert_eq!(
-            compute_primary_center_pos((0, 0), (2880, 1800), (1128, 960)),
-            (876, 420)
-        );
+        // 2x Retina 窗口 (1128x960 physical / 2.0 = 564x480 logical) 重置到 1x 主屏 (1440, 0), 1920x1080 physical
+        let (x2, y2) =
+            compute_primary_center_logical_pos((1440, 0), (1920, 1080), 1.0, (564.0, 480.0));
+        assert!((x2 - (1440.0 + 678.0)).abs() < 1e-6);
+        assert!((y2 - 300.0).abs() < 1e-6);
 
-        // 副屏在主屏左侧（负坐标），主屏本身位于 (2560, 0) 而非 (0,0) 时居中到主屏内部而非跨屏接缝
-        let pos = compute_primary_center_pos((2560, 120), (1920, 1080), (564, 480));
-        assert_eq!(pos, (2560 + 678, 120 + 300));
-
-        // 若使用副屏位于负坐标 (-2560, 0) 的绝对物理原点，同样落在副屏居中而不偏移到接缝
-        let neg = compute_primary_center_pos((-2560, 0), (2560, 1440), (564, 480));
-        assert_eq!(neg, (-2560 + 998, 480));
+        // 主屏在负坐标区域（如 2x 主屏在 (-2880, 0) → 逻辑起点 -1440）
+        let (x3, y3) =
+            compute_primary_center_logical_pos((-2880, 0), (2880, 1800), 2.0, (564.0, 480.0));
+        assert!((x3 - (-1440.0 + 438.0)).abs() < 1e-6);
+        assert!((y3 - 210.0).abs() < 1e-6);
     }
 }

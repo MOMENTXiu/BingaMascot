@@ -45,6 +45,10 @@ pub(crate) struct Permissions {
     pub accessibility: bool,
     pub supported: bool,
     pub listener_running: bool,
+    #[serde(default)]
+    pub can_request_permission: bool,
+    #[serde(default)]
+    pub can_open_privacy_settings: bool,
     pub message: String,
 }
 
@@ -189,6 +193,8 @@ pub(crate) fn evaluate_permissions(
         accessibility: ax_trusted,
         supported: true,
         listener_running: running,
+        can_request_permission: true,
+        can_open_privacy_settings: true,
         message: message.into(),
     }
 }
@@ -213,6 +219,8 @@ pub(crate) fn evaluate_hook_permissions(
         accessibility: true,
         supported: true,
         listener_running: running,
+        can_request_permission: false,
+        can_open_privacy_settings: false,
         message: message.into(),
     }
 }
@@ -355,6 +363,8 @@ pub(crate) fn windows_scan_to_code(scan: u32, extended: bool) -> Option<&'static
         0x56 => "IntlBackslash",
         0x57 => "F11",
         0x58 => "F12",
+        0x73 => "IntlRo",
+        0x7D => "IntlYen",
         _ => return None,
     };
     Some(code)
@@ -556,6 +566,8 @@ mod tests {
         }
         assert_eq!(windows_scan_to_code(0x1C, true), Some("NumpadEnter"));
         assert_eq!(windows_scan_to_code(0x48, true), Some("ArrowUp"));
+        assert_eq!(windows_scan_to_code(0x73, false), Some("IntlRo"));
+        assert_eq!(windows_scan_to_code(0x7D, false), Some("IntlYen"));
         assert_eq!(windows_scan_to_code(0, false), None);
     }
 
