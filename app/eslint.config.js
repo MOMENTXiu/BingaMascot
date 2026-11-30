@@ -162,7 +162,25 @@ function globToRegExp(globPosix) {
     } else if (ch === "?") {
       re += "[^/]";
       i += 1;
-    } else if ("\\^$.|+()[]{}".includes(ch)) {
+    } else if (ch === "[") {
+      let j = i + 1;
+      if (normalized[j] === "!" || normalized[j] === "^") j += 1;
+      if (normalized[j] === "]") j += 1;
+      while (j < normalized.length && normalized[j] !== "]") {
+        if (normalized[j] === "\\" && j + 1 < normalized.length) j += 1;
+        j += 1;
+      }
+      if (j < normalized.length && normalized[j] === "]") {
+        const inner = normalized.slice(i + 1, j);
+        const negated = inner.startsWith("!") || inner.startsWith("^");
+        const body = negated ? inner.slice(1) : inner;
+        re += negated ? `(?!/)[^${body}]` : `(?!/)[${body}]`;
+        i = j + 1;
+      } else {
+        re += "\\[";
+        i += 1;
+      }
+    } else if ("\\^$.|+(){}".includes(ch)) {
       re += `\\${ch}`;
       i += 1;
     } else {
@@ -174,8 +192,13 @@ function globToRegExp(globPosix) {
   return new RegExp(re);
 }
 
+function getProjectRootForSrc(srcRoot) {
+  return path.basename(srcRoot) === "src" ? path.dirname(srcRoot) : srcRoot;
+}
+
 function resolveGlobBaseDir(fileAbs, baseStr, srcRoot) {
   const cleanBase = stripQueryAndHash(baseStr);
+  const projectRoot = getProjectRootForSrc(srcRoot);
   if (
     cleanBase.startsWith("./") ||
     cleanBase.startsWith("../") ||
@@ -187,11 +210,11 @@ function resolveGlobBaseDir(fileAbs, baseStr, srcRoot) {
   if (cleanBase.startsWith("@/")) {
     return path.resolve(srcRoot, cleanBase.slice(2));
   }
-  if (cleanBase.startsWith("/src/")) {
-    return path.resolve(srcRoot, cleanBase.slice("/src/".length));
+  if (cleanBase === "/") {
+    return projectRoot;
   }
-  if (cleanBase === "/src") {
-    return srcRoot;
+  if (cleanBase.startsWith("/")) {
+    return path.resolve(projectRoot, cleanBase.slice(1));
   }
   return path.resolve(path.dirname(fileAbs), cleanBase);
 }
@@ -200,6 +223,7 @@ function normalizeGlobPatternFromSrc(fileAbs, rawPattern, srcRoot, baseDirAbs) {
   const isNegated = rawPattern.startsWith("!");
   const body = isNegated ? rawPattern.slice(1) : rawPattern;
   const expandedList = expandGlobBraces(body);
+  const projectRoot = getProjectRootForSrc(srcRoot);
   const out = [];
 
   for (const pat of expandedList) {
@@ -210,35 +234,47 @@ function normalizeGlobPatternFromSrc(fileAbs, rawPattern, srcRoot, baseDirAbs) {
 
     let anchorAbs;
     let relPat;
-    if (pat.startsWith("/src/")) {
-      anchorAbs = srcRoot;
-      relPat = pat.slice("/src/".length);
-    } else if (pat === "/src") {
-      anchorAbs = srcRoot;
-      relPat = "";
-    } else if (pat.startsWith("@/")) {
+    if (pat.startsWith("@/")) {
       anchorAbs = srcRoot;
       relPat = pat.slice(2);
     } else if (pat.startsWith("/")) {
-      out.push({ isNegated, isTauri: false, outsideSrc: true, normalized: pat });
-      continue;
+      anchorAbs = projectRoot;
+      relPat = pat.slice(1);
     } else {
       anchorAbs = baseDirAbs ?? path.dirname(fileAbs);
       relPat = pat;
     }
 
-    const anchorRel = toPosix(path.relative(srcRoot, anchorAbs));
-    if (anchorRel.startsWith("../")) {
+    const anchorRelFromProject = toPosix(path.relative(projectRoot, anchorAbs));
+    if (anchorRelFromProject.startsWith("../")) {
       out.push({ isNegated, isTauri: false, outsideSrc: true, normalized: pat });
       continue;
     }
 
-    const joined = anchorRel ? `${anchorRel}/${relPat}` : relPat;
-    const normalized = path.posix.normalize(joined).replace(/^\.\//, "");
+    const joined = anchorRelFromProject ? `${anchorRelFromProject}/${relPat}` : relPat;
+    let normalized = path.posix.normalize(joined).replace(/^\.\//, "");
     if (normalized === ".." || normalized.startsWith("../")) {
       out.push({ isNegated, isTauri: false, outsideSrc: true, normalized });
       continue;
     }
+
+    if (path.basename(srcRoot) === "src") {
+      if (normalized === "src") {
+        normalized = "";
+      } else if (normalized.startsWith("src/")) {
+        normalized = normalized.slice("src/".length);
+      } else if (!normalized.startsWith("*")) {
+        out.push({ isNegated, isTauri: false, outsideSrc: false, nonSrcPath: true, normalized });
+        continue;
+      }
+    } else {
+      if (normalized === "src") {
+        normalized = "";
+      } else if (normalized.startsWith("src/")) {
+        normalized = normalized.slice("src/".length);
+      }
+    }
+
     out.push({ isNegated, isTauri: false, outsideSrc: false, normalized });
   }
 
@@ -518,12 +554,13 @@ const archBoundariesPlugin = {
               return;
             }
             baseDirAbs = resolveGlobBaseDir(fileAbs, globOpts.base, srcRoot);
-            const baseRel = toPosix(path.relative(srcRoot, baseDirAbs));
+            const projectRoot = getProjectRootForSrc(srcRoot);
+            const baseRel = toPosix(path.relative(projectRoot, baseDirAbs));
             if (baseRel.startsWith("../")) {
               if (sourceLayer !== "entrypoint") {
                 context.report({
                   node: callNode.arguments[1] ?? callNode,
-                  message: `import.meta.glob 'base' in layer '${sourceLayer}' resolves outside src/.`,
+                  message: `import.meta.glob 'base' in layer '${sourceLayer}' resolves outside project root.`,
                 });
               }
               return;
@@ -595,9 +632,12 @@ const archBoundariesPlugin = {
                 if (!entry.isNegated && sourceLayer !== "entrypoint") {
                   context.report({
                     node: itemNode,
-                    message: `Glob pattern '${rawPattern}' outside src/ cannot be verified against layer boundaries.`,
+                    message: `Glob pattern '${rawPattern}' outside project root cannot be verified against layer boundaries.`,
                   });
                 }
+                continue;
+              }
+              if (entry.nonSrcPath) {
                 continue;
               }
               const regex = globToRegExp(entry.normalized);

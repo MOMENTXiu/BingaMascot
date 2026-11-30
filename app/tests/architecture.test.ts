@@ -499,6 +499,79 @@ describe("架构门禁 - 客户端四层边界与环路检查", () => {
     expect(badMsgs.length).toBe(2);
     expect(badMsgs.every((m) => m.message.includes("adapters"))).toBe(true);
   });
+
+  it("BUG-23 Round 4: 字符类 [a]dapters / ![a]dapters、{ base: '/' } 与 glob 环路检测（双门禁一致）", async () => {
+    const workspace = createFixtureTree({
+      "src/types/model.ts": `export type Model = string;`,
+      "src/adapters/ipc.ts": `export const ipc = () => {};`,
+      "src/abilities/a.ts": `
+        export const mods = import.meta.glob("./b.ts", { eager: true });
+      `,
+      "src/abilities/b.ts": `
+        import { mods } from "./a";
+        export const b = mods;
+      `,
+      "src/presentation/okRootBase.ts": `
+        export const ok1 = import.meta.glob("./src/types/*.ts", { base: "/" });
+        export const ok2 = import.meta.glob(["./*/*.ts", "!./[a]dapters/*.ts", "!./settings/*.ts"], { base: "/src" });
+      `,
+      "src/presentation/badBracket.ts": `
+        export const bad = import.meta.glob("./[a]dapters/*.ts", { base: "/src" });
+      `,
+    });
+
+    const result = checkClientArchitecture(path.join(workspace, "src"));
+    expect(result.ok).toBe(false);
+
+    // { base: "/" } with ./src/types/*.ts and ![a]dapters/*.ts negation must pass cleanly
+    expect(result.violations.some((v) => v.file.startsWith("presentation/okRootBase.ts:"))).toBe(
+      false,
+    );
+
+    // ./[a]dapters/*.ts must be caught
+    expect(
+      result.violations.some(
+        (v) =>
+          v.file.startsWith("presentation/badBracket.ts:") &&
+          v.ruleId === "CLIENT_FORBIDDEN_LAYER_IMPORT",
+      ),
+    ).toBe(true);
+
+    // glob-induced cycle (abilities/a.ts -> abilities/b.ts -> abilities/a.ts) must be caught
+    expect(
+      result.violations.some(
+        (v) =>
+          v.ruleId === "CLIENT_CIRCULAR_DEPENDENCY" &&
+          v.target?.includes("abilities/a.ts") &&
+          v.target?.includes("abilities/b.ts"),
+      ),
+    ).toBe(true);
+
+    // ESLint parity checks
+    const eslint = new ESLint();
+    const [eslintOk] = await eslint.lintText(
+      [
+        `export const ok1 = import.meta.glob("./src/types/*.ts", { base: "/" });`,
+        `export const ok2 = import.meta.glob(["./*/*.ts", "!./[a]dapters/*.ts", "!./settings/*.ts"], { base: "/src" });`,
+      ].join("\n"),
+      { filePath: "src/presentation/round4Ok.ts" },
+    );
+    expect(
+      eslintOk!.messages.filter(
+        (m) => m.ruleId === "arch/layer-boundaries" || m.ruleId === "no-restricted-imports",
+      ),
+    ).toEqual([]);
+
+    const [eslintBad] = await eslint.lintText(
+      `export const bad = import.meta.glob("./[a]dapters/*.ts", { base: "/src" });\n`,
+      { filePath: "src/presentation/round4Bad.ts" },
+    );
+    expect(
+      eslintBad!.messages.some(
+        (m) => m.ruleId === "arch/layer-boundaries" && m.message.includes("adapters"),
+      ),
+    ).toBe(true);
+  });
 });
 
 describe("架构门禁 - Rust 后端四层边界检查", () => {
@@ -900,6 +973,48 @@ describe("架构门禁 - Rust 后端四层边界检查", () => {
         (v) =>
           v.file === "application/raw_and_multi_use.rs:2" &&
           v.target === "use crate::adapters",
+      ),
+    ).toBe(true);
+  });
+
+  it("BUG-24 Round 4: 拦截所有 target_* 平台谓词（target_feature / target_has_atomic 等）并放行普通 cfg(feature)", () => {
+    const tauriSrcRoot = createFixtureTree({
+      "domain/target_preds.rs": [
+        `#[cfg(feature = "extra")]`,
+        `pub fn allowed_feature_flag() {}`,
+        `#[cfg(target_feature = "sse2")]`,
+        `pub fn simd_only() {}`,
+      ].join("\n"),
+      "providers/atomic_cfg.rs": [
+        `#[cfg(target_has_atomic = "64")]`,
+        `pub trait Atomic64 {}`,
+      ].join("\n"),
+      "application/macro_target_feature.rs": [
+        `pub fn has_neon() -> bool {`,
+        `    cfg!(target_feature = "neon")`,
+        `}`,
+      ].join("\n"),
+    });
+
+    const result = checkBackendArchitecture(tauriSrcRoot);
+    expect(result.ok).toBe(false);
+
+    expect(result.violations.some((v) => v.file === "domain/target_preds.rs:1")).toBe(false);
+    expect(
+      result.violations.some(
+        (v) => v.file === "domain/target_preds.rs:3" && v.ruleId === "BACKEND_FORBIDDEN_OS_CFG",
+      ),
+    ).toBe(true);
+    expect(
+      result.violations.some(
+        (v) => v.file === "providers/atomic_cfg.rs:1" && v.ruleId === "BACKEND_FORBIDDEN_OS_CFG",
+      ),
+    ).toBe(true);
+    expect(
+      result.violations.some(
+        (v) =>
+          v.file === "application/macro_target_feature.rs:2" &&
+          v.ruleId === "BACKEND_FORBIDDEN_OS_CFG",
       ),
     ).toBe(true);
   });

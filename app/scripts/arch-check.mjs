@@ -229,7 +229,25 @@ function globToRegExp(globPosix) {
     } else if (ch === "?") {
       re += "[^/]";
       i += 1;
-    } else if ("\\^$.|+()[]{}".includes(ch)) {
+    } else if (ch === "[") {
+      let j = i + 1;
+      if (normalized[j] === "!" || normalized[j] === "^") j += 1;
+      if (normalized[j] === "]") j += 1;
+      while (j < normalized.length && normalized[j] !== "]") {
+        if (normalized[j] === "\\" && j + 1 < normalized.length) j += 1;
+        j += 1;
+      }
+      if (j < normalized.length && normalized[j] === "]") {
+        const inner = normalized.slice(i + 1, j);
+        const negated = inner.startsWith("!") || inner.startsWith("^");
+        const body = negated ? inner.slice(1) : inner;
+        re += negated ? `(?!/)[^${body}]` : `(?!/)[${body}]`;
+        i = j + 1;
+      } else {
+        re += "\\[";
+        i += 1;
+      }
+    } else if ("\\^$.|+(){}".includes(ch)) {
       re += `\\${ch}`;
       i += 1;
     } else {
@@ -241,8 +259,13 @@ function globToRegExp(globPosix) {
   return new RegExp(re);
 }
 
+function getProjectRootForSrc(srcRoot) {
+  return path.basename(srcRoot) === "src" ? path.dirname(srcRoot) : srcRoot;
+}
+
 function resolveGlobBaseDir(fromFile, baseStr, srcRoot) {
   const cleanBase = stripSpecifierQueryAndHash(baseStr);
+  const projectRoot = getProjectRootForSrc(srcRoot);
   if (
     cleanBase.startsWith("./") ||
     cleanBase.startsWith("../") ||
@@ -254,11 +277,11 @@ function resolveGlobBaseDir(fromFile, baseStr, srcRoot) {
   if (cleanBase.startsWith("@/")) {
     return path.resolve(srcRoot, cleanBase.slice(2));
   }
-  if (cleanBase.startsWith("/src/")) {
-    return path.resolve(srcRoot, cleanBase.slice("/src/".length));
+  if (cleanBase === "/") {
+    return projectRoot;
   }
-  if (cleanBase === "/src") {
-    return srcRoot;
+  if (cleanBase.startsWith("/")) {
+    return path.resolve(projectRoot, cleanBase.slice(1));
   }
   return path.resolve(path.dirname(fromFile), cleanBase);
 }
@@ -267,6 +290,7 @@ function normalizeGlobPatternFromSrc(fromFile, rawPattern, srcRoot, baseDirAbs) 
   const isNegated = rawPattern.startsWith("!");
   const body = isNegated ? rawPattern.slice(1) : rawPattern;
   const expandedList = expandGlobBraces(body);
+  const projectRoot = getProjectRootForSrc(srcRoot);
   const out = [];
 
   for (const pat of expandedList) {
@@ -277,35 +301,48 @@ function normalizeGlobPatternFromSrc(fromFile, rawPattern, srcRoot, baseDirAbs) 
 
     let anchorAbs;
     let relPat;
-    if (pat.startsWith("/src/")) {
-      anchorAbs = srcRoot;
-      relPat = pat.slice("/src/".length);
-    } else if (pat === "/src") {
-      anchorAbs = srcRoot;
-      relPat = "";
-    } else if (pat.startsWith("@/")) {
+    if (pat.startsWith("@/")) {
       anchorAbs = srcRoot;
       relPat = pat.slice(2);
     } else if (pat.startsWith("/")) {
-      out.push({ isNegated, isTauri: false, outsideSrc: true, normalized: pat });
-      continue;
+      anchorAbs = projectRoot;
+      relPat = pat.slice(1);
     } else {
       anchorAbs = baseDirAbs ?? path.dirname(fromFile);
       relPat = pat;
     }
 
-    const anchorRel = toPosix(path.relative(srcRoot, anchorAbs));
-    if (anchorRel.startsWith("../")) {
+    const anchorRelFromProject = toPosix(path.relative(projectRoot, anchorAbs));
+    if (anchorRelFromProject.startsWith("../")) {
       out.push({ isNegated, isTauri: false, outsideSrc: true, normalized: pat });
       continue;
     }
 
-    const joined = anchorRel ? `${anchorRel}/${relPat}` : relPat;
-    const normalized = path.posix.normalize(joined).replace(/^\.\//, "");
+    const joined = anchorRelFromProject ? `${anchorRelFromProject}/${relPat}` : relPat;
+    let normalized = path.posix.normalize(joined).replace(/^\.\//, "");
     if (normalized === ".." || normalized.startsWith("../")) {
       out.push({ isNegated, isTauri: false, outsideSrc: true, normalized });
       continue;
     }
+
+    if (path.basename(srcRoot) === "src") {
+      if (normalized === "src") {
+        normalized = "";
+      } else if (normalized.startsWith("src/")) {
+        normalized = normalized.slice("src/".length);
+      } else if (!normalized.startsWith("*")) {
+        // Explicit path inside projectRoot but outside src/ (e.g. tests/*.ts)
+        out.push({ isNegated, isTauri: false, outsideSrc: false, nonSrcPath: true, normalized });
+        continue;
+      }
+    } else {
+      if (normalized === "src") {
+        normalized = "";
+      } else if (normalized.startsWith("src/")) {
+        normalized = normalized.slice("src/".length);
+      }
+    }
+
     out.push({ isNegated, isTauri: false, outsideSrc: false, normalized });
   }
 
@@ -766,6 +803,8 @@ function evaluateGlobReference({
   sourceLayer,
   resolvedRoot,
   allClientRelPaths,
+  allClientRelPathsSet,
+  graph,
   violations,
 }) {
   const { items, globOptions, raw, line } = ref;
@@ -802,15 +841,16 @@ function evaluateGlobReference({
       return;
     }
     baseDirAbs = resolveGlobBaseDir(filePath, globOptions.base, resolvedRoot);
-    const baseRel = toPosix(path.relative(resolvedRoot, baseDirAbs));
-    if (baseRel.startsWith("../")) {
+    const projectRoot = getProjectRootForSrc(resolvedRoot);
+    const baseRelFromProject = toPosix(path.relative(projectRoot, baseDirAbs));
+    if (baseRelFromProject.startsWith("../")) {
       if (sourceLayer !== "entrypoint") {
         violations.push({
           scope: "client",
           ruleId: "CLIENT_UNSAFE_DYNAMIC_IMPORT",
           file: `${relPath}:${line}`,
           target: raw,
-          reason: "import.meta.glob `base` resolves outside src/ root.",
+          reason: "import.meta.glob `base` resolves outside project root.",
           remediation: "Keep import.meta.glob `base` scoped within allowed src/ layers.",
         });
       }
@@ -881,10 +921,13 @@ function evaluateGlobReference({
             ruleId: "CLIENT_UNSAFE_DYNAMIC_IMPORT",
             file: `${relPath}:${line}`,
             target: raw,
-            reason: `Glob pattern '${item.specifier}' resolves outside src/ root.`,
+            reason: `Glob pattern '${item.specifier}' resolves outside project root.`,
             remediation: "Keep import.meta.glob scoped within src/.",
           });
         }
+        continue;
+      }
+      if (entry.nonSrcPath) {
         continue;
       }
       const regex = globToRegExp(entry.normalized);
@@ -920,6 +963,13 @@ function evaluateGlobReference({
     const isNegated = negativePatterns.some((n) => n.regex.test(candidate));
     if (isNegated) continue;
     matched.add(candidate);
+  }
+
+  // Record real matched module edges in the dependency graph for cycle detection
+  for (const targetRelPath of matched) {
+    if (allClientRelPathsSet.has(targetRelPath)) {
+      graph.get(relPath).add(targetRelPath);
+    }
   }
 
   // Track one violation per (targetLayer or entrypoint) so diagnostics stay concise
@@ -1002,6 +1052,7 @@ export function checkClientArchitecture(srcRoot) {
   }
 
   const allClientRelPaths = files.map((f) => toPosix(path.relative(resolvedRoot, f)));
+  const allClientRelPathsSet = new Set(allClientRelPaths);
   const graph = new Map();
 
   for (const filePath of files) {
@@ -1024,6 +1075,8 @@ export function checkClientArchitecture(srcRoot) {
           sourceLayer,
           resolvedRoot,
           allClientRelPaths,
+          allClientRelPathsSet,
+          graph,
           violations,
         });
         continue;
@@ -1486,15 +1539,7 @@ function expandRustUseTree(tree) {
   return expand(cleaned);
 }
 
-const RUST_PLATFORM_CFG_KEYS = new Set([
-  "target_os",
-  "target_family",
-  "target_arch",
-  "target_env",
-  "target_abi",
-  "target_endian",
-  "target_pointer_width",
-  "target_vendor",
+const RUST_PLATFORM_CFG_NAMES = new Set([
   "unix",
   "windows",
   "macos",
@@ -1513,6 +1558,10 @@ const RUST_PLATFORM_CFG_KEYS = new Set([
   "vxworks",
   "wasm",
 ]);
+
+function isRustPlatformCfgKey(ident) {
+  return ident.startsWith("target_") || RUST_PLATFORM_CFG_NAMES.has(ident);
+}
 
 function makeForbiddenRustLayerRule(forbiddenLayers, scopeDesc) {
   const layerGroup = forbiddenLayers.join("|");
@@ -1661,7 +1710,7 @@ function inspectRustFile(source, layer, relPath) {
       const t = tokens[cursor];
       if (t.value === openChar) depth += 1;
       else if (t.value === closeChar) depth -= 1;
-      else if (t.type === "ident" && RUST_PLATFORM_CFG_KEYS.has(t.value)) {
+      else if (t.type === "ident" && isRustPlatformCfgKey(t.value)) {
         hitKeys.push(t.value);
       }
       cursor += 1;
