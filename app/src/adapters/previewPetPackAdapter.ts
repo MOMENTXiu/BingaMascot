@@ -36,16 +36,26 @@ function getSafeIndexedDb(): IDBFactory | null {
   }
 }
 
+type MutationKind = "upsert" | "delete";
+
+interface MutationVersion {
+  ts: number;
+  clientId: string;
+  opSeq: number;
+  kind: MutationKind;
+}
+
 interface StoredPackRecord {
   id: string;
   summary: PetPackSummary;
   bundle: ReapetBundleV1;
   updatedAt?: number;
+  version?: MutationVersion;
 }
 
 interface SharedFallbackStore {
   records: Map<string, StoredPackRecord>;
-  tombstones: Map<string, number>;
+  tombstones: Map<string, MutationVersion>;
   degraded: boolean;
   listeners: Set<() => void>;
 }
@@ -57,7 +67,7 @@ function getSharedFallbackStore(namespace: string): SharedFallbackStore {
   if (!store) {
     store = {
       records: new Map<string, StoredPackRecord>(),
-      tombstones: new Map<string, number>(),
+      tombstones: new Map<string, MutationVersion>(),
       degraded: false,
       listeners: new Set<() => void>(),
     };
@@ -66,11 +76,42 @@ function getSharedFallbackStore(namespace: string): SharedFallbackStore {
   return store;
 }
 
-let lastMutationTs = 0;
-function nextMutationTimestamp(): number {
-  const now = Date.now();
-  lastMutationTs = now > lastMutationTs ? now : lastMutationTs + 1;
-  return lastMutationTs;
+let nextClientCounter = 0;
+function createClientId(): string {
+  nextClientCounter += 1;
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `c-${nextClientCounter}-${rand}`;
+}
+
+function compareMutationVersion(a: MutationVersion, b: MutationVersion): number {
+  if (a.ts !== b.ts) return a.ts - b.ts;
+  if (a.clientId !== b.clientId) return a.clientId < b.clientId ? -1 : 1;
+  if (a.opSeq !== b.opSeq) return a.opSeq - b.opSeq;
+  if (a.kind !== b.kind) return a.kind === "delete" ? 1 : -1;
+  return 0;
+}
+
+function versionOfRecord(rec: StoredPackRecord): MutationVersion {
+  if (rec.version) return rec.version;
+  return {
+    ts: rec.updatedAt ?? 0,
+    clientId: "",
+    opSeq: 0,
+    kind: "upsert",
+  };
+}
+
+function normalizeDeleteVersion(
+  verOrTs: MutationVersion | number | undefined,
+  fallbackTs: number,
+): MutationVersion {
+  if (verOrTs && typeof verOrTs === "object") return verOrTs;
+  return {
+    ts: typeof verOrTs === "number" ? verOrTs : fallbackTs,
+    clientId: "",
+    opSeq: 0,
+    kind: "delete",
+  };
 }
 
 function guessMimeAndEncoding(relPath: string): { encoding: "utf8" | "base64"; mime: string } {
@@ -170,6 +211,9 @@ export async function buildBuiltinReapetBundle(
 export class PreviewPetPackAdapter implements PetPackGateway {
   private readonly shared: SharedFallbackStore;
   private readonly ownListeners = new Set<() => void>();
+  private readonly clientId = createClientId();
+  private lamportClock = 0;
+  private opSeq = 0;
   private channel: BroadcastChannel | null = null;
   private storageHandler: ((ev: StorageEvent) => void) | null = null;
   private dbPromise: Promise<IDBDatabase | null> | null = null;
@@ -180,6 +224,35 @@ export class PreviewPetPackAdapter implements PetPackGateway {
   ) {
     this.shared = getSharedFallbackStore(storageKey);
     this.setupCrossTabSync();
+  }
+
+  private nextVersion(kind: MutationKind): MutationVersion {
+    const now = Date.now();
+    this.lamportClock = Math.max(now, this.lamportClock + 1);
+    this.opSeq += 1;
+    return {
+      ts: this.lamportClock,
+      clientId: this.clientId,
+      opSeq: this.opSeq,
+      kind,
+    };
+  }
+
+  private observeVersion(ver: MutationVersion): void {
+    if (ver.ts > this.lamportClock) {
+      this.lamportClock = ver.ts;
+    }
+  }
+
+  private currentVersionOf(id: string): MutationVersion | null {
+    const rec = this.shared.records.get(id);
+    const tomb = this.shared.tombstones.get(id);
+    if (rec && tomb) {
+      const rv = versionOfRecord(rec);
+      return compareMutationVersion(rv, tomb) > 0 ? rv : tomb;
+    }
+    if (rec) return versionOfRecord(rec);
+    return tomb ?? null;
   }
 
   private setupCrossTabSync(): void {
@@ -215,25 +288,27 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     }
   }
 
-  private mergeRecord(rec: StoredPackRecord): void {
-    const recTs = rec.updatedAt ?? 0;
-    const deletedAt = this.shared.tombstones.get(rec.id) ?? 0;
-    if (deletedAt > recTs) return;
-    const existing = this.shared.records.get(rec.id);
-    if (!existing || (existing.updatedAt ?? 0) <= recTs) {
-      this.shared.records.set(rec.id, rec);
+  private applyIncomingRecord(rec: StoredPackRecord): boolean {
+    const incomingVer = versionOfRecord(rec);
+    this.observeVersion(incomingVer);
+    const currentVer = this.currentVersionOf(rec.id);
+    if (currentVer && compareMutationVersion(incomingVer, currentVer) <= 0) {
+      return false;
     }
+    this.shared.tombstones.delete(rec.id);
+    this.shared.records.set(rec.id, rec);
+    return true;
   }
 
-  private applyDelete(id: string, deletedAt: number): void {
-    const prevTombstone = this.shared.tombstones.get(id) ?? 0;
-    if (deletedAt > prevTombstone) {
-      this.shared.tombstones.set(id, deletedAt);
+  private applyIncomingDelete(id: string, ver: MutationVersion): boolean {
+    this.observeVersion(ver);
+    const currentVer = this.currentVersionOf(id);
+    if (currentVer && compareMutationVersion(ver, currentVer) <= 0) {
+      return false;
     }
-    const existing = this.shared.records.get(id);
-    if (existing && (existing.updatedAt ?? 0) <= deletedAt) {
-      this.shared.records.delete(id);
-    }
+    this.shared.records.delete(id);
+    this.shared.tombstones.set(id, ver);
+    return true;
   }
 
   private handleChannelMessage(raw: unknown): void {
@@ -244,9 +319,10 @@ export class PreviewPetPackAdapter implements PetPackGateway {
           degraded?: boolean;
           id?: string;
           record?: StoredPackRecord;
+          version?: MutationVersion;
           deletedAt?: number;
           records?: Array<[string, StoredPackRecord]>;
-          tombstones?: Array<[string, number]>;
+          tombstones?: Array<[string, MutationVersion | number]>;
         }
       | undefined;
     if (!data) return;
@@ -268,28 +344,41 @@ export class PreviewPetPackAdapter implements PetPackGateway {
       this.shared.degraded = true;
     }
 
+    let changed = false;
     if (data.type === "upsert" && data.record) {
-      this.mergeRecord(data.record);
+      changed = this.applyIncomingRecord(data.record);
     } else if (data.type === "delete" && typeof data.id === "string") {
-      this.applyDelete(data.id, data.deletedAt ?? nextMutationTimestamp());
+      const ver = normalizeDeleteVersion(
+        data.version ?? data.deletedAt,
+        Date.now(),
+      );
+      changed = this.applyIncomingDelete(data.id, ver);
     } else if (data.type === "sync-state") {
       if (Array.isArray(data.tombstones)) {
-        for (const [id, ts] of data.tombstones) {
-          this.applyDelete(id, ts);
+        for (const [id, verOrTs] of data.tombstones) {
+          if (this.applyIncomingDelete(id, normalizeDeleteVersion(verOrTs, Date.now()))) {
+            changed = true;
+          }
         }
       }
       if (Array.isArray(data.records)) {
         for (const [, rec] of data.records) {
-          this.mergeRecord(rec);
+          if (this.applyIncomingRecord(rec)) {
+            changed = true;
+          }
         }
       }
     } else if (data.type === "sync" && Array.isArray(data.records)) {
       for (const [, rec] of data.records) {
-        this.mergeRecord(rec);
+        if (this.applyIncomingRecord(rec)) {
+          changed = true;
+        }
       }
     }
 
-    this.emitOwnListeners();
+    if (changed) {
+      this.emitOwnListeners();
+    }
   }
 
   private emitOwnListeners(): void {
@@ -304,17 +393,19 @@ export class PreviewPetPackAdapter implements PetPackGateway {
       degraded: this.shared.degraded || !getSafeLocalStorage(),
       id: record.id,
       record,
+      version: record.version,
     });
   }
 
-  private notifyDelete(id: string, deletedAt: number): void {
+  private notifyDelete(id: string, version: MutationVersion): void {
     for (const cb of this.shared.listeners) cb();
     this.postChannelMessage({
       type: "delete",
       storageKey: this.storageKey,
       degraded: this.shared.degraded || !getSafeLocalStorage(),
       id,
-      deletedAt,
+      deletedAt: version.ts,
+      version,
     });
   }
 
@@ -352,10 +443,10 @@ export class PreviewPetPackAdapter implements PetPackGateway {
       const raw = storage.getItem(this.storageKey);
       if (!raw) return new Map(this.shared.records);
       const parsed = JSON.parse(raw) as Record<string, StoredPackRecord>;
-      const loaded = new Map(Object.entries(parsed));
-      this.shared.records.clear();
-      for (const [k, v] of loaded) this.shared.records.set(k, v);
-      return loaded;
+      for (const rec of Object.values(parsed)) {
+        this.applyIncomingRecord(rec);
+      }
+      return new Map(this.shared.records);
     } catch {
       return new Map(this.shared.records);
     }
@@ -479,14 +570,15 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     }
 
     const summary = toSummary(bundle);
-    const updatedAt = nextMutationTimestamp();
-    this.shared.tombstones.delete(manifest.id);
+    const version = this.nextVersion("upsert");
     const record: StoredPackRecord = {
       id: manifest.id,
       summary,
       bundle,
-      updatedAt,
+      updatedAt: version.ts,
+      version,
     };
+    this.applyIncomingRecord(record);
     await this.putRecord(record);
     this.notifyUpsert(record);
     return summary;
@@ -507,10 +599,10 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     if (isBuiltinPetId(id)) {
       throw new Error(`内置角色 "${id}" 不可删除`);
     }
-    const deletedAt = nextMutationTimestamp();
-    this.shared.tombstones.set(id, deletedAt);
+    const version = this.nextVersion("delete");
+    this.applyIncomingDelete(id, version);
     await this.removeRecord(id);
-    this.notifyDelete(id, deletedAt);
+    this.notifyDelete(id, version);
   }
 
   async onPacksChanged(cb: () => void): Promise<() => void> {
