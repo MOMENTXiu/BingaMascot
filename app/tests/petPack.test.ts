@@ -2119,4 +2119,126 @@ describe("Codex 审查回归测试", () => {
       cleanup();
     }
   });
+
+  it("Round 5 回归: 拒绝缺少或长度不匹配的 mesh.normalized，且同时间戳并发同 ID 读写/删改在多页间确定性收敛", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    const prevBroadcast = (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+    const prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+
+    const channels = new Map<string, Set<MockBroadcastChannel>>();
+    class MockBroadcastChannel {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(private readonly name: string) {
+        let set = channels.get(name);
+        if (!set) {
+          set = new Set();
+          channels.set(name, set);
+        }
+        set.add(this);
+      }
+      postMessage(data: unknown): void {
+        for (const peer of channels.get(this.name) ?? []) {
+          if (peer !== this) {
+            peer.onmessage?.({ data } as MessageEvent);
+          }
+        }
+      }
+      close(): void {
+        channels.get(this.name)?.delete(this);
+      }
+    }
+    (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = MockBroadcastChannel;
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get() {
+        throw new Error("SecurityError: localStorage disabled");
+      },
+    });
+
+    const pageA = new PreviewPetPackAdapter("/assets/pets", "round5-page-a");
+    const pageB = new PreviewPetPackAdapter("/assets/pets", "round5-page-b");
+    try {
+      const pigBase = await buildBuiltinReapetBundle("pig");
+      const rigData = JSON.parse(pigBase.files["rig.json"]!.content) as Record<string, unknown>;
+      const slots = (rigData.slots as Array<Record<string, unknown>>).slice();
+      const firstSlot = { ...slots[0]! };
+      const origMesh = firstSlot.mesh as Record<string, unknown>;
+
+      // 1a. Missing mesh.normalized rejected
+      const meshNoNorm = { ...origMesh };
+      delete meshNoNorm.normalized;
+      slots[0] = { ...firstSlot, mesh: meshNoNorm };
+      expect(
+        validateReapetBundle({
+          ...pigBase,
+          manifest: { ...pigBase.manifest, id: "no_norm_pig" },
+          files: {
+            ...pigBase.files,
+            "rig.json": {
+              encoding: "utf8",
+              mime: "application/json",
+              content: JSON.stringify({ ...rigData, slots }),
+            },
+          },
+        }).ok,
+      ).toBe(false);
+
+      // 1b. Length-mismatched mesh.normalized rejected
+      slots[0] = { ...firstSlot, mesh: { ...origMesh, normalized: [0, 0] } };
+      expect(
+        validateReapetBundle({
+          ...pigBase,
+          manifest: { ...pigBase.manifest, id: "bad_norm_len_pig" },
+          files: {
+            ...pigBase.files,
+            "rig.json": {
+              encoding: "utf8",
+              mime: "application/json",
+              content: JSON.stringify({ ...rigData, slots }),
+            },
+          },
+        }).ok,
+      ).toBe(false);
+
+      // 2a. Concurrent equal-timestamp updates to the same ID converge identically across both pages
+      const catBase = await buildBuiltinReapetBundle("black");
+      await Promise.all([
+        pageA.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "tie_cat", name: "Page A Cat" } }),
+        pageB.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "tie_cat", name: "Page B Cat" } }),
+      ]);
+      const listA1 = await pageA.listPacks();
+      const listB1 = await pageB.listPacks();
+      expect(listA1).toHaveLength(1);
+      expect(listB1).toHaveLength(1);
+      expect(listA1[0]!.name).toBe(listB1[0]!.name);
+
+      // 2b. Equal-timestamp delete + re-import on the same ID converge identically across both pages
+      await Promise.all([
+        pageA.deletePack("tie_cat"),
+        pageB.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "tie_cat", name: "Page B Reimport" } }),
+      ]);
+      const listA2 = await pageA.listPacks();
+      const listB2 = await pageB.listPacks();
+      expect(listA2.map((p) => ({ id: p.id, name: p.name }))).toEqual(
+        listB2.map((p) => ({ id: p.id, name: p.name })),
+      );
+    } finally {
+      dateNowSpy.mockRestore();
+      await pageA.deletePack("tie_cat").catch(() => {});
+      pageA.dispose();
+      pageB.dispose();
+      if (prevLocalStorageDesc) {
+        Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
+      } else {
+        delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+      }
+      if (prevBroadcast === undefined) {
+        delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      } else {
+        (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = prevBroadcast;
+      }
+      cleanup();
+    }
+  });
 });
