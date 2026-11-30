@@ -308,9 +308,11 @@ describe("架构门禁 - Rust 后端四层边界检查", () => {
             fn load(&self) -> Settings;
         }
       `,
-      "application/mod.rs": `
+      "application/pipelines/valid.rs": `
         use crate::domain::Settings;
         use crate::providers::SettingsStore;
+        // 注释里的 #[cfg(target_os = "macos")] 不应拦截
+        pub const HINT: &str = "cfg!(target_os = \"macos\")";
         pub fn read_paused(store: &dyn SettingsStore) -> bool {
             store.load().paused
         }
@@ -318,6 +320,9 @@ describe("架构门禁 - Rust 后端四层边界检查", () => {
         #[cfg(test)]
         mod tests {
             use crate::adapters::MockStore;
+            #[cfg(target_os = "macos")]
+            #[test]
+            fn mac_only_test() {}
         }
       `,
     });
@@ -326,6 +331,43 @@ describe("架构门禁 - Rust 后端四层边界检查", () => {
     expect(result.ok).toBe(true);
     expect(result.violations).toEqual([]);
     expect(result.scannedFiles).toBe(3);
+  });
+
+  it("拦截 domain/providers/application 嵌套子目录中的 OS 条件编译与 cfg! 判断", () => {
+    const tauriSrcRoot = createFixtureTree({
+      "domain/models/os_leak.rs": `
+        #[cfg(windows)]
+        pub fn win_only() {}
+      `,
+      "providers/input/cap.rs": `
+        #[cfg(all(not(unix), target_os = "macos"))]
+        pub fn mac_only() {}
+      `,
+      "application/pipelines/foo.rs": `
+        #[cfg(target_os = "macos")]
+        pub fn mac_pipeline() {}
+
+        #[cfg(test)]
+        mod tests {
+            #[cfg(target_os = "macos")]
+            fn ok_in_test() {}
+        }
+
+        pub fn runtime_branch() -> bool {
+            cfg!(target_os = "windows")
+        }
+      `,
+    });
+
+    const result = checkBackendArchitecture(tauriSrcRoot);
+    expect(result.ok).toBe(false);
+    const osViolations = result.violations.filter((v) => v.ruleId === "BACKEND_FORBIDDEN_OS_CFG");
+    expect(osViolations.length).toBe(4);
+    expect(osViolations.some((v) => v.file.startsWith("domain/models/os_leak.rs:"))).toBe(true);
+    expect(osViolations.some((v) => v.file.startsWith("providers/input/cap.rs:"))).toBe(true);
+    expect(
+      osViolations.filter((v) => v.file.startsWith("application/pipelines/foo.rs:")).length,
+    ).toBe(2);
   });
 
   it("拦截 domain / application 引用 tauri::AppHandle、std::fs、OS SDK 及 crate::adapters", () => {

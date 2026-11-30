@@ -1050,6 +1050,19 @@ const BACKEND_COMMON_FORBIDDEN_RULES = [
     reason: "Core layers must never depend inward/upward on adapters or entrypoints.",
     remediation: "Depend only on domain/ and providers/ contracts; inject adapters from composition.rs.",
   },
+  {
+    id: "BACKEND_FORBIDDEN_OS_CFG",
+    label: "#[cfg(target_os|windows|macos)] / cfg!(target_os|windows|macos)",
+    matchUsePath: () => false,
+    inlinePatterns: [],
+    globalPatterns: [
+      /#\s*\[\s*cfg\s*\((?:[^()]*|\((?:[^()]*|\([^()]*\))*\))*\)/g,
+      /\bcfg!\s*\((?:[^()]*|\((?:[^()]*|\([^()]*\))*\))*\)/g,
+    ],
+    filterMatch: (text) => /\b(?:target_os|windows|macos)\b/.test(text),
+    reason: "Backend core layers (domain/providers/application) must contain zero OS conditional compilation or runtime OS branching.",
+    remediation: "Move OS-specific #[cfg(target_os)] / #[cfg(windows)] / cfg!(...) branches into adapters/ and composition.rs.",
+  },
 ];
 
 const BACKEND_DOMAIN_FORBIDDEN_RULES = [
@@ -1142,6 +1155,22 @@ function inspectRustFile(source, layer, relPath) {
         if (m) {
           addViolation(rule, lineNum, m[0]);
         }
+      }
+    }
+  }
+
+  // 4. Check multi-line / attribute patterns across production code
+  for (const rule of rules) {
+    if (!rule.globalPatterns) continue;
+    for (const pattern of rule.globalPatterns) {
+      pattern.lastIndex = 0;
+      let m;
+      while ((m = pattern.exec(prodCode)) !== null) {
+        if (rule.filterMatch && !rule.filterMatch(m[0])) {
+          continue;
+        }
+        const lineNum = lineNumberAt(prodCode, m.index);
+        addViolation(rule, lineNum, m[0].replace(/\s+/g, " ").trim());
       }
     }
   }
