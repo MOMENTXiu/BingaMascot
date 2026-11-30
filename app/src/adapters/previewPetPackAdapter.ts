@@ -860,37 +860,44 @@ export class PreviewPetPackAdapter implements PetPackGateway {
       return;
     }
 
-    // 先清理旧版本 upsert 与旧版单键快照以释放配额，再写入小型 tombstone
-    this.removeStorageKeyIfNotNewer(storage, this.upsertStorageKey(incoming.id), incoming.version);
-    this.removeStorageKeyIfNotNewer(storage, this.legacyEntryStorageKey(incoming.id), incoming.version);
-    this.stripIdFromLegacySnapshot(storage, incoming.id, incoming.version);
-
-    const latestBeforeWrite = this.readSingleLocalStorageEntry(storage, incoming.id);
-    if (
-      latestBeforeWrite &&
-      compareMutationVersion(incoming.version, latestBeforeWrite.version) <= 0
-    ) {
-      if (compareMutationVersion(incoming.version, latestBeforeWrite.version) < 0) {
-        this.applyPersistedEntryToShared(latestBeforeWrite);
-      }
-      return;
-    }
-
     const deleteKey = this.deleteStorageKey(incoming.id);
-    let tombstoneWriteErr: unknown = null;
-    try {
-      storage.setItem(deleteKey, JSON.stringify(incoming));
-      this.shared.degraded = false;
-    } catch (err) {
-      tombstoneWriteErr = err;
+    const serialized = JSON.stringify(incoming);
+    const latestDelete = this.readStorageKeyEntry(storage, deleteKey);
+    if (latestDelete && compareMutationVersion(incoming.version, latestDelete.version) <= 0) {
+      if (compareMutationVersion(incoming.version, latestDelete.version) < 0) {
+        this.applyPersistedEntryToShared(latestDelete);
+      }
+      return;
     }
 
-    if (tombstoneWriteErr) {
-      if (this.hasPersistedRecordForId(storage, incoming.id)) {
-        throw new Error(`无法删除角色包 "${incoming.id}"：本地存储已满且删除标记写入失败`);
+    // 正常路径仅写独立的 `:delete:${id}` 键，不碰 `:upsert:${id}`，避免低版本删除误删并发的高版本导入
+    try {
+      storage.setItem(deleteKey, serialized);
+      this.shared.degraded = false;
+    } catch {
+      // 仅当写 tombstone 因配额不足失败时，回收非更新版本的旧记录并重试
+      this.removeStorageKeyIfNotNewer(storage, this.upsertStorageKey(incoming.id), incoming.version);
+      this.removeStorageKeyIfNotNewer(storage, this.legacyEntryStorageKey(incoming.id), incoming.version);
+      this.stripIdFromLegacySnapshot(storage, incoming.id, incoming.version);
+
+      const retryExisting = this.readSingleLocalStorageEntry(storage, incoming.id);
+      if (retryExisting && compareMutationVersion(incoming.version, retryExisting.version) <= 0) {
+        if (compareMutationVersion(incoming.version, retryExisting.version) < 0) {
+          this.applyPersistedEntryToShared(retryExisting);
+        }
+        return;
       }
-      this.shared.degraded = true;
-      return;
+
+      try {
+        storage.setItem(deleteKey, serialized);
+        this.shared.degraded = false;
+      } catch {
+        if (this.hasPersistedRecordForId(storage, incoming.id)) {
+          throw new Error(`无法删除角色包 "${incoming.id}"：本地存储已满且删除标记写入失败`);
+        }
+        this.shared.degraded = true;
+        return;
+      }
     }
 
     try {
