@@ -254,6 +254,14 @@ function walkDirectory(rootDir, currentDir = rootDir, out = []) {
   return out;
 }
 
+const JSON_ASSET_FIELDS = new Set([
+  "assets.rig",
+  "assets.atlas",
+  "assets.animations",
+  "assets.walkingMeta",
+  "assets.palette",
+]);
+
 function isPlainObject(val) {
   return Boolean(val) && typeof val === "object" && !Array.isArray(val);
 }
@@ -334,6 +342,54 @@ function validateAssetJsonStructure(field, relPath, parsed, errors) {
           !isPlainObject(stateVal.tracks)
         ) {
           errors.push(`animations (${relPath}) states["${stateName}"] must be an object with duration and tracks`);
+          continue;
+        }
+        if (stateVal.base !== undefined) {
+          if (!isPlainObject(stateVal.base)) {
+            errors.push(`animations (${relPath}) states["${stateName}"].base must be an object`);
+          } else {
+            for (const [baseKey, baseVal] of Object.entries(stateVal.base)) {
+              if (typeof baseVal !== "number" || !Number.isFinite(baseVal)) {
+                errors.push(`animations (${relPath}) states["${stateName}"].base["${baseKey}"] must be a finite number`);
+              }
+            }
+          }
+        }
+        for (const [trackName, trackKeys] of Object.entries(stateVal.tracks)) {
+          if (!Array.isArray(trackKeys)) {
+            errors.push(`animations (${relPath}) states["${stateName}"].tracks["${trackName}"] must be an array`);
+            continue;
+          }
+          trackKeys.forEach((kf, idx) => {
+            if (
+              !isPlainObject(kf) ||
+              typeof kf.t !== "number" ||
+              !Number.isFinite(kf.t) ||
+              typeof kf.v !== "number" ||
+              !Number.isFinite(kf.v)
+            ) {
+              errors.push(`animations (${relPath}) states["${stateName}"].tracks["${trackName}"][${idx}] must have finite numeric t and v`);
+            }
+          });
+        }
+      }
+    }
+    if (parsed.expressions !== undefined) {
+      if (!isPlainObject(parsed.expressions)) {
+        errors.push(`animations (${relPath}) expressions must be an object`);
+      } else {
+        for (const [expName, expVal] of Object.entries(parsed.expressions)) {
+          if (!isPlainObject(expVal)) {
+            errors.push(`animations (${relPath}) expressions["${expName}"] must be an object`);
+            continue;
+          }
+          for (const [pName, pVal] of Object.entries(expVal)) {
+            const validNum = typeof pVal === "number" && Number.isFinite(pVal);
+            const validObj = isPlainObject(pVal) && typeof pVal.value === "number" && Number.isFinite(pVal.value);
+            if (!validNum && !validObj) {
+              errors.push(`animations (${relPath}) expressions["${expName}"]["${pName}"] must be a finite number or { value }`);
+            }
+          }
         }
       }
     }
@@ -423,7 +479,7 @@ export function validatePetDirectory(dirPath) {
       errors.push(`Missing required asset ${req.field} -> ${req.path}`);
       continue;
     }
-    if (req.path.endsWith(".json")) {
+    if (JSON_ASSET_FIELDS.has(req.field) || req.path.endsWith(".json")) {
       try {
         const parsed = JSON.parse(fs.readFileSync(full, "utf8"));
         validateAssetJsonStructure(req.field, req.path, parsed, errors);
@@ -483,7 +539,8 @@ export function validateReapetBundle(bundle, sourceLabel = "<bundle>") {
       errors.push(`Too many files in bundle including pet.manifest.json (${totalFileCount} > ${MAX_FILES})`);
     }
 
-    let totalBytes = manifestBytes;
+    let totalBytes = 0;
+    let explicitManifestBytes = 0;
     const decoded = new Map();
     const seenLower = new Set(["pet.manifest.json"]);
 
@@ -492,19 +549,14 @@ export function validateReapetBundle(bundle, sourceLabel = "<bundle>") {
         errors.push(`Unsafe bundle file path: ${JSON.stringify(relPath)}`);
         continue;
       }
-      if (relPath === "pet.manifest.json") {
-        // Authoritative manifest comes from bundle.manifest; still validate entry shape & size without double-counting
-        if (!entry || typeof entry !== "object" || (entry.encoding !== "utf8" && entry.encoding !== "base64") || typeof entry.content !== "string") {
-          errors.push("Invalid pet.manifest.json entry in bundle.files");
+      if (relPath !== "pet.manifest.json") {
+        const lower = relPath.toLowerCase();
+        if (seenLower.has(lower)) {
+          errors.push(`Duplicate or case-colliding bundle file path: ${JSON.stringify(relPath)}`);
+          continue;
         }
-        continue;
+        seenLower.add(lower);
       }
-      const lower = relPath.toLowerCase();
-      if (seenLower.has(lower)) {
-        errors.push(`Duplicate or case-colliding bundle file path: ${JSON.stringify(relPath)}`);
-        continue;
-      }
-      seenLower.add(lower);
 
       if (!entry || typeof entry !== "object") {
         errors.push(`Invalid file entry for ${relPath}`);
@@ -541,12 +593,21 @@ export function validateReapetBundle(bundle, sourceLabel = "<bundle>") {
       if (buf.byteLength > MAX_FILE_BYTES) {
         errors.push(`Decoded file ${relPath} exceeds 10 MiB (${buf.byteLength} bytes)`);
       }
-      totalBytes += buf.byteLength;
-      if (totalBytes > MAX_TOTAL_BYTES) {
-        errors.push(`Decoded bundle size including pet.manifest.json exceeds 25 MiB (${totalBytes} bytes)`);
+      if (relPath === "pet.manifest.json") {
+        explicitManifestBytes = buf.byteLength;
+      } else {
+        totalBytes += buf.byteLength;
+        decoded.set(relPath, buf);
+      }
+      if (totalBytes + Math.max(manifestBytes, explicitManifestBytes) > MAX_TOTAL_BYTES) {
+        errors.push(`Decoded bundle size including pet.manifest.json exceeds 25 MiB`);
         break;
       }
-      decoded.set(relPath, buf);
+    }
+
+    totalBytes += Math.max(manifestBytes, explicitManifestBytes);
+    if (totalBytes > MAX_TOTAL_BYTES) {
+      errors.push(`Decoded bundle size including pet.manifest.json exceeds 25 MiB (${totalBytes} bytes)`);
     }
 
     for (const req of requiredAssets) {
@@ -555,7 +616,7 @@ export function validateReapetBundle(bundle, sourceLabel = "<bundle>") {
         errors.push(`Missing required asset ${req.field} -> ${req.path}`);
         continue;
       }
-      if (req.path.endsWith(".json")) {
+      if (JSON_ASSET_FIELDS.has(req.field) || req.path.endsWith(".json")) {
         try {
           const parsed = JSON.parse(buf.toString("utf8"));
           validateAssetJsonStructure(req.field, req.path, parsed, errors);
