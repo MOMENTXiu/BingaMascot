@@ -2536,12 +2536,18 @@ describe("Codex 审查回归测试", () => {
 
       await tabA.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "per_id_a", name: "Pet A" } });
       await tabB.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "per_id_b", name: "Pet B" } });
-      expect(lsBacking.has(`${lsKey}:upsert:per_id_a`)).toBe(true);
-      expect(lsBacking.has(`${lsKey}:upsert:per_id_b`)).toBe(true);
+      expect(
+        Array.from(lsBacking.keys()).some((k) => k.startsWith(`${lsKey}:op:per_id_a:`) && k.endsWith(":upsert")),
+      ).toBe(true);
+      expect(
+        Array.from(lsBacking.keys()).some((k) => k.startsWith(`${lsKey}:op:per_id_b:`) && k.endsWith(":upsert")),
+      ).toBe(true);
 
       // Tab B deletes per_id_a at higher version while Tab A performs an equal/lower concurrent import/delete
       await tabB.deletePack("per_id_a");
-      expect(lsBacking.has(`${lsKey}:delete:per_id_a`)).toBe(true);
+      expect(
+        Array.from(lsBacking.keys()).some((k) => k.startsWith(`${lsKey}:op:per_id_a:`) && k.endsWith(":delete")),
+      ).toBe(true);
       expect((await tabA.listPacks()).map((p) => p.id)).toEqual(["per_id_b"]);
       expect((await tabB.listPacks()).map((p) => p.id)).toEqual(["per_id_b"]);
 
@@ -2619,10 +2625,11 @@ describe("Codex 审查回归测试", () => {
       const lsBacking = new Map<string, string>();
       const lsKey = "round8-no-locks-crdt";
       const targetId = "interleave_cat";
-      const upsertKey = `${lsKey}:upsert:${targetId}`;
+      const isTargetUpsertOpKey = (k: string) =>
+        k.startsWith(`${lsKey}:op:${targetId}:`) && k.endsWith(":upsert");
 
       // 模拟：Tab A 在低时间戳导入期间，Tab B 先完成了高时间戳 delete；
-      // 即便 Tab A 随后向 :upsert: 写入低版本条目，独立 :delete: 键上的高版本墓碑仍保持删除态
+      // 即便 Tab A 随后向不可变 :op: 写入低版本条目，独立 :op:...:delete 键上的高版本墓碑仍保持删除态
       let interceptedFirstUpsert = false;
       let tabBDeletePromise: Promise<void> | null = null;
       vi.resetModules();
@@ -2643,7 +2650,7 @@ describe("Codex 审查回归测试", () => {
           key: (idx: number) => Array.from(lsBacking.keys())[idx] ?? null,
           getItem: (k: string) => lsBacking.get(k) ?? null,
           setItem: (k: string, v: string) => {
-            if (!interceptedFirstUpsert && k === upsertKey) {
+            if (!interceptedFirstUpsert && isTargetUpsertOpKey(k)) {
               interceptedFirstUpsert = true;
               // 在 Tab A 写入低版本 upsert 前，Tab B 以更高时间戳执行删除
               currentNow = 1_700_001_005_000;
@@ -2781,7 +2788,8 @@ describe("Codex 审查回归测试", () => {
 
       const lsKey = "round9-del200-imp300";
       const targetId = "race_del_imp_cat";
-      const deleteKey = `${lsKey}:delete:${targetId}`;
+      const isTargetDeleteOpKey = (k: string) =>
+        k.startsWith(`${lsKey}:op:${targetId}:`) && k.endsWith(":delete");
       const lsBacking = new Map<string, string>();
 
       vi.resetModules();
@@ -2806,7 +2814,7 @@ describe("Codex 审查回归测试", () => {
           key: (idx: number) => Array.from(lsBacking.keys())[idx] ?? null,
           getItem: (k: string) => lsBacking.get(k) ?? null,
           setItem: (k: string, v: string) => {
-            if (!interceptedDeleteWrite && k === deleteKey) {
+            if (!interceptedDeleteWrite && isTargetDeleteOpKey(k)) {
               interceptedDeleteWrite = true;
               // 在 Tab A 写入 v200 delete 前，Tab B 以更高时间戳 v300 完成导入
               currentNow = 1_700_002_000_300;
@@ -2839,6 +2847,263 @@ describe("Codex 审查回归测试", () => {
       ]);
       reloaded.dispose();
     } finally {
+      if (prevNavigatorDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavigatorDesc);
+      } else {
+        delete (globalThis as unknown as { navigator?: unknown }).navigator;
+      }
+      if (prevLocalStorageDesc) {
+        Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
+      } else {
+        delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+      }
+      if (prevBroadcast === undefined) {
+        delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      } else {
+        (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = prevBroadcast;
+      }
+      cleanup();
+    }
+  });
+
+  it("Round 10a 回归: 无 Web Locks/IndexedDB 下暂停在版本检查后的旧 import(v200) 恢复写入时不会覆盖已提交的新 import(v300)", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    const prevBroadcast = (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+    const prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+    let dateSpy: ReturnType<typeof vi.spyOn> | null = null;
+    try {
+      const catBase = await buildBuiltinReapetBundle("black");
+      delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: {} });
+
+      const lsKey = "round10a-paused-imp200-imp300";
+      const targetId = "race_paused_imp_cat";
+      const lsBacking = new Map<string, string>();
+      let readSnapshot: Map<string, string> | null = null;
+
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          get length() {
+            return (readSnapshot ?? lsBacking).size;
+          },
+          key: (idx: number) => Array.from((readSnapshot ?? lsBacking).keys())[idx] ?? null,
+          getItem: (k: string) => (readSnapshot ?? lsBacking).get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            // 当旧版本 v200 进入真实写入（版本检查之后）时切回实时存储，模拟跨标签页暂停恢复
+            readSnapshot = null;
+            lsBacking.set(k, v);
+          },
+          removeItem: (k: string) => {
+            readSnapshot = null;
+            lsBacking.delete(k);
+          },
+        },
+      });
+
+      let currentNow = 1_700_003_000_100;
+      dateSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+
+      vi.resetModules();
+      const { PreviewPetPackAdapter: SeedMod } = await import("../src/adapters/previewPetPackAdapter");
+      const seedAdapter = new SeedMod("/assets/pets", lsKey);
+      await seedAdapter.importPack({
+        ...catBase,
+        manifest: { ...catBase.manifest, id: targetId, name: "Seed v100" },
+      });
+      seedAdapter.dispose();
+
+      // 捕获 v100 快照供 Tab A 在版本检查阶段读取
+      const v100Snapshot = new Map(lsBacking);
+
+      vi.resetModules();
+      const { PreviewPetPackAdapter: ModA } = await import("../src/adapters/previewPetPackAdapter");
+      vi.resetModules();
+      const { PreviewPetPackAdapter: ModB } = await import("../src/adapters/previewPetPackAdapter");
+
+      const adapterA = new ModA("/assets/pets", lsKey);
+      const adapterB = new ModB("/assets/pets", lsKey);
+      await adapterA.listPacks();
+
+      // Tab B 先以更高时间戳 v300 提交导入并压缩清理 v100
+      currentNow = 1_700_003_000_300;
+      await adapterB.importPack({
+        ...catBase,
+        manifest: { ...catBase.manifest, id: targetId, name: "Winner v300" },
+      });
+
+      // Tab A 带着过期 v100 版本检查视图以 v200 恢复写入并执行压缩
+      readSnapshot = v100Snapshot;
+      currentNow = 1_700_003_000_200;
+      await adapterA.importPack({
+        ...catBase,
+        manifest: { ...catBase.manifest, id: targetId, name: "Stale v200" },
+      });
+      readSnapshot = null;
+
+      adapterA.dispose();
+      adapterB.dispose();
+
+      // 独立重新加载模块：必须保留 Winner v300
+      vi.resetModules();
+      const { PreviewPetPackAdapter: FreshMod } = await import("../src/adapters/previewPetPackAdapter");
+      const reloaded = new FreshMod("/assets/pets", lsKey);
+      expect((await reloaded.listPacks()).map((p) => ({ id: p.id, name: p.name }))).toEqual([
+        { id: targetId, name: "Winner v300" },
+      ]);
+      expect((await reloaded.readPack(targetId)).manifest.name).toBe("Winner v300");
+      reloaded.dispose();
+    } finally {
+      dateSpy?.mockRestore();
+      if (prevNavigatorDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavigatorDesc);
+      } else {
+        delete (globalThis as unknown as { navigator?: unknown }).navigator;
+      }
+      if (prevLocalStorageDesc) {
+        Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
+      } else {
+        delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+      }
+      if (prevBroadcast === undefined) {
+        delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      } else {
+        (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = prevBroadcast;
+      }
+      cleanup();
+    }
+  });
+
+  it("Round 10b 回归: 无 Web Locks/IndexedDB 且满配额下暂停的旧 delete(v200) 配额恢复不会删除并发新 import(v300)", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    const prevBroadcast = (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+    const prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+    let dateSpy: ReturnType<typeof vi.spyOn> | null = null;
+    try {
+      const catBase = await buildBuiltinReapetBundle("black");
+      delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: {} });
+
+      const lsKey = "round10b-quota-del200-imp300";
+      const targetId = "race_quota_del_imp_cat";
+      const lsBacking = new Map<string, string>();
+      let readSnapshot: Map<string, string> | null = null;
+      let quotaLimit = Number.POSITIVE_INFINITY;
+      let forceNextSetQuotaOnce = false;
+      const totalChars = () =>
+        Array.from(lsBacking.entries()).reduce((acc, [k, v]) => acc + k.length + v.length, 0);
+
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          get length() {
+            return (readSnapshot ?? lsBacking).size;
+          },
+          key: (idx: number) => Array.from((readSnapshot ?? lsBacking).keys())[idx] ?? null,
+          getItem: (k: string) => (readSnapshot ?? lsBacking).get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            readSnapshot = null;
+            if (forceNextSetQuotaOnce) {
+              forceNextSetQuotaOnce = false;
+              throw new Error("QuotaExceededError: localStorage full");
+            }
+            const prevLen = lsBacking.has(k) ? k.length + lsBacking.get(k)!.length : 0;
+            const nextTotal = totalChars() - prevLen + k.length + v.length;
+            if (nextTotal > quotaLimit) {
+              throw new Error("QuotaExceededError: localStorage full");
+            }
+            lsBacking.set(k, v);
+          },
+          removeItem: (k: string) => {
+            readSnapshot = null;
+            lsBacking.delete(k);
+          },
+        },
+      });
+
+      let currentNow = 1_700_004_000_100;
+      dateSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+
+      vi.resetModules();
+      const { PreviewPetPackAdapter: SeedMod } = await import("../src/adapters/previewPetPackAdapter");
+      const seedAdapter = new SeedMod("/assets/pets", lsKey);
+      await seedAdapter.importPack({
+        ...catBase,
+        manifest: { ...catBase.manifest, id: targetId, name: "Seed v100" },
+      });
+      seedAdapter.dispose();
+
+      // 设置满配额阈值：恰好容纳单个包记录，无法在不清理旧记录时追加写入（delete tombstone 也约 180+ 字符，+100 仍会触发配额异常）
+      quotaLimit = totalChars() + 100;
+      const v100Snapshot = new Map(lsBacking);
+
+      vi.resetModules();
+      const { PreviewPetPackAdapter: ModA } = await import("../src/adapters/previewPetPackAdapter");
+      vi.resetModules();
+      const { PreviewPetPackAdapter: ModB } = await import("../src/adapters/previewPetPackAdapter");
+      vi.resetModules();
+      const { PreviewPetPackAdapter: ModC } = await import("../src/adapters/previewPetPackAdapter");
+
+      // Tab A 与 Tab C 都在 v300 提交前完成水合（只观察到 v100，未观察到 v300 逻辑时钟）
+      const adapterA = new ModA("/assets/pets", lsKey);
+      const adapterB = new ModB("/assets/pets", lsKey);
+      const adapterC = new ModC("/assets/pets", lsKey);
+      await adapterA.listPacks();
+      await adapterC.listPacks();
+
+      // Tab B 以 v300 导入（在满配额下通过安全压缩 v100 后提交 v300）
+      currentNow = 1_700_004_000_300;
+      await adapterB.importPack({
+        ...catBase,
+        manifest: { ...catBase.manifest, id: targetId, name: "Winner Quota v300" },
+      });
+      expect(
+        Array.from(lsBacking.keys()).some(
+          (k) => k.startsWith(`${lsKey}:op:${targetId}:`) && k.endsWith(":upsert"),
+        ),
+      ).toBe(true);
+
+      // Tab A 的 v200 delete 在版本检查阶段只看到 v100，随后命中满配额进入 compactLocalStorageForId 恢复分支
+      readSnapshot = v100Snapshot;
+      forceNextSetQuotaOnce = true;
+      currentNow = 1_700_004_000_200;
+      await expect(adapterA.deletePack(targetId)).resolves.toBeUndefined();
+      readSnapshot = null;
+
+      // 同时验证：即便配额刚好允许 tombstone 写入（v300 + v250 tombstone 共存），v300 依然胜出
+      quotaLimit = totalChars() + 1024;
+      const v300SnapshotForC = new Map(lsBacking);
+      readSnapshot = new Map(v100Snapshot);
+      forceNextSetQuotaOnce = true;
+      currentNow = 1_700_004_000_250;
+      await expect(adapterC.deletePack(targetId)).resolves.toBeUndefined();
+      readSnapshot = null;
+      // 确认 v300 :op: 键仍然存在
+      expect(
+        Array.from(lsBacking.keys()).some(
+          (k) => k.startsWith(`${lsKey}:op:${targetId}:`) && k.endsWith(":upsert") && v300SnapshotForC.has(k),
+        ),
+      ).toBe(true);
+
+      adapterA.dispose();
+      adapterB.dispose();
+      adapterC.dispose();
+
+      // 独立重新加载模块：必须保留 Winner Quota v300
+      vi.resetModules();
+      const { PreviewPetPackAdapter: FreshMod } = await import("../src/adapters/previewPetPackAdapter");
+      const reloaded = new FreshMod("/assets/pets", lsKey);
+      expect((await reloaded.listPacks()).map((p) => ({ id: p.id, name: p.name }))).toEqual([
+        { id: targetId, name: "Winner Quota v300" },
+      ]);
+      expect((await reloaded.readPack(targetId)).manifest.name).toBe("Winner Quota v300");
+      reloaded.dispose();
+    } finally {
+      dateSpy?.mockRestore();
       if (prevNavigatorDesc) {
         Object.defineProperty(globalThis, "navigator", prevNavigatorDesc);
       } else {
