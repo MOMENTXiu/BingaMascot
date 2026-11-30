@@ -2477,4 +2477,99 @@ describe("Codex 审查回归测试", () => {
       cleanup();
     }
   });
+
+  it("Round 7 回归: 按 ID 独立 localStorage 键 + 锁与墓碑防回退在并发删改重载后保持一致，且精确校验 0.000001 小数 10,485,764B 边界", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    const prevBroadcast = (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+    const prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(1_700_000_555_000);
+
+    try {
+      const catBase = await buildBuiltinReapetBundle("black");
+
+      // 1. Fractional groundAnchor.x = 0.000001 at 10,485,764 bytes vs 10,485,760 bytes
+      const fracManifestBase = {
+        ...catBase.manifest,
+        id: "frac_anchor_cat",
+        subtitle: "",
+        stageAlignment: {
+          ...catBase.manifest.stageAlignment,
+          groundAnchor: { x: 0.000001, y: 330 },
+        },
+      };
+      const baseBytes = new TextEncoder().encode(JSON.stringify(fracManifestBase)).byteLength;
+      const exactCapManifest = {
+        ...fracManifestBase,
+        subtitle: "a".repeat(MAX_BUNDLE_FILE_BYTES - baseBytes),
+      };
+      const overBy4Manifest = {
+        ...fracManifestBase,
+        subtitle: "a".repeat(MAX_BUNDLE_FILE_BYTES + 4 - baseBytes),
+      };
+      expect(new TextEncoder().encode(JSON.stringify(exactCapManifest)).byteLength).toBe(MAX_BUNDLE_FILE_BYTES);
+      expect(new TextEncoder().encode(JSON.stringify(overBy4Manifest)).byteLength).toBe(MAX_BUNDLE_FILE_BYTES + 4);
+      expect(validateReapetBundle({ ...catBase, manifest: exactCapManifest }).ok).toBe(true);
+      expect(validateReapetBundle({ ...catBase, manifest: overBy4Manifest }).ok).toBe(false);
+
+      // 2. Per-ID localStorage persistence + interleaved delete tombstone vs lower-version import survives reload
+      const lsBacking = new Map<string, string>();
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          get length() {
+            return lsBacking.size;
+          },
+          key: (idx: number) => Array.from(lsBacking.keys())[idx] ?? null,
+          getItem: (k: string) => lsBacking.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            lsBacking.set(k, v);
+          },
+          removeItem: (k: string) => {
+            lsBacking.delete(k);
+          },
+        },
+      });
+
+      const lsKey = "round7-per-id-ls";
+      const tabA = new PreviewPetPackAdapter("/assets/pets", lsKey);
+      const tabB = new PreviewPetPackAdapter("/assets/pets", lsKey);
+
+      await tabA.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "per_id_a", name: "Pet A" } });
+      await tabB.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "per_id_b", name: "Pet B" } });
+      expect(lsBacking.has(`${lsKey}:entry:per_id_a`)).toBe(true);
+      expect(lsBacking.has(`${lsKey}:entry:per_id_b`)).toBe(true);
+
+      // Tab B deletes per_id_a at higher version while Tab A performs an equal/lower concurrent import/delete
+      await tabB.deletePack("per_id_a");
+      expect((await tabA.listPacks()).map((p) => p.id)).toEqual(["per_id_b"]);
+      expect((await tabB.listPacks()).map((p) => p.id)).toEqual(["per_id_b"]);
+
+      // Equal-timestamp delete vs import on same ID (no BroadcastChannel, relying purely on per-ID localStorage)
+      await Promise.all([
+        tabA.deletePack("per_id_b"),
+        tabB.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "per_id_b", name: "Lower Reimport" } }),
+      ]);
+      const expectedAfterInterleave = (await tabA.listPacks()).map((p) => ({ id: p.id, name: p.name }));
+      tabA.dispose();
+      tabB.dispose();
+
+      // Reload fresh adapter from localStorage
+      const reloaded = new PreviewPetPackAdapter("/assets/pets", lsKey);
+      expect((await reloaded.listPacks()).map((p) => ({ id: p.id, name: p.name }))).toEqual(expectedAfterInterleave);
+      reloaded.dispose();
+    } finally {
+      dateNowSpy.mockRestore();
+      if (prevLocalStorageDesc) {
+        Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
+      } else {
+        delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+      }
+      if (prevBroadcast === undefined) {
+        delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      } else {
+        (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = prevBroadcast;
+      }
+      cleanup();
+    }
+  });
 });
