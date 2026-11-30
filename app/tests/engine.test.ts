@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { PoseEngine, springStep } from "../src/animation/engine";
 import { defaultPose } from "../src/animation/pose";
 import { DEFAULT_SETTINGS } from "../src/settings/defaults";
-import { MOUSE_BOUNDS } from "../src/scene/layout";
+import { keyCapCenterProjection, MOUSE_BOUNDS } from "../src/scene/layout";
 
 function mkEngine(over: Partial<typeof DEFAULT_SETTINGS> = {}): PoseEngine {
   const s = { ...DEFAULT_SETTINGS, ...over };
@@ -105,6 +105,24 @@ describe("姿态演化", () => {
     expect(p.keyboardReady).toBeGreaterThan(0.3);
   });
 
+  it("移动指针时短按键也会带动对应的爪", () => {
+    const e = mkEngine();
+    const now = Date.now();
+    const left = keyCapCenterProjection("Enter")!;
+    const right = keyCapCenterProjection("KeyA")!;
+    expect(left.side).toBe("left");
+    expect(right.side).toBe("right");
+    e.receive(frame({ seq: 1, cursor: { x: 300, y: 300 } }), now);
+    e.receive(frame({
+      seq: 2, cursor: { x: 320, y: 320 },
+      pulses: [{ id: 1, code: "Enter", atMs: now }, { id: 2, code: "KeyA", atMs: now }],
+    }), now);
+    for (let i = 1; i <= 6; i++) e.update(0.016, now + i * 16);
+    expect(e.pose.left.x).toBeCloseTo(left.x, -1);
+    expect(e.pose.right.x).toBeCloseTo(right.x, -1);
+    expect(e.pose.mouseReach).toBe(0);
+  });
+
   it("25s 无动作入睡", () => {
     const e = mkEngine();
     e.receive(frame({ seq: 1 }));
@@ -149,6 +167,14 @@ describe("姿态演化", () => {
 });
 
 describe("鼠标跟随", () => {
+  it("保留最近识别出的外设并允许切回鼠标", () => {
+    const e = mkEngine();
+    e.receive(frame({ seq: 1, pointingDevice: "trackpad" }));
+    e.receive(frame({ seq: 2, keys: new Set(["KeyA"]) }));
+    expect(e.pose.pointingDevice).toBe("trackpad");
+    e.receive(frame({ seq: 3, pointingDevice: "mouse" }));
+    expect(e.pose.pointingDevice).toBe("mouse");
+  });
   it("光标增量按 16% 跟随且钳制在 K 盒", () => {
     const e = mkEngine();
     e.receive(frame({ seq: 1, cursor: { x: 400, y: 400 } }));
@@ -159,6 +185,34 @@ describe("鼠标跟随", () => {
     expect(p.mouse.x).toBeLessThanOrEqual(MOUSE_BOUNDS.right + 1);
     expect(p.mouse.y).toBeGreaterThanOrEqual(MOUSE_BOUNDS.top - 1);
     expect(p.mouse.y).toBeLessThanOrEqual(MOUSE_BOUNDS.bottom + 1);
+  });
+  it("触控板忽略微小抖动并按角色面向 180° 视角平滑跟随滑动", () => {
+    const e = mkEngine();
+    const t0 = Date.now();
+    e.receive(frame({ seq: 1, pointingDevice: "trackpad", cursor: { x: 400, y: 400 } }), t0);
+    const baseTarget = { ...e.pose.mouse };
+    // 微小抖动 (<2.2px) 不应产生跟随移动
+    e.receive(frame({ seq: 2, pointingDevice: "trackpad", cursor: { x: 401.2, y: 400.8 } }), t0 + 16);
+    e.update(0.016, t0 + 16);
+    expect(e.pose.mouse).toEqual(baseTarget);
+
+    // 用户手指从左上往右下滑动 (+dx, +dy) → 面向用户的角色视角内手掌往屏幕左上 (x,y 减小) 平滑移动
+    e.receive(frame({ seq: 3, pointingDevice: "trackpad", cursor: { x: 460, y: 430 } }), t0 + 32);
+    e.update(0.016, t0 + 32);
+    expect(e.pose.mouse.x).toBeLessThan(baseTarget.x);
+    expect(e.pose.mouse.y).toBeLessThan(baseTarget.y);
+  });
+  it("高频同向滚轮脉冲按冷却期节流气泡数量", () => {
+    const e = mkEngine();
+    const t0 = Date.now();
+    for (let i = 0; i < 6; i++) {
+      e.receive(frame({
+        seq: i + 1,
+        pointingDevice: "trackpad",
+        pulses: [{ id: i + 1, code: "WheelDown", atMs: t0 + i * 20 }],
+      }), t0 + i * 20);
+    }
+    expect(e.pose.bubbles.length).toBe(1);
   });
 });
 
