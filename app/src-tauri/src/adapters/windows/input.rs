@@ -1,19 +1,11 @@
-//! 全局键鼠输入同步服务 —— 仅在用户明确开启 `inputSyncEnabled` 后运行。
-//! 行为对齐 KEYBOARD_MOUSE_ANALYSIS.md:
-//! - WH_KEYBOARD_LL(0x0D)/WH_MOUSE_LL(0x0E),INJECTED 事件过滤
-//! - 键盘:Set-1 扫描码(+扩展前缀)→ KeyboardEvent.code
-//! - 鼠标:按键/滚轮事件;光标位置由帧循环轮询 GetCursorPos
-//! - systemPrivacy:前台焦点控件为 ES_PASSWORD 的 "Edit" → 键盘事件全部丢弃
-//! - 隐私边界:paused/privacyMode 时帧内键位/脉冲清空;停止即卸载钩子;全部状态仅内存
+//! Windows 全局键鼠输入同步适配器 —— 仅在用户明确开启 `inputSyncEnabled` 后运行。
 
 #![cfg(windows)]
 
-pub use crate::input_frame::{CursorPos, InputFrame, Permissions, PulseEvent};
-use crate::input_frame::now_ms;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager};
 use windows::core::PCWSTR;
@@ -31,11 +23,61 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
+use crate::domain::error::AppError;
+use crate::domain::input::{
+    now_ms, CapabilityState, CursorPos, InputCapability, InputFrame, PanelStatus, Permissions,
+    PulseEvent, NO_CURSOR,
+};
+use crate::domain::settings::Settings;
+use crate::providers::InputPermissionGateway;
+
 const ES_PASSWORD: isize = 0x20;
 const CURSOR_TICK_MS: u64 = 33;
 const TYPING_ACTIVE_MS: u64 = 400;
 
-// ---------------- 共享内存状态 ----------------
+pub(crate) type HealthStatusCallback = Arc<dyn Fn(&Settings, bool, &PanelStatus) + Send + Sync>;
+
+#[derive(Default)]
+pub(crate) struct WindowsInputAdapter;
+
+impl WindowsInputAdapter {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl InputPermissionGateway for WindowsInputAdapter {
+    fn capability_state(&self, cap: InputCapability) -> CapabilityState {
+        match cap {
+            InputCapability::KeyboardActivity
+            | InputCapability::PointerActivity
+            | InputCapability::ScrollActivity
+            | InputCapability::DeviceDiscovery
+            | InputCapability::SecureInputDetection => CapabilityState::Available,
+            InputCapability::TrackpadGesture
+            | InputCapability::InputMonitoringPermission
+            | InputCapability::AccessibilityPermission => CapabilityState::Unsupported,
+        }
+    }
+
+    fn snapshot_frame(&self) -> InputFrame {
+        snapshot_frame()
+    }
+
+    fn request_input_monitoring(&self) {}
+
+    fn open_privacy_settings(&self) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+pub(crate) fn start_emitter(
+    app: &AppHandle,
+    _settings: Arc<Mutex<Settings>>,
+    _on_status_change: HealthStatusCallback,
+) {
+    InputService::start_emitter(app);
+}
 
 #[derive(Default)]
 struct InputShared {
@@ -46,18 +88,6 @@ struct InputShared {
     system_privacy: bool,
 }
 
-pub fn empty_frame_json() -> serde_json::Value {
-    serde_json::json!({
-        "seq": 0, "keys": [], "buttons": [], "cursor": {"x": -10000, "y": -10000},
-        "pulses": [], "privacy": false, "systemPrivacy": false, "typingActive": false,
-        "paused": false,
-        "permissions": {"inputMonitoring": false, "accessibility": false,
-            "supported": true, "listenerRunning": false, "message": ""}
-    })
-}
-
-// ---------------- 全局钩子句柄与线程 ----------------
-
 static KB_HOOK: AtomicIsize = AtomicIsize::new(0);
 static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static HOOK_THREAD_ID: AtomicU64 = AtomicU64::new(0);
@@ -65,7 +95,6 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static SHARED: Mutex<InputShared> = Mutex::new(InputShared::new());
 static PULSE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-// 设置快照(emitter 线程读取,主线程更新)
 static PRIVACY_MODE: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
@@ -88,13 +117,10 @@ impl InputShared {
     }
 }
 
-// ---------------- 扫描码 → KeyboardEvent.code ----------------
-
-pub fn scan_to_code(scan: u32, extended: bool) -> Option<String> {
+pub(crate) fn scan_to_code(scan: u32, extended: bool) -> Option<String> {
     if scan == 0 {
         return None;
     }
-    // 扩展前缀键(E0)
     if extended {
         return match scan {
             0x1C => Some("NumpadEnter".into()),
@@ -188,13 +214,10 @@ pub fn scan_to_code(scan: u32, extended: bool) -> Option<String> {
     Some(code.into())
 }
 
-// ---------------- systemPrivacy 检测 ----------------
-
-/// 前台焦点控件是否为 ES_PASSWORD 的 Win32 Edit(密码框)
 unsafe fn check_system_privacy() -> bool {
     let fg = GetForegroundWindow();
     if fg.is_invalid() {
-        return true; // 无前台 → 保守视为受保护
+        return true;
     }
     let mut gti = GUITHREADINFO {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
@@ -218,24 +241,20 @@ unsafe fn check_system_privacy() -> bool {
     (style & ES_PASSWORD) != 0
 }
 
-// ---------------- 钩子回调 ----------------
-
 unsafe extern "system" fn keyboard_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if ncode >= 0 {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
         if !injected {
-            // 密码框激活时丢弃全部键盘事件(仍放行系统)
             let privacy = SHARED.lock().map(|g| g.system_privacy).unwrap_or(false);
             if !privacy {
                 let vk = kb.vkCode;
                 let scan = kb.scanCode;
-                let extended = (kb.flags.0 & 0x1) != 0; // LLKHF_EXTENDED
+                let extended = (kb.flags.0 & 0x1) != 0;
                 let msg = wparam.0 as u32;
                 let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
                 if is_down || is_up {
-                    // Pause 键走 VK 特判(Pause 的扫描序列特殊)
                     let code = if vk == 0x13 {
                         Some("Pause".to_string())
                     } else {
@@ -251,7 +270,7 @@ unsafe extern "system" fn keyboard_proc(ncode: i32, wparam: WPARAM, lparam: LPAR
                                         at_ms: now_ms(),
                                     });
                                 }
-                                g.keys.insert(code.clone());
+                                g.keys.insert(code);
                                 g.last_keydown_ms = now_ms();
                             } else {
                                 g.keys.remove(&code);
@@ -293,7 +312,6 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
                     )
                 }
                 0x20A => {
-                    // WM_MOUSEWHEEL:高字为增量
                     let delta = (ms.mouseData >> 16) as u16 as i16;
                     if delta != 0 {
                         let code = if delta > 0 { "WheelUp" } else { "WheelDown" };
@@ -330,10 +348,7 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
     CallNextHookEx(None, ncode, wparam, lparam)
 }
 
-// ---------------- 服务生命周期 ----------------
-
 unsafe fn hook_thread_main(ready: mpsc::Sender<()>) {
-    // 记录本线程 id:停机时向其投递 WM_QUIT 以结束消息泵
     HOOK_THREAD_ID.store(
         windows::Win32::System::Threading::GetCurrentThreadId() as u64,
         Ordering::Release,
@@ -351,7 +366,6 @@ unsafe fn hook_thread_main(ready: mpsc::Sender<()>) {
     MOUSE_HOOK.store(mo.unwrap().0 as isize, Ordering::Release);
     RUNNING.store(true, Ordering::Release);
     let _ = ready.send(());
-    // LL 钩子要求安装线程持续泵消息;WM_QUIT → GetMessageW 返回 Err → 退出
     let mut msg = MSG::default();
     loop {
         let pumped = GetMessageW(&mut msg, None, 0, 0).as_bool();
@@ -361,12 +375,9 @@ unsafe fn hook_thread_main(ready: mpsc::Sender<()>) {
     }
 }
 
-pub struct InputService {
-    pub enabled: bool,
-}
+pub(crate) struct InputService;
 
 impl InputService {
-    /// 开启全局同步:安装钩子(发射线程由 start_emitter 常驻)
     pub fn start(_app: &AppHandle) -> Result<(), String> {
         if RUNNING.load(Ordering::Acquire) {
             return Ok(());
@@ -376,7 +387,6 @@ impl InputService {
             .name("input-hooks".into())
             .spawn(move || unsafe { hook_thread_main(tx) })
             .map_err(|e| e.to_string())?;
-        // 等待安装完成(最多 3s)
         for _ in 0..300 {
             if rx.try_recv().is_ok() {
                 break;
@@ -386,15 +396,10 @@ impl InputService {
         if !RUNNING.load(Ordering::Acquire) {
             return Err("全局输入钩子安装失败".into());
         }
-        // 记录钩子线程 id(用于停机投递 WM_QUIT)
-        // PostThreadMessageW 需要线程 id;用专用线程封装
-        // emitter 线程为常驻(见 start_emitter):此处仅置 RUNNING,发射线程自动切到全量模式
         log::info!("全局输入同步已开启");
         Ok(())
     }
 
-    /// 常驻帧发射线程(应用启动即开):光标轮询不依赖授权;
-    /// 授权开启时由 RUNNING 门控补发键鼠态与脉冲(仍全部内存态、零上传)。
     pub fn start_emitter(app: &AppHandle) {
         if EMITTER_THREAD.lock().unwrap().is_some() {
             return;
@@ -408,7 +413,6 @@ impl InputService {
         EMITTER_THREAD.lock().unwrap().replace(emitter);
     }
 
-    /// 停止:卸载钩子、结束发射线程、清空全部内存态
     pub fn stop(app: &AppHandle) {
         if !RUNNING.swap(false, Ordering::AcqRel) {
             return;
@@ -430,13 +434,12 @@ impl InputService {
         if let Ok(mut g) = SHARED.lock() {
             g.clear();
         }
-        // 发射线程常驻,不 join —— 停止授权后自动切换为仅光标模式
-        // 发送最后一帧(全空)让前端复位
         let frame = InputFrame {
             seq: FRAME_SEQ.fetch_add(1, Ordering::Relaxed),
             keys: vec![],
             buttons: vec![],
-            cursor: CursorPos { x: -10000.0, y: -10000.0 },
+            cursor: NO_CURSOR,
+            pointing_device: None,
             pulses: vec![],
             privacy: PRIVACY_MODE.load(Ordering::Relaxed),
             system_privacy: false,
@@ -472,12 +475,10 @@ fn emitter_loop(app: AppHandle) {
     let mut privacy_check_counter: u32 = 0;
     let mut last_privacy = false;
     loop {
-        // 常驻:授权与否只影响帧内容(键鼠态),光标轮询始终运行
         std::thread::sleep(std::time::Duration::from_millis(CURSOR_TICK_MS));
         let paused = PAUSED.load(Ordering::Relaxed);
         let privacy = PRIVACY_MODE.load(Ordering::Relaxed);
 
-        // 光标轮询(失败保持哨兵);换算为窗口内逻辑坐标(与逆向一致)
         let mut pt = POINT {
             x: i32::MAX,
             y: i32::MAX,
@@ -499,7 +500,6 @@ fn emitter_loop(app: AppHandle) {
                 }
             }
         }
-        // systemPrivacy:每 15 帧(~500ms)检一次;状态翻转强制发帧
         privacy_check_counter = privacy_check_counter.wrapping_add(1);
         let sys_privacy = if privacy_check_counter % 15 == 0 || !last_privacy {
             unsafe { check_system_privacy() }
@@ -515,7 +515,6 @@ fn emitter_loop(app: AppHandle) {
                 Err(_) => continue,
             };
             if running && g.system_privacy != sys_privacy {
-                // 密码框状态翻转:立即清空键盘态
                 g.keys.clear();
                 g.pulses.clear();
             }
@@ -528,9 +527,12 @@ fn emitter_loop(app: AppHandle) {
                 && g.last_keydown_ms > 0
                 && now.saturating_sub(g.last_keydown_ms) < TYPING_ACTIVE_MS;
 
-            let pulses = if running { std::mem::take(&mut g.pulses) } else { vec![] };
+            let pulses = if running {
+                std::mem::take(&mut g.pulses)
+            } else {
+                vec![]
+            };
 
-            // 变更签名:无变化且无脉冲时不发帧(运行标志参与签名,授权切换即时发帧)
             let sig = format!(
                 "{}|{}|{}|{}|{}|{}|{}|{}",
                 running as u8,
@@ -566,7 +568,11 @@ fn emitter_loop(app: AppHandle) {
                 seq: FRAME_SEQ.fetch_add(1, Ordering::Relaxed),
                 keys,
                 buttons,
-                cursor: CursorPos { x: rel.x as f64, y: rel.y as f64 },
+                cursor: CursorPos {
+                    x: rel.x as f64,
+                    y: rel.y as f64,
+                },
+                pointing_device: None,
                 pulses,
                 privacy,
                 system_privacy: sys_privacy,
@@ -575,8 +581,10 @@ fn emitter_loop(app: AppHandle) {
                 permissions: current_permissions(running),
             };
             last_privacy = sys_privacy;
-            // panel-status:设置窗口状态徽章(仅状态签名变化时发)
-            let status_sig = format!("{}|{}|{}|{}|{}", running as u8, privacy, paused, sys_privacy, typing_active);
+            let status_sig = format!(
+                "{}|{}|{}|{}|{}",
+                running as u8, privacy, paused, sys_privacy, typing_active
+            );
             if status_sig != last_status_sig {
                 last_status_sig = status_sig;
                 let _ = app.emit_to(
@@ -595,8 +603,7 @@ fn emitter_loop(app: AppHandle) {
     }
 }
 
-/// 设置变更入口(由 settings 应用层调用)
-pub fn apply_enabled(app: &AppHandle, enabled: bool) {
+pub(crate) fn apply_enabled(app: &AppHandle, enabled: bool) {
     if enabled {
         if let Err(e) = InputService::start(app) {
             log::error!("开启输入同步失败: {e}");
@@ -606,41 +613,57 @@ pub fn apply_enabled(app: &AppHandle, enabled: bool) {
     }
 }
 
-pub fn apply_flags(privacy: bool, paused: bool) {
+pub(crate) fn apply_flags(privacy: bool, paused: bool) {
     PRIVACY_MODE.store(privacy, Ordering::Relaxed);
     PAUSED.store(paused, Ordering::Relaxed);
 }
 
-pub fn is_running() -> bool {
-    RUNNING.load(Ordering::Acquire)
-}
-
-/// 当前帧快照(get_state 用)
-pub fn snapshot_frame() -> serde_json::Value {
+pub(crate) fn snapshot_frame() -> InputFrame {
     if !RUNNING.load(Ordering::Acquire) {
-        return empty_frame_json();
+        return InputFrame {
+            seq: 0,
+            keys: vec![],
+            buttons: vec![],
+            cursor: NO_CURSOR,
+            pointing_device: None,
+            pulses: vec![],
+            privacy: false,
+            system_privacy: false,
+            typing_active: false,
+            paused: false,
+            permissions: current_permissions(false),
+        };
     }
-    let g = SHARED.lock();
-    let g = match g {
-        Ok(g) => g,
-        Err(_) => return empty_frame_json(),
+    let Ok(g) = SHARED.lock() else {
+        return InputFrame {
+            seq: 0,
+            keys: vec![],
+            buttons: vec![],
+            cursor: NO_CURSOR,
+            pointing_device: None,
+            pulses: vec![],
+            privacy: false,
+            system_privacy: false,
+            typing_active: false,
+            paused: false,
+            permissions: current_permissions(false),
+        };
     };
-    serde_json::json!({
-        "seq": 0,
-        "keys": g.keys.iter().cloned().collect::<Vec<_>>(),
-        "buttons": g.buttons.iter().cloned().collect::<Vec<_>>(),
-        "cursor": {"x": -10000, "y": -10000},
-        "pulses": [],
-        "privacy": PRIVACY_MODE.load(Ordering::Relaxed),
-        "systemPrivacy": g.system_privacy,
-        "typingActive": false,
-        "paused": PAUSED.load(Ordering::Relaxed),
-        "permissions": {"inputMonitoring": true, "accessibility": true,
-            "supported": true, "listenerRunning": true, "message": ""}
-    })
+    InputFrame {
+        seq: 0,
+        keys: g.keys.iter().cloned().collect(),
+        buttons: g.buttons.iter().cloned().collect(),
+        cursor: NO_CURSOR,
+        pointing_device: None,
+        pulses: vec![],
+        privacy: PRIVACY_MODE.load(Ordering::Relaxed),
+        system_privacy: g.system_privacy,
+        typing_active: false,
+        paused: PAUSED.load(Ordering::Relaxed),
+        permissions: current_permissions(true),
+    }
 }
 
-/// MapVirtualKeyW 兜底:未命中扫描码表的键忽略(保持原版行为)
 #[allow(dead_code)]
 fn vk_to_scan(vk: u32) -> u32 {
     unsafe {
