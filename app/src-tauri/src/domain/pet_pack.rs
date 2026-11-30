@@ -1574,6 +1574,39 @@ mod tests {
         let val_over: serde_json::Value = serde_json::from_slice(&raw_over).unwrap();
         assert_eq!(to_js_json_bytes(&val_over).unwrap().len(), 10_485_764);
         assert!(validate_reapet_bundle(&over_4_bytes).is_err());
+
+        // float_roundtrip: 0.9999999999999999 经 serde_json::from_str 反序列化不得四舍五入为 1.0，且 10,485,764B 固件必须拒绝
+        let base_ulp = sample_mesh_bundle("custom-ulp-quota");
+        let mut base_ulp_json = serde_json::to_value(&base_ulp).unwrap();
+        base_ulp_json["manifest"]["stageAlignment"]["groundAnchor"]["x"] =
+            serde_json::from_str("0.9999999999999999").unwrap();
+        base_ulp_json["manifest"]["extraPad"] = serde_json::json!("");
+        let parsed_empty: ReapetBundleV1 = serde_json::from_value(base_ulp_json.clone()).unwrap();
+        let raw_ulp_empty = serde_json::to_vec(&parsed_empty.manifest).unwrap();
+        let val_ulp_empty: serde_json::Value = serde_json::from_slice(&raw_ulp_empty).unwrap();
+        let js_ulp_empty = to_js_json_bytes(&val_ulp_empty).unwrap();
+        let js_ulp_str = std::str::from_utf8(&js_ulp_empty).unwrap();
+        assert!(js_ulp_str.contains(r#""x":0.9999999999999999"#));
+
+        let ulp_pad = MAX_PACK_FILE_BYTES - js_ulp_empty.len();
+        let mut exact_ulp_json = base_ulp_json.clone();
+        exact_ulp_json["manifest"]["extraPad"] = serde_json::json!("a".repeat(ulp_pad));
+        let exact_ulp_bundle: ReapetBundleV1 =
+            serde_json::from_str(&serde_json::to_string(&exact_ulp_json).unwrap()).unwrap();
+        assert!(validate_reapet_bundle(&exact_ulp_bundle).is_ok());
+
+        let mut over_ulp_json = base_ulp_json;
+        over_ulp_json["manifest"]["extraPad"] = serde_json::json!("a".repeat(ulp_pad + 4));
+        let over_ulp_raw = to_js_json_bytes(&over_ulp_json).unwrap();
+        let over_ulp_bundle: ReapetBundleV1 = serde_json::from_slice(&over_ulp_raw).unwrap();
+        let over_ulp_manifest_raw = serde_json::to_vec(&over_ulp_bundle.manifest).unwrap();
+        let over_ulp_manifest_val: serde_json::Value =
+            serde_json::from_slice(&over_ulp_manifest_raw).unwrap();
+        assert_eq!(
+            to_js_json_bytes(&over_ulp_manifest_val).unwrap().len(),
+            10_485_764
+        );
+        assert!(validate_reapet_bundle(&over_ulp_bundle).is_err());
     }
 
     #[test]
