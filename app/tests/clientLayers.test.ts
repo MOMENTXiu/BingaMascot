@@ -6,6 +6,7 @@ import { PoseEngine } from "../src/abilities/pose/engine";
 import type { Renderer } from "../src/abilities/scene/renderer";
 import { PetSessionActivity } from "../src/activities/petSessionActivity";
 import { SettingsActivity } from "../src/activities/settingsActivity";
+import { derivePrivacyBannerPresentation } from "../src/presentation/settingsView";
 import type {
   InputProviderPort,
   PetGateway,
@@ -389,5 +390,147 @@ describe("客户端四层与 Adapter 边界隔离", () => {
         expect(text, `${file} 不应编写 navigator.platform`).not.toContain("navigator.platform");
       }
     }
+  });
+});
+
+describe("SettingsView 隐私状态卡片投影", () => {
+  it("当开启同步但未运行且返回超长排障指引时，徽章保持短状态且警示态，完整文本落入 detail", () => {
+    const longMsg =
+      "需要 macOS「输入监控」权限；请打开系统设置 → 隐私与安全性 → 输入监控，勾选 REA Clack Pet 后重新启动应用以生效";
+    expect(longMsg.length).toBeGreaterThan(40);
+
+    const unauthVm = derivePrivacyBannerPresentation(
+      { ...DEFAULT_SETTINGS, inputSyncEnabled: true, paused: false },
+      {
+        permissions: {
+          inputMonitoring: false,
+          accessibility: false,
+          supported: true,
+          listenerRunning: false,
+          message: longMsg,
+        },
+        systemPrivacy: false,
+        paused: false,
+        typingActive: false,
+      },
+    );
+    expect(unauthVm.badgeText.length).toBeLessThanOrEqual(12);
+    expect(unauthVm.badgeText).toBe("待授权输入监控");
+    expect(unauthVm.tone).toBe("warning");
+    expect(unauthVm.showActions).toBe(true);
+    expect(unauthVm.detailText).toBe(longMsg);
+
+    const staleTapVm = derivePrivacyBannerPresentation(
+      { ...DEFAULT_SETTINGS, inputSyncEnabled: true, paused: false },
+      {
+        permissions: {
+          inputMonitoring: true,
+          accessibility: false,
+          supported: true,
+          listenerRunning: false,
+          message: longMsg,
+        },
+        systemPrivacy: false,
+        paused: false,
+        typingActive: false,
+      },
+    );
+    expect(staleTapVm.badgeText).toBe("监听未启动");
+    expect(staleTapVm.badgeText.length).toBeLessThanOrEqual(12);
+    expect(staleTapVm.tone).toBe("warning");
+    expect(staleTapVm.showActions).toBe(true);
+    expect(staleTapVm.detailText).toBe(longMsg);
+  });
+
+  it("覆盖关闭、运行中、暂停、安全输入保护与不支持等全部状态标签", () => {
+    const offVm = derivePrivacyBannerPresentation(
+      { ...DEFAULT_SETTINGS, inputSyncEnabled: false },
+      {
+        permissions: {
+          inputMonitoring: true,
+          accessibility: true,
+          supported: true,
+          listenerRunning: false,
+          message: "",
+        },
+        systemPrivacy: false,
+        paused: false,
+        typingActive: false,
+      },
+    );
+    expect(offVm.badgeText).toBe("已关闭");
+    expect(offVm.showActions).toBe(false);
+
+    const readyVm = derivePrivacyBannerPresentation(
+      { ...DEFAULT_SETTINGS, inputSyncEnabled: true },
+      {
+        permissions: {
+          inputMonitoring: true,
+          accessibility: true,
+          supported: true,
+          listenerRunning: true,
+          message: "",
+        },
+        systemPrivacy: false,
+        paused: false,
+        typingActive: false,
+      },
+    );
+    expect(readyVm.badgeText).toBe("运行中");
+    expect(readyVm.tone).toBe("ready");
+
+    const privacyVm = derivePrivacyBannerPresentation(
+      { ...DEFAULT_SETTINGS, inputSyncEnabled: true },
+      {
+        permissions: {
+          inputMonitoring: true,
+          accessibility: true,
+          supported: true,
+          listenerRunning: true,
+          message: "",
+        },
+        systemPrivacy: true,
+        paused: false,
+        typingActive: false,
+      },
+    );
+    expect(privacyVm.badgeText).toBe("安全输入保护");
+    expect(privacyVm.tone).toBe("privacy");
+
+    const pausedVm = derivePrivacyBannerPresentation(
+      { ...DEFAULT_SETTINGS, inputSyncEnabled: true, paused: true },
+      {
+        permissions: {
+          inputMonitoring: true,
+          accessibility: true,
+          supported: true,
+          listenerRunning: true,
+          message: "",
+        },
+        systemPrivacy: false,
+        paused: true,
+        typingActive: false,
+      },
+    );
+    expect(pausedVm.badgeText).toBe("已暂停");
+    expect(pausedVm.showActions).toBe(false);
+
+    const unsupportedVm = derivePrivacyBannerPresentation(
+      { ...DEFAULT_SETTINGS, inputSyncEnabled: true },
+      {
+        permissions: {
+          inputMonitoring: false,
+          accessibility: false,
+          supported: false,
+          listenerRunning: false,
+          message: "",
+        },
+        systemPrivacy: false,
+        paused: false,
+        typingActive: false,
+      },
+    );
+    expect(unsupportedVm.badgeText).toBe("系统不支持");
+    expect(unsupportedVm.showActions).toBe(false);
   });
 });

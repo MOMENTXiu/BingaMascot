@@ -88,6 +88,70 @@ const TOGGLE_ROW = (key: string, label: string, note: string, extraClass = ""): 
     </button>
   </div>`;
 
+export interface PrivacyBannerPresentation {
+  badgeText: string;
+  tone: "neutral" | "ready" | "warning" | "privacy";
+  detailText: string;
+  showActions: boolean;
+}
+
+/** 隐私状态卡片纯状态投影:确保徽章仅展示简短状态词，完整排障指引独占详情段落 */
+export function derivePrivacyBannerPresentation(
+  current: Partial<Settings>,
+  status: PanelStatus | null,
+): PrivacyBannerPresentation {
+  const syncOn = Boolean(current.inputSyncEnabled);
+  const paused = Boolean(status?.paused ?? current.paused);
+  const perm = status?.permissions ?? null;
+  const rawMessage = perm?.message?.trim() ?? "";
+  const showActions = Boolean(syncOn && perm && perm.supported && !perm.listenerRunning && !paused);
+
+  let badgeText: string;
+  let tone: PrivacyBannerPresentation["tone"] = "neutral";
+
+  if (!perm) {
+    badgeText = "检测中";
+  } else if (!perm.supported) {
+    badgeText = "系统不支持";
+  } else if (!syncOn) {
+    badgeText = "已关闭";
+  } else if (paused) {
+    badgeText = "已暂停";
+  } else if (perm.listenerRunning) {
+    if (status?.systemPrivacy) {
+      badgeText = "安全输入保护";
+      tone = "privacy";
+    } else {
+      badgeText = "运行中";
+      tone = "ready";
+    }
+  } else if (perm.inputMonitoring || perm.accessibility) {
+    badgeText = rawMessage.length > 0 ? "监听未启动" : "正在连接";
+    tone = "warning";
+  } else {
+    badgeText = "待授权输入监控";
+    tone = "warning";
+  }
+
+  let detailText: string;
+  if (!syncOn) {
+    detailText = "请开启下方「全局输入同步」以启用键盘/鼠标联动（仅本地处理）";
+  } else if (perm && !perm.supported) {
+    detailText = rawMessage || "当前运行环境不支持系统级全局键鼠监听";
+  } else if (showActions) {
+    detailText =
+      rawMessage || "需要 macOS「输入监控」权限；若重装后已勾选仍无反应，请移除或取消勾选后重新添加并重启";
+  } else if (paused) {
+    detailText = "全局输入同步已暂停，恢复同步后将继续实时响应键鼠操作";
+  } else if (status?.systemPrivacy) {
+    detailText = "系统当前处于密码框等安全输入状态，已自动暂停键盘反馈以保障安全";
+  } else {
+    detailText = rawMessage || "所有键鼠信号仅在本地内存中处理，零联网上传";
+  }
+
+  return { badgeText, tone, detailText, showActions };
+}
+
 export class SettingsView {
   private current: Settings = {} as Settings;
   private lastStatus: PanelStatus | null = null;
@@ -265,15 +329,13 @@ export class SettingsView {
           </header>
 
           <div class="status-banner" id="perm-banner">
-            <div class="status-banner-main">
-              <div class="status-banner-text">
-                <span class="pref-label">当前监听状态</span>
-                <p id="perm-detail">所有键鼠信号仅在本地内存中处理，零联网上传</p>
-              </div>
+            <div class="status-banner-head">
+              <span class="pref-label">当前监听状态</span>
               <span class="badge" id="perm-badge" role="status">检测中</span>
             </div>
+            <p class="status-banner-detail" id="perm-detail">所有键鼠信号仅在本地内存中处理，零联网上传</p>
             <div class="status-actions" id="perm-actions" hidden>
-              <button type="button" class="btn" id="btn-req-perm">请求授权</button>
+              <button type="button" class="btn btn-primary" id="btn-req-perm">请求授权</button>
               <button type="button" class="btn" id="btn-open-privacy">打开输入监控设置</button>
               <button type="button" class="btn" id="btn-restart-app">重启应用</button>
             </div>
@@ -442,44 +504,36 @@ export class SettingsView {
 
     this.root.querySelector("#kb-controls")?.classList.toggle("is-muted", !s.keyboardSound);
     this.root.querySelector("#ms-controls")?.classList.toggle("is-muted", !s.mouseSound);
-    this.syncPrivacyActions();
+    this.syncPrivacyBanner();
   }
 
-  private syncPrivacyActions(): void {
-    const actions = this.root.querySelector<HTMLElement>("#perm-actions");
+  private syncPrivacyBanner(): void {
+    const banner = this.root.querySelector<HTMLElement>("#perm-banner");
+    const badge = this.root.querySelector<HTMLElement>("#perm-badge");
     const detail = this.root.querySelector<HTMLElement>("#perm-detail");
-    if (!actions || !detail) return;
-    const syncOn = Boolean(this.current.inputSyncEnabled);
-    const st = this.lastStatus;
-    const needAuth = syncOn && st !== null && st.permissions.supported && !st.permissions.listenerRunning && !this.current.paused;
-    actions.hidden = !needAuth;
-    if (!syncOn) {
-      detail.textContent = "请开启下方「全局输入同步」以启用键盘/鼠标联动（仅本地处理）";
-    } else if (needAuth) {
-      detail.textContent = "需要 macOS「输入监控」权限；若重装后已勾选仍无反应，请移除或取消勾选后重新添加并重启";
-    } else {
-      detail.textContent = "所有键鼠信号仅在本地内存中处理，零联网上传";
-    }
+    const actions = this.root.querySelector<HTMLElement>("#perm-actions");
+    if (!banner || !badge || !detail || !actions) return;
+
+    const vm = derivePrivacyBannerPresentation(this.current, this.lastStatus);
+    banner.className = vm.tone === "warning" ? "status-banner is-warning" : "status-banner";
+    const badgeToneClass =
+      vm.tone === "ready"
+        ? "is-ready"
+        : vm.tone === "warning"
+          ? "is-warning"
+          : vm.tone === "privacy"
+            ? "privacy"
+            : "";
+    badge.className = badgeToneClass ? `badge ${badgeToneClass}` : "badge";
+    badge.textContent = vm.badgeText;
+    detail.textContent = vm.detailText;
+    actions.hidden = !vm.showActions;
   }
 
   /** 状态徽章 */
   setStatus(st: PanelStatus): void {
     this.lastStatus = st;
-    const badge = this.root.querySelector("#perm-badge");
-    if (!badge) return;
-    const perm = st.permissions;
-    let text: string;
-    if (!perm.supported) text = "当前系统不支持全局监听";
-    else if (perm.message) text = perm.message;
-    else if (perm.listenerRunning) {
-      if (st.paused) text = "已暂停 · 休息中";
-      else if (st.systemPrivacy) text = "安全输入保护 · 键盘暂停";
-      else text = "运行中 · 仅本地处理";
-    } else if (perm.inputMonitoring || perm.accessibility) text = "正在连接输入监听";
-    else text = "未授权输入监控";
-    badge.className = `badge ${perm.listenerRunning && !st.paused ? "is-ready" : ""} ${st.systemPrivacy ? "privacy" : ""}`;
-    badge.textContent = text;
-    this.syncPrivacyActions();
+    this.syncPrivacyBanner();
   }
 
   toast(msg: string): void {
