@@ -95,16 +95,17 @@
 - 非空且总长度不超过 **256 个字符**（`1 ~ 256`）；
 - 正则匹配：`^[a-zA-Z0-9][a-zA-Z0-9._/-]*$`（仅允许 ASCII 字母 `a-z` / `A-Z`、数字 `0-9`、`.`、`_`、`/`、`-`，且必须以字母或数字开头）；
 - **禁止**以 `/` 或 `\` 开头（禁止绝对路径）、**禁止**以 `/` 结尾、**禁止**出现连续斜杠 `//`；
-- **禁止**包含 `..`（禁止路径穿越）、`\`（统一使用 POSIX `/`）、`:`（禁止 Windows 盘符或协议前缀）以及 NUL 字节 `\0`。
+- **禁止**包含 `..`（禁止路径穿越）、`\`（统一使用 POSIX `/`）、`:`（禁止 Windows 盘符或协议前缀）以及 NUL 字节 `\0`；
+- **禁止大小写碰撞路径**：包内不得存在仅大小写不同的路径（例如同时出现 `atlas.png` 与 `Atlas.png`，或与 `pet.manifest.json` 发生大小写冲突），以兼容 macOS / Windows 等大小写不敏感文件系统。
 
 ### 2.3 包体与文件配额限制
 
 | 限制项 | 上限 | 说明 |
 |---|---|---|
-| 单包文件总数 | **64 个文件** | 含 `pet.manifest.json` 在内的总文件数上限（`files` 映射不含 `pet.manifest.json` 时最多 63 个资产文件） |
-| 单文件解码后体积 | **10 MiB**（`10 * 1024 * 1024` 字节） | 针对解码后的原始字节计算 |
-| 全包解码后总体积 | **25 MiB**（`25 * 1024 * 1024` 字节） | 所有文件解码后字节数与 `pet.manifest.json` 序列化字节之和上限（网页端读取 `.reapet` 原始 JSON 外壳同步设有 `36 MiB` 上限） |
-| 必需文件与结构完整性 | 强校验 | `manifest.interactions`、`manifest.handover` 与 `manifest.assets` 声明的所有必需文件必须齐全；且 `rig.json`（含 `bones`/`slots` 数组）、`atlas.json`（含 `frames` 对象）、`animations.json`（含 `parameters`/`states` 对象）、`palette.json`（含 `fur`/`edge`/`iris`/`whisker` 字符串）必须通过结构校验 |
+| 单包文件总数 | **64 个文件** | 含 `pet.manifest.json` 在内的总文件数上限（若 `files` 中未显式包含 `pet.manifest.json`，最多允许 63 个资产文件；若已包含则总键数不得超过 64，且不再重复计数） |
+| 单文件解码后体积 | **10 MiB**（`10 * 1024 * 1024` 字节） | 针对解码后的原始字节计算（含序列化后的 `pet.manifest.json`） |
+| 全包解码后总体积 | **25 MiB**（`25 * 1024 * 1024` 字节） | 所有资产文件解码后字节数与规范化 `pet.manifest.json` 序列化字节之和上限（无重复计数；CLI 读取 `.reapet` 原始 JSON 上限为 `40 MiB`，网页端导入文件上限为 `36 MiB`） |
+| 必需文件与元素级结构完整性 | 强校验 | `manifest.interactions`、`manifest.handover` 与 `manifest.assets` 声明的所有必需文件必须齐全；且 `rig.json`（`bones` 每项须为含非空 `name` 字符串与有限 `x`/`y` 数值的对象、`slots` 每项须为含 `name`/`frame`/`bone` 字符串及 `mesh` 四数组的对象）、`atlas.json`（`frames` 每项须为对象）、`animations.json`（`parameters`/`states` 每项须为对象）、`palette.json`（须含非空 `fur`/`edge`/`iris`/`whisker` 字符串）均会执行元素级结构校验 |
 
 ---
 

@@ -24,6 +24,27 @@ interface StoredPackRecord {
   bundle: ReapetBundleV1;
 }
 
+interface SharedFallbackStore {
+  records: Map<string, StoredPackRecord>;
+  degraded: boolean;
+  listeners: Set<() => void>;
+}
+
+const SHARED_FALLBACK_STORES = new Map<string, SharedFallbackStore>();
+
+function getSharedFallbackStore(namespace: string): SharedFallbackStore {
+  let store = SHARED_FALLBACK_STORES.get(namespace);
+  if (!store) {
+    store = {
+      records: new Map<string, StoredPackRecord>(),
+      degraded: false,
+      listeners: new Set<() => void>(),
+    };
+    SHARED_FALLBACK_STORES.set(namespace, store);
+  }
+  return store;
+}
+
 function guessMimeAndEncoding(relPath: string): { encoding: "utf8" | "base64"; mime: string } {
   const lower = relPath.toLowerCase();
   if (lower.endsWith(".json")) return { encoding: "utf8", mime: "application/json" };
@@ -117,16 +138,19 @@ export async function buildBuiltinReapetBundle(
   };
 }
 
-/** 浏览器预览模式宠物包存储适配器（优先 IndexedDB，降级 localStorage / 内存） */
+/** 浏览器预览模式宠物包存储适配器（优先 IndexedDB，降级 localStorage / 跨实例共享内存） */
 export class PreviewPetPackAdapter implements PetPackGateway {
-  private readonly memoryStore = new Map<string, StoredPackRecord>();
-  private readonly listeners = new Set<() => void>();
+  private readonly shared: SharedFallbackStore;
+  private readonly ownListeners = new Set<() => void>();
   private channel: BroadcastChannel | null = null;
   private storageHandler: ((ev: StorageEvent) => void) | null = null;
   private dbPromise: Promise<IDBDatabase | null> | null = null;
-  private storageDegraded = false;
 
-  constructor(private readonly basePetsUrl = "/assets/pets") {
+  constructor(
+    private readonly basePetsUrl = "/assets/pets",
+    private readonly storageKey = LOCAL_STORAGE_KEY,
+  ) {
+    this.shared = getSharedFallbackStore(storageKey);
     this.setupCrossTabSync();
   }
 
@@ -134,27 +158,27 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     if (typeof BroadcastChannel !== "undefined") {
       try {
         this.channel = new BroadcastChannel(BROADCAST_CHANNEL);
-        this.channel.onmessage = () => this.emitLocalChanged();
+        this.channel.onmessage = () => this.emitOwnListeners();
       } catch {
         this.channel = null;
       }
     }
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       this.storageHandler = (ev: StorageEvent) => {
-        if (ev.key === LOCAL_STORAGE_KEY) {
-          this.emitLocalChanged();
+        if (ev.key === this.storageKey) {
+          this.emitOwnListeners();
         }
       };
       window.addEventListener("storage", this.storageHandler);
     }
   }
 
-  private emitLocalChanged(): void {
-    for (const cb of this.listeners) cb();
+  private emitOwnListeners(): void {
+    for (const cb of this.ownListeners) cb();
   }
 
   private broadcastChanged(): void {
-    this.emitLocalChanged();
+    for (const cb of this.shared.listeners) cb();
     try {
       this.channel?.postMessage({ type: "changed" });
     } catch {
@@ -187,33 +211,33 @@ export class PreviewPetPackAdapter implements PetPackGateway {
   }
 
   private readLocalStorageMap(): Map<string, StoredPackRecord> {
-    if (typeof localStorage === "undefined" || this.storageDegraded) {
-      return new Map(this.memoryStore);
+    if (typeof localStorage === "undefined" || this.shared.degraded) {
+      return new Map(this.shared.records);
     }
     try {
-      const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
-      if (!raw) return new Map();
+      const raw = localStorage.getItem(this.storageKey);
+      if (!raw) return new Map(this.shared.records);
       const parsed = JSON.parse(raw) as Record<string, StoredPackRecord>;
       const loaded = new Map(Object.entries(parsed));
-      this.memoryStore.clear();
-      for (const [k, v] of loaded) this.memoryStore.set(k, v);
+      this.shared.records.clear();
+      for (const [k, v] of loaded) this.shared.records.set(k, v);
       return loaded;
     } catch {
-      return new Map(this.memoryStore);
+      return new Map(this.shared.records);
     }
   }
 
   private writeLocalStorageMap(map: Map<string, StoredPackRecord>): void {
-    const snapshot = map === this.memoryStore ? Array.from(map.entries()) : Array.from(map.entries());
-    this.memoryStore.clear();
-    for (const [k, v] of snapshot) this.memoryStore.set(k, v);
+    const snapshot = Array.from(map.entries());
+    this.shared.records.clear();
+    for (const [k, v] of snapshot) this.shared.records.set(k, v);
     if (typeof localStorage === "undefined") return;
     try {
-      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(Object.fromEntries(snapshot)));
-      this.storageDegraded = false;
+      localStorage.setItem(this.storageKey, JSON.stringify(Object.fromEntries(snapshot)));
+      this.shared.degraded = false;
     } catch {
-      // 超过 localStorage 配额时切换为内存权威视图，防止后续读取返回过期持久化快照
-      this.storageDegraded = true;
+      // 超过 localStorage 配额时切换为跨实例共享内存权威视图，防止后续读取返回过期持久化快照
+      this.shared.degraded = true;
     }
   }
 
@@ -347,14 +371,19 @@ export class PreviewPetPackAdapter implements PetPackGateway {
   }
 
   async onPacksChanged(cb: () => void): Promise<() => void> {
-    this.listeners.add(cb);
+    this.ownListeners.add(cb);
+    this.shared.listeners.add(cb);
     return () => {
-      this.listeners.delete(cb);
+      this.ownListeners.delete(cb);
+      this.shared.listeners.delete(cb);
     };
   }
 
   dispose(): void {
-    this.listeners.clear();
+    for (const cb of this.ownListeners) {
+      this.shared.listeners.delete(cb);
+    }
+    this.ownListeners.clear();
     if (this.channel) {
       this.channel.close();
       this.channel = null;
