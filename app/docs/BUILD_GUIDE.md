@@ -19,7 +19,15 @@ Tauri 编译并合并 `arm64` 和 `x86_64`，同一个 DMG 可用于 Apple Silic
 lipo -archs "src-tauri/target/universal-apple-darwin/release/bundle/macos/REA Clack Pet.app/Contents/MacOS/rea-clack-pet"
 ```
 
-本地构建默认使用临时签名（ad-hoc）。公开分发可用 `APPLE_SIGNING_IDENTITY` 指定 Developer ID 并配置 Apple 公证凭据。通过菜单栏图标打开「设置 → 隐私」可开启全局输入同步。需要授权时，在 macOS「系统设置 → 隐私与安全性 → 输入监控」中允许 REA Clack Pet。
+本地构建若未指定正式证书，会回落使用临时签名（ad-hoc），导致每次重新构建或覆盖 `.app` 后二进制 `cdhash` 变化、macOS TCC「输入监控 / 辅助功能」权限失效（即使系统设置里仍显示已勾选）。推荐一次性配置本机固定自签名证书后再构建：
+
+```bash
+cd app
+npm run setup:macos-signing   # 生成并在登录钥匙串信任 "REA Clack Pet Dev" 证书（仅需一次）
+npm run build:macos           # 自动选用稳定证书签出 REA Clack Pet.app，并校验 Designated Requirement
+```
+
+公开分发可用 `APPLE_SIGNING_IDENTITY` 指定 Developer ID 并配置 Apple 公证凭据。通过菜单栏图标打开「设置 → 隐私」可开启全局输入同步。需要授权时，在 macOS「系统设置 → 隐私与安全性 → 输入监控」中允许 REA Clack Pet。
 
 桌宠根据带设备特征的指针或滚动事件切换外设。部分鼠标和触控板会产生相同的滚动事件，遇到这类事件时继续显示最近识别出的设备。
 

@@ -10,7 +10,9 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint src",
     "test": "vitest run",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "setup:macos-signing": "bash scripts/setup-macos-signing.sh",
+    "build:macos": "bash scripts/build-macos.sh"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0"
