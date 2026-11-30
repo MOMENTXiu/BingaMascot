@@ -21,7 +21,16 @@ const BROADCAST_CHANNEL = "rea-clack-preview-pet-packs";
 function getSafeLocalStorage(): Storage | null {
   try {
     if (typeof globalThis === "undefined") return null;
-    return globalThis.localStorage ?? null;
+    const storage = globalThis.localStorage;
+    if (
+      !storage ||
+      typeof storage.getItem !== "function" ||
+      typeof storage.setItem !== "function" ||
+      typeof storage.removeItem !== "function"
+    ) {
+      return null;
+    }
+    return storage;
   } catch {
     return null;
   }
@@ -970,14 +979,15 @@ export class PreviewPetPackAdapter implements PetPackGateway {
       legacyRawValue: unknown;
       hasLegacyEntry: boolean;
     },
-  ): void {
+  ): boolean {
+    let allRestored = true;
     for (const [key, val] of backup.perIdEntries) {
       try {
         if (storage.getItem(key) === null) {
           storage.setItem(key, val);
         }
       } catch {
-        // ignore restore error
+        allRestored = false;
       }
     }
     if (backup.hasLegacyEntry) {
@@ -991,9 +1001,10 @@ export class PreviewPetPackAdapter implements PetPackGateway {
           storage.setItem(this.storageKey, JSON.stringify(parsed));
         }
       } catch {
-        // ignore legacy restore error
+        allRestored = false;
       }
     }
+    return allRestored;
   }
 
   private restoreSharedEntryForId(id: string, existing: PersistedPackEntry | null): void {
@@ -1062,20 +1073,32 @@ export class PreviewPetPackAdapter implements PetPackGateway {
         writeSucceeded = true;
       } catch {
         if (hasBackup) {
-          this.restoreLocalStorageBackupForId(storage, incoming.id, backup);
-          this.restoreSharedEntryForId(incoming.id, existing);
+          const restored = this.restoreLocalStorageBackupForId(storage, incoming.id, backup);
+          if (restored) {
+            this.restoreSharedEntryForId(incoming.id, existing);
+          } else {
+            // 回滚亦失败（如并发写占满配额）：对齐实际持久化视图并通知监听者，避免内存保留幽灵条目
+            this.restoreSharedEntryForId(
+              incoming.id,
+              this.readSingleLocalStorageEntry(storage, incoming.id),
+            );
+            this.emitOwnListeners();
+          }
         }
-        if (
-          incoming.kind === "delete" &&
-          this.hasPersistedUpsertNotNewerThan(storage, incoming.id, incoming.version)
-        ) {
-          throw new Error(`无法删除角色包 "${incoming.id}"：本地存储已满且删除标记写入失败`);
+        if (incoming.kind === "delete") {
+          if (this.hasPersistedUpsertNotNewerThan(storage, incoming.id, incoming.version)) {
+            throw new Error(`无法删除角色包 "${incoming.id}"：本地存储已满且删除标记写入失败`);
+          }
+          this.shared.degraded = true;
+          return;
         }
-        if (incoming.kind === "upsert" && hasBackup) {
+        if (hasBackup) {
           throw new Error(`浏览器本地存储空间不足，无法替换角色包 "${incoming.id}"`);
         }
-        this.shared.degraded = true;
-        return;
+        // storage 可用但配额不足时，首次导入不能静默降级为仅内存成功
+        this.shared.records.delete(incoming.id);
+        this.shared.tombstones.delete(incoming.id);
+        throw new Error(`浏览器本地存储空间不足，无法保存角色包 "${incoming.id}"`);
       }
     }
 
