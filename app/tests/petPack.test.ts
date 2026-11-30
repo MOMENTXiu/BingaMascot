@@ -1508,4 +1508,348 @@ describe("Codex 审查回归测试", () => {
       cleanup();
     }
   });
+
+  it("Round 3 回归: 拒绝 null 动画关键帧/非数值网格/双侧 >10MiB manifest，且支持并发 4 个 mesh 宠物驱逐保护", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    try {
+      const pigBase = await buildBuiltinReapetBundle("pig");
+      const rigData = JSON.parse(pigBase.files["rig.json"]!.content) as Record<string, unknown>;
+      const animData = JSON.parse(pigBase.files["animations.json"]!.content) as {
+        parameters: Record<string, unknown>;
+        states: Record<string, { tracks?: Record<string, unknown[]> }>;
+      };
+
+      // 1. Null animation keyframe & malformed rig.slots[].mesh
+      const firstParam = Object.keys(animData.parameters)[0]!;
+      const badAnim = {
+        ...animData,
+        states: {
+          ...animData.states,
+          idle: {
+            ...animData.states.idle,
+            tracks: {
+              ...(animData.states.idle?.tracks ?? {}),
+              [firstParam]: [null],
+            },
+          },
+        },
+      };
+      expect(
+        validateReapetBundle({
+          ...pigBase,
+          manifest: { ...pigBase.manifest, id: "null_kf_pig" },
+          files: {
+            ...pigBase.files,
+            "animations.json": {
+              encoding: "utf8",
+              mime: "application/json",
+              content: JSON.stringify(badAnim),
+            },
+          },
+        }).ok,
+      ).toBe(false);
+
+      const slots = (rigData.slots as Array<Record<string, unknown>>).slice();
+      const firstSlot = { ...slots[0]! };
+      firstSlot.mesh = { ...(firstSlot.mesh as Record<string, unknown>), vertices: ["not-a-number"] };
+      slots[0] = firstSlot;
+      expect(
+        validateReapetBundle({
+          ...pigBase,
+          manifest: { ...pigBase.manifest, id: "bad_mesh_pig" },
+          files: {
+            ...pigBase.files,
+            "rig.json": {
+              encoding: "utf8",
+              mime: "application/json",
+              content: JSON.stringify({ ...rigData, slots }),
+            },
+          },
+        }).ok,
+      ).toBe(false);
+
+      // 2. Top-level manifest > 10 MiB (even with tiny explicit file) AND explicit pet.manifest.json > 10 MiB
+      const catBase = await buildBuiltinReapetBundle("black");
+      const hugeSubtitle = "x".repeat(MAX_BUNDLE_FILE_BYTES + 1024);
+      expect(
+        validateReapetBundle({
+          ...catBase,
+          manifest: { ...catBase.manifest, id: "huge_top_manifest", subtitle: hugeSubtitle },
+          files: {
+            ...catBase.files,
+            "pet.manifest.json": {
+              encoding: "utf8",
+              mime: "application/json",
+              content: JSON.stringify({ ...catBase.manifest, id: "huge_top_manifest" }),
+            },
+          },
+        }).ok,
+      ).toBe(false);
+
+      expect(
+        validateReapetBundle({
+          ...catBase,
+          manifest: { ...catBase.manifest, id: "huge_file_manifest" },
+          files: {
+            ...catBase.files,
+            "pet.manifest.json": {
+              encoding: "utf8",
+              mime: "application/json",
+              content: JSON.stringify({
+                ...catBase.manifest,
+                id: "huge_file_manifest",
+                subtitle: hugeSubtitle,
+              }),
+            },
+          },
+        }).ok,
+      ).toBe(false);
+
+      // 3. Eviction protection during concurrent mesh-actor initialization (4 concurrent custom mesh pets)
+      const registry = new PetRegistry();
+      const meshIds = ["mesh_a", "mesh_b", "mesh_c", "mesh_d"] as const;
+      for (const id of meshIds) {
+        const m = { ...pigBase.manifest, id, name: id };
+        const b: ReapetBundleV1 = { ...pigBase, manifest: m };
+        registry.registerSummary(
+          { id, name: id, rendererKind: "mesh-rig", builtin: false, manifest: m },
+          async () => {
+            await new Promise((r) => setTimeout(r, 8));
+            return b;
+          },
+        );
+      }
+      const actors = await Promise.all(meshIds.map((id) => registry.ensureActorInitialized(id)));
+      for (const actor of actors) {
+        expect(actor.isDisposed?.()).toBe(false);
+        expect(actor.isReady()).toBe(true);
+      }
+      registry.dispose();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("Round 3 回归: 隐藏启动时水合刷新 window.Pet、乱序 syncPacks 不覆盖新包、且阻断 localStorage 时通过 BroadcastChannel 跨实例同步", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    const prevBroadcast = (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+    const prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+
+    // 模拟同源多页签 BroadcastChannel
+    const channels = new Map<string, Set<MockBroadcastChannel>>();
+    class MockBroadcastChannel {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(private readonly name: string) {
+        let set = channels.get(name);
+        if (!set) {
+          set = new Set();
+          channels.set(name, set);
+        }
+        set.add(this);
+      }
+      postMessage(data: unknown): void {
+        for (const peer of channels.get(this.name) ?? []) {
+          if (peer !== this) {
+            peer.onmessage?.({ data } as MessageEvent);
+          }
+        }
+      }
+      close(): void {
+        channels.get(this.name)?.delete(this);
+      }
+    }
+    (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = MockBroadcastChannel;
+
+    // 模拟被隐私策略阻断并抛出 SecurityError 的 localStorage getter
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get() {
+        throw new Error("SecurityError: localStorage disabled");
+      },
+    });
+
+    const adapterA = new PreviewPetPackAdapter("/assets/pets", "round3-blocked-storage");
+    const adapterB = new PreviewPetPackAdapter("/assets/pets", "round3-blocked-storage-b");
+    try {
+      const catBase = await buildBuiltinReapetBundle("black");
+      const customCat: ReapetBundleV1 = {
+        ...catBase,
+        manifest: { ...catBase.manifest, id: "hidden_cat", name: "隐藏猫" },
+      };
+
+      // 1. Blocked localStorage getter + BroadcastChannel 跨实例同步
+      let peerNotified = false;
+      const unlistenB = await adapterB.onPacksChanged(() => {
+        peerNotified = true;
+      });
+      await adapterA.importPack(customCat);
+      expect(peerNotified).toBe(true);
+      const listA = await adapterA.listPacks();
+      expect(listA.map((p) => p.id)).toContain("hidden_cat");
+      unlistenB();
+
+      // 2. 启动时 saved breed + visible: false (通过 onAction("hide")) 仍在水合后刷新 window.Pet，
+      //    且先发后到的过期 syncPacks() 不会移除新包
+      const pigBase = await buildBuiltinReapetBundle("pig");
+      const pigSaved: ReapetBundleV1 = {
+        ...pigBase,
+        manifest: { ...pigBase.manifest, id: "saved_pig", name: "存档小猪" },
+      };
+      const pigNew: ReapetBundleV1 = {
+        ...pigBase,
+        manifest: { ...pigBase.manifest, id: "newer_pig", name: "新安装小猪" },
+      };
+
+      let listCall = 0;
+      let resolveStaleList!: (packs: ReturnType<typeof Array.prototype.slice>) => void;
+      const onPacksCbs: Array<() => void> = [];
+      let currentStagePacks = [
+        {
+          id: "saved_pig",
+          name: "存档小猪",
+          rendererKind: "mesh-rig" as const,
+          builtin: false,
+          manifest: pigSaved.manifest,
+        },
+      ];
+      let resolveReadSaved!: (b: ReapetBundleV1) => void;
+
+      const raceGateway = {
+        listPacks: () => {
+          listCall += 1;
+          if (listCall === 2) {
+            // 第二次（较早触发的 refresh）故意延迟返回旧列表
+            return new Promise<typeof currentStagePacks>((resolve) => {
+              resolveStaleList = resolve;
+            });
+          }
+          return Promise.resolve(currentStagePacks);
+        },
+        readPack: (id: string) => {
+          if (id === "saved_pig") {
+            return new Promise<ReapetBundleV1>((resolve) => {
+              resolveReadSaved = resolve;
+            });
+          }
+          return Promise.resolve(pigNew);
+        },
+        importPack: () => adapterA.importPack(pigSaved),
+        exportPack: (id: string) => adapterA.exportPack(id),
+        deletePack: (id: string) => adapterA.deletePack(id),
+        onPacksChanged: async (cb: () => void) => {
+          onPacksCbs.push(cb);
+          return () => {};
+        },
+      };
+
+      const settings = { ...DEFAULT_SETTINGS, breed: "saved_pig" };
+      const gateway: PetGateway = {
+        isNative: false,
+        getState: async () => ({ settings, visible: false, input: emptyInput(), version: APP_VERSION }),
+        updateSettings: async (p) => ({ ...settings, ...p }),
+        onInput: async () => () => {},
+        onSettings: async () => () => {},
+        onAction: async () => () => {},
+        setHitRegions: async () => {},
+        resetWindowBounds: async () => "ok",
+        setTrayStatus: async () => {},
+        quitApp: async () => {},
+        dispose: vi.fn(),
+      };
+      const dragPort: WindowDragPort = {
+        beginDrag: async () => {},
+        onWindowMoved: async () => () => {},
+      };
+      const inputProvider: InputProviderPort = {
+        name: "mock",
+        start: async () => {},
+        stop: vi.fn(),
+        heldKeys: () => new Set(),
+        heldButtons: () => new Set(),
+        drainPulses: () => [],
+        cursor: () => null,
+      };
+      const sound: SoundPort = { play: () => false, stopAll: vi.fn(), dispose: vi.fn() };
+      const renderer = {
+        setOptions: vi.fn(),
+        setRecoveryRect: vi.fn(),
+        resize: vi.fn(),
+        hitRegions: () => [],
+        draw: vi.fn(),
+      } as unknown as Renderer;
+      const engine = new PoseEngine({
+        privacyMode: false,
+        paused: false,
+        reducedMotion: false,
+        scale: 1,
+        showKeyBubbles: true,
+        idleSleepEnabled: true,
+      });
+
+      const stage = new CharacterStage();
+      const activity = new PetSessionActivity({
+        gateway,
+        dragPort,
+        inputProvider,
+        sound,
+        renderer,
+        engine,
+        characterStage: stage,
+        petPackGateway: raceGateway,
+      });
+
+      const startPromise = activity.start();
+      // 让 start() 走到 ensureActorInitialized("saved_pig") 并等待 readPack("saved_pig")
+      await new Promise((r) => setTimeout(r, 15));
+      resolveReadSaved(pigSaved);
+      await startPromise;
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(activity.isVisible()).toBe(false);
+      expect(stage.getBreed()).toBe("saved_pig");
+      const win = (globalThis as unknown as { window?: { Pet?: unknown } }).window;
+      if (win) {
+        expect(win.Pet).toBe(stage.activeActor());
+        expect((win.Pet as { isReady?: () => boolean })?.isReady?.()).toBe(true);
+      }
+
+      // 触发两次 onPacksChanged：listCall=2（挂起旧快照），随后 listCall=3（立即返回包含 newer_pig 的新列表）
+      onPacksCbs.forEach((cb) => cb());
+      currentStagePacks = [
+        ...currentStagePacks,
+        {
+          id: "newer_pig",
+          name: "新安装小猪",
+          rendererKind: "mesh-rig" as const,
+          builtin: false,
+          manifest: pigNew.manifest,
+        },
+      ];
+      onPacksCbs.forEach((cb) => cb());
+      await new Promise((r) => setTimeout(r, 15));
+      expect(stage.getRegistry().has("newer_pig")).toBe(true);
+
+      // 过期列表（仅含 saved_pig）晚到，不得移除 newer_pig
+      resolveStaleList([currentStagePacks[0]!]);
+      await new Promise((r) => setTimeout(r, 15));
+      expect(stage.getRegistry().has("newer_pig")).toBe(true);
+
+      activity.dispose();
+    } finally {
+      await adapterA.deletePack("hidden_cat").catch(() => {});
+      adapterA.dispose();
+      adapterB.dispose();
+      if (prevLocalStorageDesc) {
+        Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
+      } else {
+        delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+      }
+      if (prevBroadcast === undefined) {
+        delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      } else {
+        (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = prevBroadcast;
+      }
+      cleanup();
+    }
+  });
 });
