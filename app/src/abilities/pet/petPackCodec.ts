@@ -120,6 +120,14 @@ function parseDecodedJson(decodedFiles: Map<string, Uint8Array>, relPath: string
   return JSON.parse(text) as unknown;
 }
 
+function isNormalizedNumberArray(v: unknown): v is number[] {
+  return Array.isArray(v) && v.every((item) => isFiniteNumber(item) && item >= 0 && item <= 1);
+}
+
+function isBoundedCoord(v: unknown, min: number, max: number): v is number {
+  return isFiniteNumber(v) && v >= min && v <= max;
+}
+
 function validateManifestFields(manifest: PetManifestV1): string | null {
   if (!isPlainRecord(manifest.stageAlignment)) {
     return "manifest 缺少 stageAlignment";
@@ -127,23 +135,48 @@ function validateManifestFields(manifest: PetManifestV1): string | null {
   const sa = manifest.stageAlignment;
   if (
     !isPlainRecord(sa.sourceSize) ||
-    typeof sa.sourceSize.w !== "number" ||
-    !Number.isFinite(sa.sourceSize.w) ||
+    !isFiniteNumber(sa.sourceSize.w) ||
     sa.sourceSize.w <= 0 ||
-    typeof sa.sourceSize.h !== "number" ||
-    !Number.isFinite(sa.sourceSize.h) ||
-    sa.sourceSize.h <= 0
+    sa.sourceSize.w > 16384 ||
+    !isFiniteNumber(sa.sourceSize.h) ||
+    sa.sourceSize.h <= 0 ||
+    sa.sourceSize.h > 16384
   ) {
     return "manifest.stageAlignment.sourceSize 无效";
   }
   if (
     !isPlainRecord(sa.groundAnchor) ||
-    typeof sa.groundAnchor.x !== "number" ||
-    !Number.isFinite(sa.groundAnchor.x) ||
-    typeof sa.groundAnchor.y !== "number" ||
-    !Number.isFinite(sa.groundAnchor.y)
+    !isBoundedCoord(sa.groundAnchor.x, -100000, 100000) ||
+    !isBoundedCoord(sa.groundAnchor.y, -100000, 100000)
   ) {
     return "manifest.stageAlignment.groundAnchor 无效";
+  }
+  if (sa.worldAnchor !== undefined) {
+    if (
+      !isPlainRecord(sa.worldAnchor) ||
+      !isBoundedCoord(sa.worldAnchor.x, -100000, 100000) ||
+      !isBoundedCoord(sa.worldAnchor.y, -100000, 100000)
+    ) {
+      return "manifest.stageAlignment.worldAnchor 无效";
+    }
+  }
+  if (
+    sa.targetWorldHeight !== undefined &&
+    (!isFiniteNumber(sa.targetWorldHeight) || sa.targetWorldHeight <= 0 || sa.targetWorldHeight > 10000)
+  ) {
+    return "manifest.stageAlignment.targetWorldHeight 超出范围";
+  }
+  if (
+    sa.assetToWorld !== undefined &&
+    (!isFiniteNumber(sa.assetToWorld) || sa.assetToWorld <= 0 || sa.assetToWorld > 100)
+  ) {
+    return "manifest.stageAlignment.assetToWorld 超出范围";
+  }
+  if (
+    sa.renderMargin !== undefined &&
+    (!isFiniteNumber(sa.renderMargin) || sa.renderMargin < 0 || sa.renderMargin > 4096)
+  ) {
+    return "manifest.stageAlignment.renderMargin 超出范围";
   }
 
   if (!isPlainRecord(manifest.capabilities)) {
@@ -219,7 +252,7 @@ function validateAssetJsonStructures(
           s.mesh.vertices.length % 2 !== 0 ||
           !isFiniteNumberArray(s.mesh.uvs) ||
           s.mesh.uvs.length !== s.mesh.vertices.length ||
-          !isFiniteNumberArray(s.mesh.normalized) ||
+          !isNormalizedNumberArray(s.mesh.normalized) ||
           s.mesh.normalized.length !== s.mesh.vertices.length ||
           !isFiniteNumberArray(s.mesh.indices) ||
           s.mesh.indices.length < 3 ||
