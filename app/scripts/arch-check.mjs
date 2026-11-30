@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const CLIENT_SOURCE_EXTENSIONS = new Set([
   ".ts",
@@ -55,7 +56,8 @@ const CLIENT_ALLOWED_LAYER_TARGETS = {
   other: null,
 };
 
-const CLIENT_ENTRYPOINTS = new Set(["main.ts", "settings/main.ts"]);
+const CLIENT_ENTRYPOINTS = new Set(["main.ts", "settings/main.ts", "settings.ts"]);
+const CLIENT_ENTRYPOINT_STEMS = new Set(["main", "settings/main", "settings"]);
 
 const BACKEND_REQUIRED_LAYERS = ["domain", "providers", "application"];
 
@@ -116,8 +118,17 @@ function isClientSourceFile(fileName) {
   return CLIENT_SOURCE_EXTENSIONS.has(path.extname(fileName));
 }
 
+function isClientEntrypointRelPath(relPosixPath) {
+  const normalized = relPosixPath.replace(/\/+$/, "");
+  if (CLIENT_ENTRYPOINTS.has(normalized) || CLIENT_ENTRYPOINT_STEMS.has(normalized)) {
+    return true;
+  }
+  const stem = normalized.replace(/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/, "");
+  return CLIENT_ENTRYPOINT_STEMS.has(stem);
+}
+
 function classifyClientLayer(relPosixPath) {
-  if (CLIENT_ENTRYPOINTS.has(relPosixPath)) {
+  if (isClientEntrypointRelPath(relPosixPath)) {
     return "entrypoint";
   }
   const firstSegment = relPosixPath.split("/")[0];
@@ -131,365 +142,235 @@ function isTauriPackageSpecifier(specifier) {
   return specifier === "@tauri-apps" || specifier.startsWith("@tauri-apps/");
 }
 
-const REGEX_PREV_KEYWORDS = new Set([
-  "return",
-  "throw",
-  "case",
-  "in",
-  "of",
-  "typeof",
-  "void",
-  "delete",
-  "new",
-  "await",
-  "yield",
-  "else",
-  "do",
-]);
-
-const REGEX_PREV_PUNCT = new Set([
-  "(",
-  "[",
-  "{",
-  ",",
-  ";",
-  ":",
-  "=",
-  "!",
-  "?",
-  "&",
-  "|",
-  "^",
-  "~",
-  "+",
-  "-",
-  "*",
-  "%",
-  "<",
-  ">",
-]);
-
-/**
- * Tokenize TypeScript/JavaScript source while skipping comments/regex literals
- * and preserving string literals + line numbers.
- */
-function tokenizeTs(source) {
-  const tokens = [];
-  const len = source.length;
-  let i = 0;
-  let line = 1;
-
-  function lastSignificantToken() {
-    return tokens.length > 0 ? tokens[tokens.length - 1] : null;
+function collectExprStringFragments(expr) {
+  if (ts.isStringLiteralLike(expr)) {
+    return [expr.text];
   }
-
-  function canStartRegex() {
-    const prev = lastSignificantToken();
-    if (!prev) return true;
-    if (prev.type === "word") return REGEX_PREV_KEYWORDS.has(prev.value);
-    if (prev.type === "punct") return REGEX_PREV_PUNCT.has(prev.value);
-    return false;
+  if (ts.isTemplateExpression(expr)) {
+    return [expr.head.text, ...expr.templateSpans.map((s) => s.literal.text)];
   }
-
-  while (i < len) {
-    const ch = source[i];
-
-    if (ch === "\n") {
-      line += 1;
-      i += 1;
-      continue;
-    }
-
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\f" || ch === "\v") {
-      i += 1;
-      continue;
-    }
-
-    // Line comment
-    if (ch === "/" && source[i + 1] === "/") {
-      i += 2;
-      while (i < len && source[i] !== "\n") {
-        i += 1;
-      }
-      continue;
-    }
-
-    // Block comment
-    if (ch === "/" && source[i + 1] === "*") {
-      i += 2;
-      while (i < len && !(source[i] === "*" && source[i + 1] === "/")) {
-        if (source[i] === "\n") line += 1;
-        i += 1;
-      }
-      i += 2;
-      continue;
-    }
-
-    // Regex literal
-    if (ch === "/" && canStartRegex()) {
-      i += 1;
-      let inClass = false;
-      while (i < len && source[i] !== "\n") {
-        const c = source[i];
-        if (c === "\\") {
-          i += 2;
-          continue;
-        }
-        if (c === "[") {
-          inClass = true;
-        } else if (c === "]") {
-          inClass = false;
-        } else if (c === "/" && !inClass) {
-          i += 1;
-          while (i < len && /[a-z]/i.test(source[i])) i += 1;
-          break;
-        }
-        i += 1;
-      }
-      tokens.push({ type: "other", value: "/re/", line });
-      continue;
-    }
-
-    // String literal '...' or "..."
-    if (ch === "'" || ch === '"') {
-      const quote = ch;
-      const startLine = line;
-      i += 1;
-      let value = "";
-      while (i < len) {
-        const c = source[i];
-        if (c === "\\") {
-          if (i + 1 < len) {
-            if (source[i + 1] === "\n") line += 1;
-            value += source[i + 1];
-            i += 2;
-            continue;
-          }
-          i += 1;
-          break;
-        }
-        if (c === quote) {
-          i += 1;
-          break;
-        }
-        if (c === "\n") line += 1;
-        value += c;
-        i += 1;
-      }
-      tokens.push({ type: "string", value, line: startLine });
-      continue;
-    }
-
-    // Template literal `...`
-    if (ch === "`") {
-      const startLine = line;
-      i += 1;
-      let value = "";
-      let hasInterpolation = false;
-      let braceDepth = 0;
-      while (i < len) {
-        const c = source[i];
-        if (c === "\\") {
-          if (i + 1 < len) {
-            if (source[i + 1] === "\n") line += 1;
-            if (braceDepth === 0) value += source[i + 1];
-            i += 2;
-            continue;
-          }
-          i += 1;
-          break;
-        }
-        if (braceDepth === 0 && c === "$" && source[i + 1] === "{") {
-          hasInterpolation = true;
-          braceDepth = 1;
-          i += 2;
-          continue;
-        }
-        if (braceDepth > 0) {
-          if (c === "{") braceDepth += 1;
-          else if (c === "}") braceDepth -= 1;
-          else if (c === "\n") line += 1;
-          i += 1;
-          continue;
-        }
-        if (c === "`") {
-          i += 1;
-          break;
-        }
-        if (c === "\n") line += 1;
-        value += c;
-        i += 1;
-      }
-      tokens.push({
-        type: hasInterpolation ? "other" : "string",
-        value,
-        line: startLine,
-      });
-      continue;
-    }
-
-    // Identifiers / keywords
-    if (/[A-Za-z_$]/.test(ch)) {
-      const startLine = line;
-      let end = i + 1;
-      while (end < len && /[A-Za-z0-9_$]/.test(source[end])) {
-        end += 1;
-      }
-      tokens.push({ type: "word", value: source.slice(i, end), line: startLine });
-      i = end;
-      continue;
-    }
-
-    // Numbers
-    if (/[0-9]/.test(ch)) {
-      const startLine = line;
-      let end = i + 1;
-      while (end < len && /[A-Za-z0-9_.]/.test(source[end])) {
-        end += 1;
-      }
-      tokens.push({ type: "number", value: source.slice(i, end), line: startLine });
-      i = end;
-      continue;
-    }
-
-    // Punctuation (single character is enough for structural scanning)
-    tokens.push({ type: "punct", value: ch, line });
-    i += 1;
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    return [
+      ...collectExprStringFragments(expr.left),
+      ...collectExprStringFragments(expr.right),
+    ];
   }
-
-  return tokens;
+  if (ts.isParenthesizedExpression(expr)) {
+    return collectExprStringFragments(expr.expression);
+  }
+  return [];
 }
 
-const TS_DECL_STOPS = new Set([
-  "import",
-  "export",
-  "function",
-  "class",
-  "const",
-  "let",
-  "var",
-  "interface",
-  "enum",
-]);
+function extractLeadingStringPrefix(expr) {
+  if (ts.isStringLiteralLike(expr)) {
+    return expr.text;
+  }
+  if (ts.isTemplateExpression(expr)) {
+    return expr.head.text;
+  }
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    return extractLeadingStringPrefix(expr.left);
+  }
+  if (ts.isParenthesizedExpression(expr)) {
+    return extractLeadingStringPrefix(expr.expression);
+  }
+  return "";
+}
+
+function isImportMetaGlobCall(node) {
+  if (!ts.isCallExpression(node)) return false;
+  const callee = node.expression;
+  if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== "glob") {
+    return false;
+  }
+  return (
+    ts.isMetaProperty(callee.expression) &&
+    callee.expression.keywordToken === ts.SyntaxKind.ImportKeyword
+  );
+}
+
+function getScriptKind(fileName) {
+  const ext = path.extname(fileName).toLowerCase();
+  if (ext === ".tsx") return ts.ScriptKind.TSX;
+  if (ext === ".jsx") return ts.ScriptKind.JSX;
+  if (ext === ".js" || ext === ".mjs" || ext === ".cjs") return ts.ScriptKind.JS;
+  return ts.ScriptKind.TS;
+}
 
 /**
- * Extract static `import`, `export ... from`, and dynamic/type `import("...")` specifiers.
+ * Extract static imports, re-exports, dynamic `import(...)`, type `import(...)`,
+ * and `import.meta.glob(...)` references using the TypeScript Compiler AST.
  */
-export function extractTsImports(source) {
-  const tokens = tokenizeTs(source);
-  const imports = [];
+export function extractTsImports(source, fileName = "module.ts") {
+  const sourceFile = ts.createSourceFile(
+    fileName,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    getScriptKind(fileName),
+  );
+  const references = [];
 
-  for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i];
-    const prev = i > 0 ? tokens[i - 1] : null;
-    if (prev && prev.type === "punct" && prev.value === ".") {
-      continue;
-    }
-
-    if (tok.type === "word" && tok.value === "import") {
-      const next = tokens[i + 1];
-      if (!next) continue;
-
-      // Skip object property labels like `{ import: ... }`
-      if (next.type === "punct" && next.value === ":") {
-        continue;
-      }
-
-      // Dynamic or type query import("...")
-      if (next.type === "punct" && next.value === "(") {
-        const arg = tokens[i + 2];
-        if (arg && arg.type === "string") {
-          imports.push({ specifier: arg.value, line: tok.line, kind: "dynamic" });
-        }
-        continue;
-      }
-
-      // Side-effect import "..."
-      if (next.type === "string") {
-        imports.push({ specifier: next.value, line: tok.line, kind: "static" });
-        continue;
-      }
-
-      // import ... from "..."
-      let depth = 0;
-      for (let j = i + 1; j < tokens.length; j += 1) {
-        const t = tokens[j];
-        if (t.type === "punct" && (t.value === "{" || t.value === "(" || t.value === "[")) {
-          depth += 1;
-          continue;
-        }
-        if (t.type === "punct" && (t.value === "}" || t.value === ")" || t.value === "]")) {
-          depth = Math.max(0, depth - 1);
-          continue;
-        }
-        if (depth === 0) {
-          if (t.type === "punct" && t.value === ";") break;
-          if (t.type === "word" && t.value === "from" && tokens[j + 1]?.type === "string") {
-            imports.push({
-              specifier: tokens[j + 1].value,
-              line: tok.line,
-              kind: "static",
-            });
-            i = j + 1;
-            break;
-          }
-          if (t.type === "word" && TS_DECL_STOPS.has(t.value)) {
-            break;
-          }
-        }
-      }
-      continue;
-    }
-
-    if (tok.type === "word" && tok.value === "export") {
-      let cursor = i + 1;
-      if (tokens[cursor]?.type === "word" && tokens[cursor].value === "type") {
-        cursor += 1;
-      }
-      const after = tokens[cursor];
-      if (!after || (after.value !== "*" && after.value !== "{")) {
-        continue;
-      }
-
-      let depth = 0;
-      for (let j = cursor; j < tokens.length; j += 1) {
-        const t = tokens[j];
-        if (t.type === "punct" && (t.value === "{" || t.value === "(" || t.value === "[")) {
-          depth += 1;
-          continue;
-        }
-        if (t.type === "punct" && (t.value === "}" || t.value === ")" || t.value === "]")) {
-          depth = Math.max(0, depth - 1);
-          continue;
-        }
-        if (depth === 0) {
-          if (t.type === "punct" && (t.value === ";" || t.value === "=")) break;
-          if (t.type === "word" && t.value === "from" && tokens[j + 1]?.type === "string") {
-            imports.push({
-              specifier: tokens[j + 1].value,
-              line: tok.line,
-              kind: "re-export",
-            });
-            i = j + 1;
-            break;
-          }
-          if (t.type === "word" && TS_DECL_STOPS.has(t.value)) {
-            break;
-          }
-        }
-      }
-    }
+  function lineOf(node) {
+    return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
   }
 
-  return imports;
+  function pushDynamicExpr(expr, line, kind) {
+    if (ts.isParenthesizedExpression(expr)) {
+      pushDynamicExpr(expr.expression, line, kind);
+      return;
+    }
+    if (ts.isArrayLiteralExpression(expr)) {
+      for (const el of expr.elements) {
+        if (ts.isSpreadElement(el)) {
+          references.push({
+            kind,
+            dynamic: true,
+            prefix: "",
+            fragments: [],
+            raw: el.getText(sourceFile),
+            line,
+          });
+        } else {
+          pushDynamicExpr(el, line, kind);
+        }
+      }
+      return;
+    }
+    if (ts.isStringLiteralLike(expr)) {
+      references.push({
+        kind,
+        dynamic: false,
+        specifier: expr.text,
+        line,
+      });
+      return;
+    }
+    const prefix = extractLeadingStringPrefix(expr);
+    const fragments = collectExprStringFragments(expr);
+    references.push({
+      kind,
+      dynamic: true,
+      prefix,
+      fragments,
+      raw: expr.getText(sourceFile),
+      line,
+    });
+  }
+
+  function visit(node) {
+    if (ts.isImportDeclaration(node)) {
+      if (ts.isStringLiteralLike(node.moduleSpecifier)) {
+        references.push({
+          kind: "static",
+          dynamic: false,
+          specifier: node.moduleSpecifier.text,
+          line: lineOf(node),
+        });
+      }
+      return;
+    }
+
+    if (ts.isExportDeclaration(node)) {
+      if (node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
+        references.push({
+          kind: "re-export",
+          dynamic: false,
+          specifier: node.moduleSpecifier.text,
+          line: lineOf(node),
+        });
+      }
+      return;
+    }
+
+    if (ts.isImportEqualsDeclaration(node)) {
+      if (
+        ts.isExternalModuleReference(node.moduleReference) &&
+        ts.isStringLiteralLike(node.moduleReference.expression)
+      ) {
+        references.push({
+          kind: "static",
+          dynamic: false,
+          specifier: node.moduleReference.expression.text,
+          line: lineOf(node),
+        });
+      }
+      return;
+    }
+
+    if (ts.isImportTypeNode(node)) {
+      const line = lineOf(node);
+      if (ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
+        references.push({
+          kind: "type-import",
+          dynamic: false,
+          specifier: node.argument.literal.text,
+          line,
+        });
+      } else {
+        references.push({
+          kind: "type-import",
+          dynamic: true,
+          prefix: "",
+          fragments: [],
+          raw: node.argument.getText(sourceFile),
+          line,
+        });
+      }
+    }
+
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      const line = lineOf(node);
+      const firstArg = node.arguments[0];
+      if (firstArg) {
+        pushDynamicExpr(firstArg, line, "dynamic");
+      } else {
+        references.push({
+          kind: "dynamic",
+          dynamic: true,
+          prefix: "",
+          fragments: [],
+          raw: node.getText(sourceFile),
+          line,
+        });
+      }
+    } else if (isImportMetaGlobCall(node)) {
+      const line = lineOf(node);
+      const firstArg = node.arguments[0];
+      if (firstArg) {
+        pushDynamicExpr(firstArg, line, "glob");
+      } else {
+        references.push({
+          kind: "glob",
+          dynamic: true,
+          prefix: "",
+          fragments: [],
+          raw: node.getText(sourceFile),
+          line,
+        });
+      }
+    }
+
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sourceFile);
+  return references;
 }
 
 function resolveClientImport(fromFile, specifier, srcRoot) {
   let candidateBase = null;
-  if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === "." || specifier === "..") {
+  if (
+    specifier.startsWith("./") ||
+    specifier.startsWith("../") ||
+    specifier === "." ||
+    specifier === ".."
+  ) {
     candidateBase = path.resolve(path.dirname(fromFile), specifier);
   } else if (specifier.startsWith("@/")) {
     candidateBase = path.resolve(srcRoot, specifier.slice(2));
+  } else if (specifier.startsWith("/src/")) {
+    candidateBase = path.resolve(srcRoot, specifier.slice("/src/".length));
   } else {
     return { resolvedFile: null, inferredRelPath: null };
   }
@@ -525,6 +406,36 @@ function resolveClientImport(fromFile, specifier, srcRoot) {
   }
 
   return { resolvedFile: null, inferredRelPath };
+}
+
+function inferPrefixRelPath(fromFile, prefix, srcRoot) {
+  const cleaned = prefix.replace(/^!+/, "");
+  const wildcardIdx = cleaned.search(/[*?[{]/);
+  const staticPart = wildcardIdx === -1 ? cleaned : cleaned.slice(0, wildcardIdx);
+
+  let targetAbs = null;
+  if (
+    staticPart.startsWith("./") ||
+    staticPart.startsWith("../") ||
+    staticPart === "." ||
+    staticPart === ".."
+  ) {
+    targetAbs = path.resolve(path.dirname(fromFile), staticPart);
+  } else if (staticPart.startsWith("@/")) {
+    targetAbs = path.resolve(srcRoot, staticPart.slice(2));
+  } else if (staticPart.startsWith("/src/")) {
+    targetAbs = path.resolve(srcRoot, staticPart.slice("/src/".length));
+  } else if (staticPart === "/src") {
+    targetAbs = srcRoot;
+  } else {
+    return { relPath: null, hasWildcard: wildcardIdx !== -1 };
+  }
+
+  const rel = toPosix(path.relative(srcRoot, targetAbs));
+  return {
+    relPath: rel.startsWith("../") ? null : rel,
+    hasWildcard: wildcardIdx !== -1,
+  };
 }
 
 function findCycles(graph) {
@@ -575,6 +486,63 @@ function findCycles(graph) {
   return cycles;
 }
 
+function validateClientTargetLayer({
+  sourceLayer,
+  relPath,
+  line,
+  kind,
+  specifierDisplay,
+  targetRelPath,
+  violations,
+}) {
+  const targetLayer = classifyClientLayer(targetRelPath);
+
+  if (targetLayer === "entrypoint") {
+    if (sourceLayer !== "entrypoint") {
+      violations.push({
+        scope: "client",
+        ruleId: "CLIENT_FORBIDDEN_ENTRYPOINT_IMPORT",
+        file: `${relPath}:${line}`,
+        target: `${specifierDisplay} -> ${targetRelPath}`,
+        reason: `Layer '${sourceLayer}' (${kind}) must not reverse-import composition entrypoint '${targetRelPath}'.`,
+        remediation: "Keep entrypoints (main.ts, settings/main.ts, settings.ts) as top-level composition roots only.",
+      });
+    }
+    return;
+  }
+
+  if (targetLayer === "other") {
+    return;
+  }
+
+  if (sourceLayer === "other") {
+    if (targetLayer === "adapters") {
+      violations.push({
+        scope: "client",
+        ruleId: "CLIENT_FORBIDDEN_LAYER_IMPORT",
+        file: `${relPath}:${line}`,
+        target: `${specifierDisplay} -> ${targetRelPath}`,
+        reason: `Non-adapter module must not import from 'adapters/' (${kind}).`,
+        remediation:
+          "Depend on a port interface in src/ports/** and assemble concrete adapters in src/main.ts or src/settings/main.ts.",
+      });
+    }
+    return;
+  }
+
+  const allowedTargets = CLIENT_ALLOWED_LAYER_TARGETS[sourceLayer];
+  if (allowedTargets && !allowedTargets.has(targetLayer)) {
+    violations.push({
+      scope: "client",
+      ruleId: "CLIENT_FORBIDDEN_LAYER_IMPORT",
+      file: `${relPath}:${line}`,
+      target: `${specifierDisplay} -> ${targetRelPath}`,
+      reason: `Layer '${sourceLayer}' is forbidden from importing layer '${targetLayer}' (${kind}).`,
+      remediation: `Allowed targets for '${sourceLayer}': [${Array.from(allowedTargets).join(", ")}].`,
+    });
+  }
+}
+
 /**
  * Check client 4-layer architecture boundaries and circular dependencies.
  */
@@ -618,7 +586,8 @@ export function checkClientArchitecture(srcRoot) {
       ruleId: "CLIENT_ZERO_FILES",
       file: toPosix(resolvedRoot),
       target: "0 files",
-      reason: "Client source directory contains 0 TypeScript/JavaScript source files (anti-false-green guard).",
+      reason:
+        "Client source directory contains 0 TypeScript/JavaScript source files (anti-false-green guard).",
       remediation: "Ensure client source files exist under src/ before running architecture checks.",
     });
     return {
@@ -642,77 +611,180 @@ export function checkClientArchitecture(srcRoot) {
     }
 
     const source = fs.readFileSync(filePath, "utf8");
-    const imports = extractTsImports(source);
+    const refs = extractTsImports(source, relPath);
 
-    for (const imp of imports) {
-      const { specifier, line, kind } = imp;
+    for (const ref of refs) {
+      if (!ref.dynamic) {
+        const specifier = ref.specifier;
 
-      if (isTauriPackageSpecifier(specifier)) {
+        if (ref.kind === "glob") {
+          const rawPattern = specifier.replace(/^!+/, "");
+          if (isTauriPackageSpecifier(rawPattern)) {
+            if (sourceLayer !== "adapters" && sourceLayer !== "entrypoint") {
+              violations.push({
+                scope: "client",
+                ruleId: "CLIENT_FORBIDDEN_TAURI_IMPORT",
+                file: `${relPath}:${ref.line}`,
+                target: `import.meta.glob(${JSON.stringify(specifier)})`,
+                reason: `Layer '${sourceLayer}' must not glob '@tauri-apps/*'.`,
+                remediation: "Move Tauri SDK usage into src/adapters/** or composition entrypoints.",
+              });
+            }
+            continue;
+          }
+
+          const { relPath: targetPrefixRel, hasWildcard } = inferPrefixRelPath(
+            filePath,
+            specifier,
+            resolvedRoot,
+          );
+          if (targetPrefixRel === null) {
+            if (sourceLayer !== "entrypoint") {
+              violations.push({
+                scope: "client",
+                ruleId: "CLIENT_UNSAFE_DYNAMIC_IMPORT",
+                file: `${relPath}:${ref.line}`,
+                target: `import.meta.glob(${JSON.stringify(specifier)})`,
+                reason: "Glob pattern outside src/ root cannot be statically proven safe.",
+                remediation: "Keep import.meta.glob scoped to an allowed layer directory.",
+              });
+            }
+            continue;
+          }
+
+          if (targetPrefixRel === "" && hasWildcard) {
+            if (sourceLayer !== "entrypoint") {
+              violations.push({
+                scope: "client",
+                ruleId: "CLIENT_FORBIDDEN_LAYER_IMPORT",
+                file: `${relPath}:${ref.line}`,
+                target: `import.meta.glob(${JSON.stringify(specifier)})`,
+                reason: `Layer '${sourceLayer}' cannot use root-level import.meta.glob that may match restricted layers or entrypoints.`,
+                remediation: "Scope glob patterns to explicit allowed subdirectories.",
+              });
+            }
+            continue;
+          }
+
+          validateClientTargetLayer({
+            sourceLayer,
+            relPath,
+            line: ref.line,
+            kind: "glob",
+            specifierDisplay: `import.meta.glob(${JSON.stringify(specifier)})`,
+            targetRelPath: targetPrefixRel,
+            violations,
+          });
+          continue;
+        }
+
+        if (isTauriPackageSpecifier(specifier)) {
+          if (sourceLayer !== "adapters" && sourceLayer !== "entrypoint") {
+            violations.push({
+              scope: "client",
+              ruleId: "CLIENT_FORBIDDEN_TAURI_IMPORT",
+              file: `${relPath}:${ref.line}`,
+              target: specifier,
+              reason: `Layer '${sourceLayer}' (${ref.kind} import) must not depend directly on '@tauri-apps/*'.`,
+              remediation:
+                "Move Tauri SDK usage into src/adapters/** behind a src/ports/** interface, or wire it in src/main.ts / src/settings/main.ts.",
+            });
+          }
+          continue;
+        }
+
+        const { resolvedFile, inferredRelPath } = resolveClientImport(
+          filePath,
+          specifier,
+          resolvedRoot,
+        );
+
+        let targetRelPath = null;
+        if (resolvedFile) {
+          const rel = toPosix(path.relative(resolvedRoot, resolvedFile));
+          if (!rel.startsWith("../")) {
+            targetRelPath = rel;
+            graph.get(relPath).add(targetRelPath);
+          }
+        } else if (inferredRelPath) {
+          targetRelPath = inferredRelPath;
+        }
+
+        if (!targetRelPath) continue;
+
+        validateClientTargetLayer({
+          sourceLayer,
+          relPath,
+          line: ref.line,
+          kind: `${ref.kind} import`,
+          specifierDisplay: specifier,
+          targetRelPath,
+          violations,
+        });
+        continue;
+      }
+
+      // Dynamic / interpolated import(...) or import.meta.glob(...)
+      const { prefix, fragments, raw, line, kind } = ref;
+      const joinedFragments = fragments.join("");
+      const mentionsTauri =
+        isTauriPackageSpecifier(prefix) ||
+        fragments.some((f) => f.includes("@tauri-apps")) ||
+        joinedFragments.includes("@tauri-apps");
+
+      if (mentionsTauri) {
         if (sourceLayer !== "adapters" && sourceLayer !== "entrypoint") {
           violations.push({
             scope: "client",
             ruleId: "CLIENT_FORBIDDEN_TAURI_IMPORT",
             file: `${relPath}:${line}`,
-            target: specifier,
-            reason: `Layer '${sourceLayer}' (${kind} import) must not depend directly on '@tauri-apps/*'.`,
+            target: raw,
+            reason: `Layer '${sourceLayer}' (${kind}) must not dynamically import '@tauri-apps/*'.`,
             remediation:
-              "Move Tauri SDK usage into src/adapters/** behind a src/ports/** interface, or wire it in src/main.ts / src/settings/main.ts.",
+              "Move Tauri SDK usage into src/adapters/** behind a src/ports/** interface.",
           });
         }
         continue;
       }
 
-      const { resolvedFile, inferredRelPath } = resolveClientImport(
-        filePath,
-        specifier,
-        resolvedRoot,
-      );
-
-      let targetRelPath = null;
-      if (resolvedFile) {
-        const rel = toPosix(path.relative(resolvedRoot, resolvedFile));
-        if (!rel.startsWith("../")) {
-          targetRelPath = rel;
+      const { relPath: prefixRel } = inferPrefixRelPath(filePath, prefix, resolvedRoot);
+      if (prefixRel !== null && prefixRel !== "") {
+        const prevCount = violations.length;
+        validateClientTargetLayer({
+          sourceLayer,
+          relPath,
+          line,
+          kind: `dynamic ${kind}`,
+          specifierDisplay: raw,
+          targetRelPath: prefixRel,
+          violations,
+        });
+        if (violations.length > prevCount) {
+          continue;
         }
-      } else if (inferredRelPath) {
-        targetRelPath = inferredRelPath;
       }
 
-      if (!targetRelPath) continue;
+      // Disallow unverified non-literal dynamic imports outside composition entrypoints
+      if (sourceLayer !== "entrypoint") {
+        // Allow dynamic template inside the exact same non-restricted layer only when prefix resolves inside sourceLayer
+        const prefixTargetLayer = prefixRel ? classifyClientLayer(prefixRel) : "other";
+        const staysWithinSafeSubtree =
+          prefixRel !== null &&
+          prefixRel !== "" &&
+          prefixTargetLayer === sourceLayer &&
+          !isClientEntrypointRelPath(prefixRel);
 
-      if (resolvedFile && !toPosix(path.relative(resolvedRoot, resolvedFile)).startsWith("../")) {
-        graph.get(relPath).add(targetRelPath);
-      }
-
-      const targetLayer = classifyClientLayer(targetRelPath);
-      if (targetLayer === "other" || targetLayer === "entrypoint") {
-        continue;
-      }
-
-      if (sourceLayer === "other") {
-        if (targetLayer === "adapters") {
+        if (!staysWithinSafeSubtree) {
           violations.push({
             scope: "client",
-            ruleId: "CLIENT_FORBIDDEN_LAYER_IMPORT",
+            ruleId: "CLIENT_UNSAFE_DYNAMIC_IMPORT",
             file: `${relPath}:${line}`,
-            target: `${specifier} -> ${targetRelPath}`,
-            reason: "Non-adapter module must not import from 'adapters/'.",
-            remediation: "Depend on a port interface in src/ports/** and assemble concrete adapters in src/main.ts or src/settings/main.ts.",
+            target: raw,
+            reason: `Non-literal ${kind} expression '${raw}' in layer '${sourceLayer}' cannot be statically verified against layer boundaries.`,
+            remediation:
+              "Use static string-literal imports within allowed layers, or wire dynamic loading inside src/main.ts / src/settings/main.ts.",
           });
         }
-        continue;
-      }
-
-      const allowedTargets = CLIENT_ALLOWED_LAYER_TARGETS[sourceLayer];
-      if (allowedTargets && !allowedTargets.has(targetLayer)) {
-        violations.push({
-          scope: "client",
-          ruleId: "CLIENT_FORBIDDEN_LAYER_IMPORT",
-          file: `${relPath}:${line}`,
-          target: `${specifier} -> ${targetRelPath}`,
-          reason: `Layer '${sourceLayer}' is forbidden from importing layer '${targetLayer}' (${kind} import).`,
-          remediation: `Allowed targets for '${sourceLayer}': [${Array.from(allowedTargets).join(", ")}].`,
-        });
       }
     }
   }
@@ -724,7 +796,8 @@ export function checkClientArchitecture(srcRoot) {
       file: cycle[0],
       target: cycle.join(" -> "),
       reason: `Circular module dependency detected: ${cycle.join(" -> ")}.`,
-      remediation: "Break the cycle by extracting shared contracts into src/types/** or src/ports/**, or moving orchestration upward.",
+      remediation:
+        "Break the cycle by extracting shared contracts into src/types/** or src/ports/**, or moving orchestration upward.",
     });
   }
 
@@ -964,7 +1037,6 @@ function expandRustUseTree(tree) {
       return noAlias ? [noAlias] : [];
     }
 
-    // Find matching closing brace
     let depth = 0;
     let braceEnd = -1;
     for (let i = braceStart; i < node.length; i += 1) {
@@ -1001,7 +1073,30 @@ function expandRustUseTree(tree) {
   return expand(cleaned);
 }
 
-const BACKEND_COMMON_FORBIDDEN_RULES = [
+function makeForbiddenRustLayerRule(forbiddenLayers, scopeDesc) {
+  const layerGroup = forbiddenLayers.join("|");
+  const useLayerRegex = new RegExp(`^(::)?(crate::|super::)*(${layerGroup})(::|$)`);
+  const modLayerSet = new Set(forbiddenLayers);
+  const inlinePatterns = forbiddenLayers.flatMap((layer) => [
+    new RegExp(`\\bcrate::${layer}(?:\\b|::)`),
+    new RegExp(`(?<![A-Za-z0-9_:])${layer}::`),
+  ]);
+
+  return {
+    id:
+      forbiddenLayers.includes("adapters") || forbiddenLayers.includes("entrypoints")
+        ? "BACKEND_FORBIDDEN_LAYER_DEPENDENCY"
+        : "BACKEND_DOMAIN_FORBIDDEN_LAYER",
+    label: forbiddenLayers.map((l) => `crate::${l}`).join(" / "),
+    matchUsePath: (p) => useLayerRegex.test(p),
+    matchModName: (m) => modLayerSet.has(m),
+    inlinePatterns,
+    reason: `${scopeDesc} must not depend on [${forbiddenLayers.join(", ")}].`,
+    remediation: `Respect the 5-layer backend dependency direction; keep ${scopeDesc} decoupled from [${forbiddenLayers.join(", ")}].`,
+  };
+}
+
+const BACKEND_CORE_PLATFORM_RULES = [
   {
     id: "BACKEND_FORBIDDEN_TAURI",
     label: "tauri:: / tauri_plugin_*",
@@ -1012,20 +1107,22 @@ const BACKEND_COMMON_FORBIDDEN_RULES = [
       p.startsWith("::tauri::") ||
       /^(:?:)?tauri_plugin_[A-Za-z0-9_]+(::|$)/.test(p),
     inlinePatterns: [/(?<![A-Za-z0-9_])tauri::/, /\btauri_plugin_[A-Za-z0-9_]+\b/],
-    reason: "Backend core layers (domain/providers/application) must not depend on Tauri runtime or plugins.",
-    remediation: "Keep Tauri types/plugins inside adapters/ and entrypoints/, exposed via providers/ traits.",
+    reason:
+      "Backend core layers (domain/providers/application) must not depend on Tauri runtime or plugins.",
+    remediation:
+      "Keep Tauri types/plugins inside adapters/ and entrypoints/, exposed via providers/ traits.",
   },
   {
     id: "BACKEND_FORBIDDEN_OS_SDK",
     label: "core_graphics / core_foundation / windows::",
-    matchUsePath: (p) =>
-      /^(::)?(core_graphics|core_foundation|windows)(::|$)/.test(p),
+    matchUsePath: (p) => /^(::)?(core_graphics|core_foundation|windows)(::|$)/.test(p),
     inlinePatterns: [
       /\bcore_graphics(?:\b|::)/,
       /\bcore_foundation(?:\b|::)/,
       /(?<![A-Za-z0-9_])windows::/,
     ],
-    reason: "Backend core layers must remain OS-SDK agnostic (no core_graphics/core_foundation/windows).",
+    reason:
+      "Backend core layers must remain OS-SDK agnostic (no core_graphics/core_foundation/windows).",
     remediation: "Move platform-specific OS bindings into adapters/ behind a providers/ trait.",
   },
   {
@@ -1037,50 +1134,83 @@ const BACKEND_COMMON_FORBIDDEN_RULES = [
     remediation: "Abstract persistence behind a providers/ trait implemented in adapters/.",
   },
   {
-    id: "BACKEND_FORBIDDEN_ADAPTERS_OR_ENTRYPOINTS",
-    label: "crate::adapters / crate::entrypoints / adapters:: / entrypoints::",
-    matchUsePath: (p) =>
-      /^(::)?(crate::|super::)*(adapters|entrypoints)(::|$)/.test(p),
-    inlinePatterns: [
-      /\bcrate::adapters(?:\b|::)/,
-      /\bcrate::entrypoints(?:\b|::)/,
-      /(?<![A-Za-z0-9_])adapters::/,
-      /(?<![A-Za-z0-9_])entrypoints::/,
-    ],
-    reason: "Core layers must never depend inward/upward on adapters or entrypoints.",
-    remediation: "Depend only on domain/ and providers/ contracts; inject adapters from composition.rs.",
-  },
-  {
     id: "BACKEND_FORBIDDEN_OS_CFG",
-    label: "#[cfg(target_os|windows|macos)] / cfg!(target_os|windows|macos)",
+    label: "#[cfg(...)] / #![cfg(...)] / cfg!(...)",
     matchUsePath: () => false,
     inlinePatterns: [],
     globalPatterns: [
-      /#\s*\[\s*cfg\s*\((?:[^()]*|\((?:[^()]*|\([^()]*\))*\))*\)/g,
+      /#\s*!?\s*\[\s*cfg(?:_attr)?\s*\((?:[^()]*|\((?:[^()]*|\([^()]*\))*\))*\)/g,
       /\bcfg!\s*\((?:[^()]*|\((?:[^()]*|\([^()]*\))*\))*\)/g,
     ],
     filterMatch: (text) => /\b(?:target_os|windows|macos)\b/.test(text),
-    reason: "Backend core layers (domain/providers/application) must contain zero OS conditional compilation or runtime OS branching.",
-    remediation: "Move OS-specific #[cfg(target_os)] / #[cfg(windows)] / cfg!(...) branches into adapters/ and composition.rs.",
+    reason:
+      "Backend core layers (domain/providers/application) must contain zero OS conditional compilation or runtime OS branching.",
+    remediation:
+      "Move OS-specific #[cfg(target_os)] / #![cfg(...)] / #[cfg(windows)] / cfg!(...) branches into adapters/ and composition.rs.",
   },
 ];
 
-const BACKEND_DOMAIN_FORBIDDEN_RULES = [
-  {
-    id: "BACKEND_DOMAIN_FORBIDDEN_LAYER",
-    label: "crate::providers / crate::application",
-    matchUsePath: (p) =>
-      /^(::)?(crate::|super::)*(providers|application)(::|$)/.test(p),
-    inlinePatterns: [
-      /\bcrate::providers(?:\b|::)/,
-      /\bcrate::application(?:\b|::)/,
-      /(?<![A-Za-z0-9_])providers::/,
-      /(?<![A-Za-z0-9_])application::/,
-    ],
-    reason: "Domain layer must stay pure and cannot import providers or application.",
-    remediation: "Keep domain/ self-contained; move orchestration to application/ and traits to providers/.",
-  },
-];
+const BACKEND_RULES_BY_LAYER = {
+  domain: [
+    ...BACKEND_CORE_PLATFORM_RULES,
+    {
+      id: "BACKEND_FORBIDDEN_ADAPTERS_OR_ENTRYPOINTS",
+      label: "crate::adapters / crate::entrypoints / crate::composition",
+      matchUsePath: (p) =>
+        /^(::)?(crate::|super::)*(adapters|entrypoints|composition)(::|$)/.test(p),
+      matchModName: (m) => m === "adapters" || m === "entrypoints" || m === "composition",
+      inlinePatterns: [
+        /\bcrate::adapters(?:\b|::)/,
+        /\bcrate::entrypoints(?:\b|::)/,
+        /\bcrate::composition(?:\b|::)/,
+        /(?<![A-Za-z0-9_:])adapters::/,
+        /(?<![A-Za-z0-9_:])entrypoints::/,
+        /(?<![A-Za-z0-9_:])composition::/,
+      ],
+      reason: "Domain layer must never depend on adapters, entrypoints, or composition.",
+      remediation: "Keep domain/ completely pure and self-contained.",
+    },
+    makeForbiddenRustLayerRule(["providers", "application"], "Domain layer"),
+  ],
+  providers: [
+    ...BACKEND_CORE_PLATFORM_RULES,
+    makeForbiddenRustLayerRule(
+      ["application", "adapters", "composition", "entrypoints"],
+      "Providers layer",
+    ),
+  ],
+  application: [
+    ...BACKEND_CORE_PLATFORM_RULES,
+    {
+      id: "BACKEND_FORBIDDEN_ADAPTERS_OR_ENTRYPOINTS",
+      label: "crate::adapters / crate::entrypoints / crate::composition",
+      matchUsePath: (p) =>
+        /^(::)?(crate::|super::)*(adapters|entrypoints|composition)(::|$)/.test(p),
+      matchModName: (m) => m === "adapters" || m === "entrypoints" || m === "composition",
+      inlinePatterns: [
+        /\bcrate::adapters(?:\b|::)/,
+        /\bcrate::entrypoints(?:\b|::)/,
+        /\bcrate::composition(?:\b|::)/,
+        /(?<![A-Za-z0-9_:])adapters::/,
+        /(?<![A-Za-z0-9_:])entrypoints::/,
+        /(?<![A-Za-z0-9_:])composition::/,
+      ],
+      reason:
+        "Application layer must never depend on adapters, entrypoints, or composition.",
+      remediation: "Depend only on domain/ and providers/ contracts; inject adapters from composition.rs.",
+    },
+  ],
+  adapters: [
+    makeForbiddenRustLayerRule(
+      ["application", "composition", "entrypoints"],
+      "Adapters layer",
+    ),
+  ],
+  entrypoints: [
+    makeForbiddenRustLayerRule(["adapters"], "Entrypoints layer"),
+  ],
+  composition: [],
+};
 
 function lineNumberAt(text, index) {
   let line = 1;
@@ -1094,10 +1224,8 @@ function inspectRustFile(source, layer, relPath) {
   const withoutCommentsAndStrings = stripRustCommentsAndStrings(source);
   const prodCode = stripRustCfgTestBlocks(withoutCommentsAndStrings);
 
-  const rules =
-    layer === "domain"
-      ? [...BACKEND_COMMON_FORBIDDEN_RULES, ...BACKEND_DOMAIN_FORBIDDEN_RULES]
-      : BACKEND_COMMON_FORBIDDEN_RULES;
+  const rules = BACKEND_RULES_BY_LAYER[layer] ?? [];
+  if (rules.length === 0) return [];
 
   const violations = [];
   const seen = new Set();
@@ -1116,11 +1244,21 @@ function inspectRustFile(source, layer, relPath) {
     });
   }
 
-  // 1. Check `use ...;` and `pub use ...;` statements (including multi-line brace trees)
+  // 1. Check `use ...;` and `pub use ...;` statements (exact keyword line number),
+  //    and mask matched `use ...;` spans from `nonUseCode` so Step 4 doesn't duplicate them.
+  const nonUseChars = prodCode.split("");
   const useRegex = /(?:^|[;\s{}])(?:pub(?:\s*\([^)]*\))?\s+)?use\s+([\s\S]*?);/g;
   let useMatch;
   while ((useMatch = useRegex.exec(prodCode)) !== null) {
-    const line = lineNumberAt(prodCode, useMatch.index);
+    const kwOffset = useMatch[0].search(/(?:pub\b|use\b)/);
+    const startOffset = useMatch.index + Math.max(0, kwOffset);
+    const endOffset = useMatch.index + useMatch[0].length;
+    for (let k = startOffset; k < endOffset; k += 1) {
+      if (nonUseChars[k] !== "\n") {
+        nonUseChars[k] = " ";
+      }
+    }
+    const line = lineNumberAt(prodCode, startOffset);
     const paths = expandRustUseTree(useMatch[1]);
     for (const p of paths) {
       for (const rule of rules) {
@@ -1130,8 +1268,23 @@ function inspectRustFile(source, layer, relPath) {
       }
     }
   }
+  const nonUseCode = nonUseChars.join("");
 
-  // 2. Check `extern crate ...;`
+  // 2. Check `mod <ident>;` / `mod <ident> {` declarations (exact keyword line number)
+  const modRegex = /(?:^|[;\s{}])(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*(?:;|\{)/g;
+  let modMatch;
+  while ((modMatch = modRegex.exec(prodCode)) !== null) {
+    const kwOffset = modMatch[0].search(/(?:pub\b|mod\b)/);
+    const line = lineNumberAt(prodCode, modMatch.index + Math.max(0, kwOffset));
+    const modName = modMatch[1];
+    for (const rule of rules) {
+      if (rule.matchModName && rule.matchModName(modName)) {
+        addViolation(rule, line, `mod ${modName}`);
+      }
+    }
+  }
+
+  // 3. Check `extern crate ...;`
   const externRegex = /\bextern\s+crate\s+([A-Za-z0-9_]+)/g;
   let externMatch;
   while ((externMatch = externRegex.exec(prodCode)) !== null) {
@@ -1144,8 +1297,8 @@ function inspectRustFile(source, layer, relPath) {
     }
   }
 
-  // 3. Check inline qualified path references line-by-line
-  const lines = prodCode.split("\n");
+  // 4. Check inline qualified path references line-by-line (outside `use` statements)
+  const lines = nonUseCode.split("\n");
   for (let idx = 0; idx < lines.length; idx += 1) {
     const lineText = lines[idx];
     const lineNum = idx + 1;
@@ -1159,7 +1312,7 @@ function inspectRustFile(source, layer, relPath) {
     }
   }
 
-  // 4. Check multi-line / attribute patterns across production code
+  // 5. Check multi-line / attribute patterns across production code
   for (const rule of rules) {
     if (!rule.globalPatterns) continue;
     for (const pattern of rule.globalPatterns) {
@@ -1179,7 +1332,8 @@ function inspectRustFile(source, layer, relPath) {
 }
 
 /**
- * Check Rust backend 4-layer boundaries under domain/, providers/, and application/.
+ * Check Rust backend 5-layer architecture boundaries across domain/, providers/,
+ * application/, adapters/, entrypoints/, and composition.
  */
 export function checkBackendArchitecture(tauriSrcRoot, options = {}) {
   const strict = options.strict ?? true;
@@ -1189,6 +1343,9 @@ export function checkBackendArchitecture(tauriSrcRoot, options = {}) {
     domain: 0,
     providers: 0,
     application: 0,
+    adapters: 0,
+    entrypoints: 0,
+    composition: 0,
   };
 
   if (!isDirectory(resolvedRoot)) {
@@ -1198,7 +1355,8 @@ export function checkBackendArchitecture(tauriSrcRoot, options = {}) {
       file: toPosix(resolvedRoot),
       target: resolvedRoot,
       reason: "Backend src-tauri/src directory does not exist.",
-      remediation: "Provide a valid app/src-tauri/src directory containing domain/, providers/, and application/.",
+      remediation:
+        "Provide a valid app/src-tauri/src directory containing domain/, providers/, and application/.",
     });
     return {
       ok: false,
@@ -1222,7 +1380,7 @@ export function checkBackendArchitecture(tauriSrcRoot, options = {}) {
           file: layer,
           target: toPosix(layerDir),
           reason: `Required backend architecture directory '${layer}/' is missing under ${toPosix(resolvedRoot)}.`,
-          remediation: `Create ${layer}/ with Rust modules according to the 4-layer backend architecture.`,
+          remediation: `Create ${layer}/ with Rust modules according to the backend layer architecture.`,
         });
       }
       continue;
@@ -1250,6 +1408,49 @@ export function checkBackendArchitecture(tauriSrcRoot, options = {}) {
       const relPath = toPosix(path.relative(resolvedRoot, filePath));
       const source = fs.readFileSync(filePath, "utf8");
       violations.push(...inspectRustFile(source, layer, relPath));
+    }
+  }
+
+  // Scan adapters/, entrypoints/, and composition when present
+  for (const layer of ["adapters", "entrypoints"]) {
+    const layerDir = path.join(resolvedRoot, layer);
+    if (!isDirectory(layerDir)) continue;
+    const rsFiles = collectFiles(layerDir, (_, name) => name.endsWith(".rs"));
+    layerCounts[layer] = rsFiles.length;
+    totalScanned += rsFiles.length;
+    if (rsFiles.length === 0 && strict) {
+      violations.push({
+        scope: "backend",
+        ruleId: "BACKEND_ZERO_FILES",
+        file: layer,
+        target: "0 .rs files",
+        reason: `Backend layer directory '${layer}/' exists but contains 0 .rs files.`,
+        remediation: `Add Rust source files to '${layer}/' or remove empty directory.`,
+      });
+      continue;
+    }
+    for (const filePath of rsFiles) {
+      const relPath = toPosix(path.relative(resolvedRoot, filePath));
+      const source = fs.readFileSync(filePath, "utf8");
+      violations.push(...inspectRustFile(source, layer, relPath));
+    }
+  }
+
+  const compositionFile = path.join(resolvedRoot, "composition.rs");
+  const compositionDir = path.join(resolvedRoot, "composition");
+  if (isFile(compositionFile)) {
+    layerCounts.composition += 1;
+    totalScanned += 1;
+    const source = fs.readFileSync(compositionFile, "utf8");
+    violations.push(...inspectRustFile(source, "composition", "composition.rs"));
+  } else if (isDirectory(compositionDir)) {
+    const rsFiles = collectFiles(compositionDir, (_, name) => name.endsWith(".rs"));
+    layerCounts.composition += rsFiles.length;
+    totalScanned += rsFiles.length;
+    for (const filePath of rsFiles) {
+      const relPath = toPosix(path.relative(resolvedRoot, filePath));
+      const source = fs.readFileSync(filePath, "utf8");
+      violations.push(...inspectRustFile(source, "composition", relPath));
     }
   }
 
@@ -1325,7 +1526,9 @@ function main() {
   console.log(
     `Architecture check PASSED: client=${result.client.scannedFiles} file(s), ` +
       `backend=${result.backend.scannedFiles} file(s) ` +
-      `(domain=${result.backend.layerCounts.domain}, providers=${result.backend.layerCounts.providers}, application=${result.backend.layerCounts.application}).`,
+      `(domain=${result.backend.layerCounts.domain}, providers=${result.backend.layerCounts.providers}, ` +
+      `application=${result.backend.layerCounts.application}, adapters=${result.backend.layerCounts.adapters}, ` +
+      `entrypoints=${result.backend.layerCounts.entrypoints}, composition=${result.backend.layerCounts.composition}).`,
   );
 }
 

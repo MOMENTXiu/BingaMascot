@@ -4,6 +4,7 @@ import fsRaw from "node:fs";
 import osRaw from "node:os";
 // @ts-ignore -- @types/node is not installed in devDependencies
 import pathRaw from "node:path";
+import { ESLint } from "eslint";
 import { afterEach, describe, expect, it } from "vitest";
 // @ts-ignore -- pure Node ESM gate script has no .d.ts (allowJs is off in tsconfig)
 import * as archCheckRaw from "../scripts/arch-check.mjs";
@@ -279,6 +280,103 @@ describe("架构门禁 - 客户端四层边界与环路检查", () => {
     expect(missingRes.ok).toBe(false);
     expect(missingRes.violations[0]?.ruleId).toBe("CLIENT_MISSING_ROOT");
   });
+
+  it("BUG-23: 拦截模板插值动态 import、非字面量 import、import.meta.glob 与反向导入装配入口", async () => {
+    const srcRoot = createFixtureTree({
+      "main.ts": `export const boot = () => {};`,
+      "settings/main.ts": `export const bootSettings = () => {};`,
+      "settings.ts": `export const bootLegacySettings = () => {};`,
+      "types/settings.ts": `export interface Settings { paused: boolean; }`,
+      "adapters/ipc.ts": `export const ipc = () => {};`,
+      "types/bad.ts": `
+        import { boot } from "../main";
+        export const x = boot;
+      `,
+      "ports/bad.ts": `
+        import { bootSettings } from "../settings/main";
+        export const x = bootSettings;
+      `,
+      "abilities/bad.ts": `
+        import { bootLegacySettings } from "../settings.ts";
+        const dynamicMod = "./other";
+        export async function load(layer: string) {
+          void bootLegacySettings;
+          await import(dynamicMod);
+          await import(\`../\${layer}/x\`);
+          return import.meta.glob("../*.ts");
+        }
+      `,
+      "activities/bad.ts": `
+        import type { Settings } from "../types/settings";
+        export const validGlob = import.meta.glob("../abilities/*.ts");
+        export async function bad(sub: string, s: Settings) {
+          void s;
+          await import(\`../adapters/\${sub}\`);
+          return import.meta.glob(["./sub/*.ts", "@tauri-apps/*"]);
+        }
+      `,
+      "presentation/bad.ts": `
+        export async function bad(sub: string) {
+          await import(\`@tauri-apps/\${sub}\`);
+          await import("@tauri-apps/" + sub);
+          return import.meta.glob("../adapters/*.ts");
+        }
+      `,
+      "adapters/badEntry.ts": `
+        import { boot } from "../main";
+        export const x = boot;
+      `,
+    });
+
+    const result = checkClientArchitecture(srcRoot);
+    expect(result.ok).toBe(false);
+
+    const byFile = (prefix: string) =>
+      result.violations.filter((v) => v.file.startsWith(prefix));
+
+    expect(byFile("types/bad.ts:").some((v) => v.ruleId === "CLIENT_FORBIDDEN_ENTRYPOINT_IMPORT")).toBe(true);
+    expect(byFile("ports/bad.ts:").some((v) => v.ruleId === "CLIENT_FORBIDDEN_ENTRYPOINT_IMPORT")).toBe(true);
+    expect(byFile("adapters/badEntry.ts:").some((v) => v.ruleId === "CLIENT_FORBIDDEN_ENTRYPOINT_IMPORT")).toBe(true);
+
+    expect(byFile("abilities/bad.ts:").some((v) => v.ruleId === "CLIENT_FORBIDDEN_ENTRYPOINT_IMPORT")).toBe(true);
+    expect(byFile("abilities/bad.ts:").some((v) => v.ruleId === "CLIENT_UNSAFE_DYNAMIC_IMPORT")).toBe(true);
+    expect(byFile("abilities/bad.ts:").some((v) => v.ruleId === "CLIENT_FORBIDDEN_LAYER_IMPORT")).toBe(true);
+
+    expect(byFile("activities/bad.ts:").some((v) => v.ruleId === "CLIENT_FORBIDDEN_LAYER_IMPORT")).toBe(true);
+    expect(byFile("activities/bad.ts:").some((v) => v.ruleId === "CLIENT_FORBIDDEN_TAURI_IMPORT")).toBe(true);
+    // valid ../types/settings and ../abilities/*.ts must NOT be flagged
+    expect(byFile("activities/bad.ts:").some((v) => v.target?.includes("types/settings"))).toBe(false);
+    expect(byFile("activities/bad.ts:").some((v) => v.target?.includes("abilities"))).toBe(false);
+
+    expect(
+      byFile("presentation/bad.ts:").filter((v) => v.ruleId === "CLIENT_FORBIDDEN_TAURI_IMPORT")
+        .length,
+    ).toBe(2);
+    expect(
+      byFile("presentation/bad.ts:").some((v) => v.ruleId === "CLIENT_FORBIDDEN_LAYER_IMPORT"),
+    ).toBe(true);
+
+    // ESLint parity check for dynamic import, glob, and entrypoint reverse import
+    const eslint = new ESLint();
+    const [presRes] = await eslint.lintText(
+      `import { boot } from "../main";\nexport async function f(s: string, p: string) {\n  void boot;\n  await import(\`@tauri-apps/\${s}\`);\n  await import(p);\n  return import.meta.glob("../adapters/*.ts");\n}\n`,
+      { filePath: "src/presentation/testProbe.ts" },
+    );
+    const archMsgs = presRes!.messages.filter(
+      (m) => m.ruleId === "arch/layer-boundaries" || m.ruleId === "no-restricted-imports",
+    );
+    expect(archMsgs.length).toBeGreaterThanOrEqual(4);
+
+    const [actOkRes] = await eslint.lintText(
+      `import type { Settings } from "../types/settings";\nexport const ok = (s: Settings) => s;\n`,
+      { filePath: "src/activities/testProbe.ts" },
+    );
+    expect(
+      actOkRes!.messages.filter(
+        (m) => m.ruleId === "arch/layer-boundaries" || m.ruleId === "no-restricted-imports",
+      ),
+    ).toEqual([]);
+  });
 });
 
 describe("架构门禁 - Rust 后端四层边界检查", () => {
@@ -454,5 +552,127 @@ describe("架构门禁 - Rust 后端四层边界检查", () => {
     });
     expect(combined.ok).toBe(true);
     expect(combined.violations).toEqual([]);
+  });
+
+  it("BUG-24: 校验 Rust 5 层完整依赖矩阵、#![cfg(...)] 内层属性与 use/mod 精确行号", () => {
+    const validRoot = createFixtureTree({
+      "domain/mod.rs": `pub struct Item;`,
+      "providers/mod.rs": `use crate::domain::Item; pub trait Store { fn load(&self) -> Item; }`,
+      "application/mod.rs": `use crate::providers::Store; pub fn exec(s: &dyn Store) { let _ = s.load(); }`,
+      "adapters/fs_store.rs": `
+        #![cfg(target_os = "macos")]
+        use crate::domain::Item;
+        use crate::providers::Store;
+        pub struct FsStore;
+        impl Store for FsStore {
+            fn load(&self) -> Item { let _ = std::fs::read("x"); Item }
+        }
+      `,
+      "entrypoints/commands.rs": `
+        use crate::composition::AppRuntime;
+        use crate::domain::Item;
+        pub fn cmd(_r: &AppRuntime) -> Item { Item }
+      `,
+      "composition.rs": `
+        use crate::adapters::fs_store::FsStore;
+        use crate::application::exec;
+        pub struct AppRuntime;
+        pub fn boot() { exec(&FsStore); }
+      `,
+    });
+
+    const validResult = checkBackendArchitecture(validRoot);
+    expect(validResult.ok).toBe(true);
+    expect(validResult.scannedFiles).toBe(6);
+
+    const invalidRoot = createFixtureTree({
+      "domain/exact.rs": [
+        "// line 1 comment",
+        "pub struct DomainType;",
+        "use std::fs;",
+        "use crate::composition::AppRuntime;",
+      ].join("\n"),
+      "domain/inner_cfg.rs": `#![cfg(target_os = "macos")]\npub struct Inner;`,
+      "providers/bad_provider.rs": [
+        "#![cfg(windows)]",
+        "use crate::application::Pipeline;",
+        "use crate::adapters::FsStore;",
+        "use crate::composition::AppRuntime;",
+        "use crate::entrypoints::commands;",
+      ].join("\n"),
+      "application/exact_mod.rs": [
+        "pub struct AppSvc;",
+        "",
+        "use crate::composition::AppRuntime;",
+        "mod adapters;",
+        "#[cfg_attr(target_os = \"macos\", allow(dead_code))]",
+        "pub fn f() {}",
+      ].join("\n"),
+      "adapters/reverse_bad.rs": [
+        "use crate::application::Pipeline;",
+        "use crate::composition::AppRuntime;",
+        "use crate::entrypoints::commands;",
+      ].join("\n"),
+      "entrypoints/bad_cmd.rs": `use crate::adapters::FsStore;`,
+    });
+
+    const badResult = checkBackendArchitecture(invalidRoot);
+    expect(badResult.ok).toBe(false);
+
+    // Exact line numbers (no off-by-one from leading newline!)
+    expect(
+      badResult.violations.some(
+        (v) => v.file === "domain/exact.rs:3" && v.ruleId === "BACKEND_FORBIDDEN_STD_FS",
+      ),
+    ).toBe(true);
+    expect(
+      badResult.violations.some(
+        (v) =>
+          v.file === "domain/exact.rs:4" &&
+          v.ruleId === "BACKEND_FORBIDDEN_ADAPTERS_OR_ENTRYPOINTS",
+      ),
+    ).toBe(true);
+    expect(
+      badResult.violations.some(
+        (v) => v.file === "application/exact_mod.rs:3" && v.target === "use crate::composition::AppRuntime",
+      ),
+    ).toBe(true);
+    expect(
+      badResult.violations.some(
+        (v) => v.file === "application/exact_mod.rs:4" && v.target === "mod adapters",
+      ),
+    ).toBe(true);
+
+    // Inner #![cfg(...)] and #[cfg_attr(...)]
+    expect(
+      badResult.violations.some(
+        (v) => v.file === "domain/inner_cfg.rs:1" && v.ruleId === "BACKEND_FORBIDDEN_OS_CFG",
+      ),
+    ).toBe(true);
+    expect(
+      badResult.violations.some(
+        (v) => v.file === "providers/bad_provider.rs:1" && v.ruleId === "BACKEND_FORBIDDEN_OS_CFG",
+      ),
+    ).toBe(true);
+    expect(
+      badResult.violations.some(
+        (v) => v.file === "application/exact_mod.rs:5" && v.ruleId === "BACKEND_FORBIDDEN_OS_CFG",
+      ),
+    ).toBe(true);
+
+    // 5-layer reverse dependencies
+    expect(
+      badResult.violations.filter((v) => v.file.startsWith("providers/bad_provider.rs:")).length,
+    ).toBeGreaterThanOrEqual(5);
+    expect(
+      badResult.violations.filter((v) => v.file.startsWith("adapters/reverse_bad.rs:")).length,
+    ).toBe(3);
+    expect(
+      badResult.violations.some(
+        (v) =>
+          v.file === "entrypoints/bad_cmd.rs:1" &&
+          v.ruleId === "BACKEND_FORBIDDEN_LAYER_DEPENDENCY",
+      ),
+    ).toBe(true);
   });
 });
