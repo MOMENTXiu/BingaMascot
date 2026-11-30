@@ -116,6 +116,7 @@ export class PetSessionActivity {
   private attachedPetRef: PetActor | null = null;
   private attachedBingoRef: BingoAPI | null = null;
   private hasStarted = false;
+  private syncPacksGen = 0;
   private raf = 0;
   private disposed = false;
   private visible = true;
@@ -163,6 +164,11 @@ export class PetSessionActivity {
 
   async start(): Promise<void> {
     if (this.disposed) return;
+    this.characterStage.setOnActorChange(() => {
+      if (this.disposed || !this.hasStarted) return;
+      this.syncGlobalPetHooks();
+      this.notifyStageAndBreed();
+    });
     const assetsReady = this.characterStage.init();
 
     // 先建立事件监听，再拉取 getState() 快照，避免启动空档期漏掉托盘设置/显隐事件
@@ -227,6 +233,7 @@ export class PetSessionActivity {
 
     await this.inputProvider.start();
     if (this.disposed) {
+      this.characterStage.setOnActorChange(undefined);
       this.inputProvider.stop();
       return;
     }
@@ -242,6 +249,19 @@ export class PetSessionActivity {
     this.syncGlobalPetHooks();
     if (this.disposed) return;
 
+    // 若启动时选择的自定义包在 start() 收尾期间仍在进行异步水合，确保完成后立即同步全局句柄
+    if (!this.characterStage.activeActor()?.isReady()) {
+      void this.characterStage
+        .getRegistry()
+        .ensureActorInitialized(this.characterStage.getBreed())
+        .catch(() => {})
+        .finally(() => {
+          if (this.disposed || !this.hasStarted) return;
+          this.syncGlobalPetHooks();
+          this.notifyStageAndBreed();
+        });
+    }
+
     if (typeof requestAnimationFrame === "function") {
       this.lastTick = performance.now();
       this.loop(this.lastTick);
@@ -250,17 +270,18 @@ export class PetSessionActivity {
 
   private async syncInstalledPacks(): Promise<void> {
     if (!this.petPackGateway || this.disposed) return;
+    const gen = ++this.syncPacksGen;
     try {
       const packs = await this.petPackGateway.listPacks();
-      if (this.disposed) return;
+      if (this.disposed || gen !== this.syncPacksGen) return;
       await this.characterStage.syncPacks(packs, (id) => this.petPackGateway!.readPack(id));
-      if (this.disposed) return;
+      if (this.disposed || gen !== this.syncPacksGen) return;
       const curBreed = this.characterStage.getBreed();
       if (!this.characterStage.getRegistry().has(curBreed)) {
         this.settings = { ...this.settings, breed: "bingo" };
         this.characterStage.selectBreed("bingo", false);
       }
-      this.syncGlobalPetHooks();
+      if (this.hasStarted) this.syncGlobalPetHooks();
       this.notifyStageAndBreed();
     } catch (err) {
       console.warn("同步宠物包注册表失败", err);
@@ -927,6 +948,7 @@ export class PetSessionActivity {
     this.attachedBingoRef = null;
     this.attachedDebugRef = null;
     this.draggingActor = null;
+    this.characterStage.setOnActorChange(undefined);
     this.inputProvider.stop();
     this.sound.dispose();
     this.characterStage.dispose();

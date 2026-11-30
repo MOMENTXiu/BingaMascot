@@ -16,7 +16,25 @@ import {
 const DB_NAME = "rea-clack-pet-packs";
 const STORE_NAME = "packs";
 const LOCAL_STORAGE_KEY = "rea-clack-pet-packs-v1";
-const BROADCAST_CHANNEL = "rea-clack-pet-packs";
+const BROADCAST_CHANNEL = "rea-clack-preview-pet-packs";
+
+function getSafeLocalStorage(): Storage | null {
+  try {
+    if (typeof globalThis === "undefined") return null;
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function getSafeIndexedDb(): IDBFactory | null {
+  try {
+    if (typeof globalThis === "undefined") return null;
+    return globalThis.indexedDB ?? null;
+  } catch {
+    return null;
+  }
+}
 
 interface StoredPackRecord {
   id: string;
@@ -158,7 +176,30 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     if (typeof BroadcastChannel !== "undefined") {
       try {
         this.channel = new BroadcastChannel(BROADCAST_CHANNEL);
-        this.channel.onmessage = () => this.emitOwnListeners();
+        this.channel.onmessage = (ev: MessageEvent) => {
+          const data = ev?.data as
+            | {
+                type?: string;
+                storageKey?: string;
+                degraded?: boolean;
+                records?: Array<[string, StoredPackRecord]>;
+              }
+            | undefined;
+          if (
+            data?.type === "sync" &&
+            (!data.storageKey || data.storageKey === this.storageKey) &&
+            Array.isArray(data.records)
+          ) {
+            this.shared.records.clear();
+            for (const [k, v] of data.records) {
+              this.shared.records.set(k, v);
+            }
+            if (data.degraded || !getSafeLocalStorage()) {
+              this.shared.degraded = true;
+            }
+          }
+          this.emitOwnListeners();
+        };
       } catch {
         this.channel = null;
       }
@@ -180,7 +221,12 @@ export class PreviewPetPackAdapter implements PetPackGateway {
   private broadcastChanged(): void {
     for (const cb of this.shared.listeners) cb();
     try {
-      this.channel?.postMessage({ type: "changed" });
+      this.channel?.postMessage({
+        type: "sync",
+        storageKey: this.storageKey,
+        degraded: this.shared.degraded || !getSafeLocalStorage(),
+        records: Array.from(this.shared.records.entries()),
+      });
     } catch {
       // 忽略关闭后的通道异常
     }
@@ -188,13 +234,14 @@ export class PreviewPetPackAdapter implements PetPackGateway {
 
   private openDb(): Promise<IDBDatabase | null> {
     if (this.dbPromise) return this.dbPromise;
-    if (typeof indexedDB === "undefined") {
+    const idb = getSafeIndexedDb();
+    if (!idb) {
       this.dbPromise = Promise.resolve(null);
       return this.dbPromise;
     }
     this.dbPromise = new Promise((resolve) => {
       try {
-        const req = indexedDB.open(DB_NAME, 1);
+        const req = idb.open(DB_NAME, 1);
         req.onupgradeneeded = () => {
           const db = req.result;
           if (!db.objectStoreNames.contains(STORE_NAME)) {
@@ -211,11 +258,12 @@ export class PreviewPetPackAdapter implements PetPackGateway {
   }
 
   private readLocalStorageMap(): Map<string, StoredPackRecord> {
-    if (typeof localStorage === "undefined" || this.shared.degraded) {
+    const storage = getSafeLocalStorage();
+    if (!storage || this.shared.degraded) {
       return new Map(this.shared.records);
     }
     try {
-      const raw = localStorage.getItem(this.storageKey);
+      const raw = storage.getItem(this.storageKey);
       if (!raw) return new Map(this.shared.records);
       const parsed = JSON.parse(raw) as Record<string, StoredPackRecord>;
       const loaded = new Map(Object.entries(parsed));
@@ -231,12 +279,13 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     const snapshot = Array.from(map.entries());
     this.shared.records.clear();
     for (const [k, v] of snapshot) this.shared.records.set(k, v);
-    if (typeof localStorage === "undefined") return;
+    const storage = getSafeLocalStorage();
+    if (!storage) return;
     try {
-      localStorage.setItem(this.storageKey, JSON.stringify(Object.fromEntries(snapshot)));
+      storage.setItem(this.storageKey, JSON.stringify(Object.fromEntries(snapshot)));
       this.shared.degraded = false;
     } catch {
-      // 超过 localStorage 配额时切换为跨实例共享内存权威视图，防止后续读取返回过期持久化快照
+      // 超过 localStorage 配额或被安全策略阻止时切换为跨实例共享内存权威视图
       this.shared.degraded = true;
     }
   }
@@ -284,6 +333,7 @@ export class PreviewPetPackAdapter implements PetPackGateway {
       this.writeLocalStorageMap(map);
       return;
     }
+    this.shared.records.set(record.id, record);
     await new Promise<void>((resolve, reject) => {
       try {
         const tx = db.transaction(STORE_NAME, "readwrite");
@@ -304,6 +354,7 @@ export class PreviewPetPackAdapter implements PetPackGateway {
       this.writeLocalStorageMap(map);
       return;
     }
+    this.shared.records.delete(id);
     await new Promise<void>((resolve, reject) => {
       try {
         const tx = db.transaction(STORE_NAME, "readwrite");
