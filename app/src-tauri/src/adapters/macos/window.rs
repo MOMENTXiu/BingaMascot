@@ -7,8 +7,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tauri::{ActivationPolicy, App, AppHandle, WebviewWindow};
+use tauri::{ActivationPolicy, App, AppHandle, LogicalPosition, Monitor, WebviewWindow};
 
+use crate::adapters::window_adapter::{compute_primary_center_logical_pos, WINDOW_H, WINDOW_W};
 use crate::domain::error::AppError;
 use crate::domain::settings::Settings;
 
@@ -38,6 +39,34 @@ pub(crate) fn apply_input_settings(_app: &AppHandle, _settings: &Settings) -> Re
     Ok(())
 }
 
+/// macOS 使用全局逻辑点坐标居中到主显示器。
+pub(crate) fn position_main_window_centered(
+    win: &WebviewWindow,
+    monitor: &Monitor,
+) -> Result<(), AppError> {
+    let mpos = monitor.position();
+    let msize = monitor.size();
+    let mscale = monitor.scale_factor();
+    let win_logical = win
+        .outer_size()
+        .ok()
+        .and_then(|sz| {
+            win.scale_factor().ok().map(|ws| {
+                let s = if ws > 0.0 && ws.is_finite() { ws } else { 1.0 };
+                (f64::from(sz.width) / s, f64::from(sz.height) / s)
+            })
+        })
+        .unwrap_or((WINDOW_W, WINDOW_H));
+    let (x, y) = compute_primary_center_logical_pos(
+        (mpos.x, mpos.y),
+        (msize.width, msize.height),
+        mscale,
+        win_logical,
+    );
+    win.set_position(LogicalPosition::new(x, y))
+        .map_err(|e| AppError::Window(e.to_string()))
+}
+
 /// 若当前可执行文件位于 `<App>.app/Contents/MacOS/<bin>`，解析返回 `<App>.app` 包路径；否则回退原路径。
 pub(crate) fn resolve_macos_restart_target(exe_path: &Path) -> PathBuf {
     if let Some(macos_dir) = exe_path.parent() {
@@ -60,32 +89,94 @@ fn is_app_bundle(path: &Path) -> bool {
     path.extension().and_then(|s| s.to_str()) == Some("app")
 }
 
-fn validate_restart_prerequisites(target: &Path, shell_path: &Path) -> Result<(), AppError> {
+fn ensure_executable_file(path: &Path, label: &str) -> Result<(), AppError> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| AppError::Window(format!("无法访问{label} {}: {e}", path.display())))?;
+    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+        return Err(AppError::Window(format!(
+            "{label}不可执行: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn extract_plist_bundle_executable(plist_xml: &str) -> Option<String> {
+    let key_idx = plist_xml.find("<key>CFBundleExecutable</key>")?;
+    let after_key = &plist_xml[key_idx + "<key>CFBundleExecutable</key>".len()..];
+    let start_tag = after_key.find("<string>")?;
+    let value_start = start_tag + "<string>".len();
+    let end_tag = after_key[value_start..].find("</string>")?;
+    let name = after_key[value_start..value_start + end_tag].trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn validate_app_bundle_executable(bundle_dir: &Path) -> Result<(), AppError> {
+    let macos_dir = bundle_dir.join("Contents").join("MacOS");
+    if !macos_dir.is_dir() {
+        return Err(AppError::Window(format!(
+            "应用包缺少 Contents/MacOS 目录: {}",
+            bundle_dir.display()
+        )));
+    }
+
+    let info_plist = bundle_dir.join("Contents").join("Info.plist");
+    if let Ok(plist_text) = std::fs::read_to_string(&info_plist) {
+        if let Some(exec_name) = extract_plist_bundle_executable(&plist_text) {
+            let exec_path = macos_dir.join(exec_name);
+            return ensure_executable_file(&exec_path, "应用包主可执行文件");
+        }
+    }
+
+    // Info.plist 为二进制 plist 或无 XML 字段时，核实 Contents/MacOS 内至少存在一个可执行文件
+    let entries = std::fs::read_dir(&macos_dir)
+        .map_err(|e| AppError::Window(format!("无法读取 {}: {e}", macos_dir.display())))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if ensure_executable_file(&p, "应用包可执行文件").is_ok() {
+            return Ok(());
+        }
+    }
+
+    Err(AppError::Window(format!(
+        "应用包内未找到可执行二进制: {}",
+        macos_dir.display()
+    )))
+}
+
+fn validate_restart_prerequisites(
+    target: &Path,
+    shell_path: &Path,
+    open_path: &Path,
+) -> Result<(), AppError> {
     if !target.exists() {
         return Err(AppError::Window(format!(
             "重启目标不存在: {}",
             target.display()
         )));
     }
-    let meta = std::fs::metadata(shell_path).map_err(|e| {
-        AppError::Window(format!("无法访问脚本解释器 {}: {e}", shell_path.display()))
-    })?;
-    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
-        return Err(AppError::Window(format!(
-            "脚本解释器不可执行: {}",
-            shell_path.display()
-        )));
+    ensure_executable_file(shell_path, "脚本解释器")?;
+    if is_app_bundle(target) {
+        validate_app_bundle_executable(target)?;
+        ensure_executable_file(open_path, "LaunchServices 启动器")?;
+    } else {
+        ensure_executable_file(target, "目标可执行文件")?;
     }
     Ok(())
 }
 
-/// macOS 脱离进程组延迟重启：先预检与加一次性受理锁，仅确认旧 PID 完全退出释放 single-instance 锁后再拉起新实例；若等待超时则放弃二次拉起。
+/// macOS 脱离进程组延迟重启：先深度预检与加一次性受理锁，仅确认旧 PID 完全退出释放 single-instance 锁后再拉起新实例；超时直接 `exit 1` 放弃拉起并记录 syslog。
 pub(crate) fn restart_app(app: &AppHandle) -> Result<(), AppError> {
     let exe =
         std::env::current_exe().map_err(|e| AppError::Window(format!("无法定位应用路径: {e}")))?;
     let target = resolve_macos_restart_target(&exe);
     let shell_path = Path::new("/bin/sh");
-    validate_restart_prerequisites(&target, shell_path)?;
+    let open_path = Path::new("/usr/bin/open");
+    validate_restart_prerequisites(&target, shell_path, open_path)?;
 
     if RESTART_REQUESTED.swap(true, Ordering::AcqRel) {
         return Err(AppError::Window("应用已在重启中，请勿重复操作".into()));
@@ -98,8 +189,8 @@ pub(crate) fn restart_app(app: &AppHandle) -> Result<(), AppError> {
         "binary"
     };
 
-    // 确认旧 PID 退出后才短暂延时并拉起目标；等待超时直接退出避免撞锁
-    let script = r#"pid="$1"; mode="$2"; target="$3"; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 40 ]; do sleep 0.1; i=$((i+1)); done; if kill -0 "$pid" 2>/dev/null; then exit 0; fi; sleep 0.15; if [ "$mode" = "bundle" ]; then /usr/bin/open -n "$target" || /usr/bin/open "$target"; else "$target" >/dev/null 2>&1 & fi"#;
+    // 确认旧 PID 退出后才短暂延时并拉起目标；等待超时直接 exit 1 不盲目撞锁，失败写 syslog
+    let script = r#"pid="$1"; mode="$2"; target="$3"; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 40 ]; do sleep 0.1; i=$((i+1)); done; if kill -0 "$pid" 2>/dev/null; then /usr/bin/logger -t rea-clack-pet "restart aborted: old pid $pid did not exit in time"; exit 1; fi; sleep 0.15; if [ "$mode" = "bundle" ]; then err=$(/usr/bin/open -n "$target" 2>&1 || /usr/bin/open "$target" 2>&1); rc=$?; else "$target" >/dev/null 2>&1 & rc=$?; err="binary spawn failed"; fi; if [ "$rc" -ne 0 ]; then /usr/bin/logger -t rea-clack-pet "restart launch failed ($rc): $err"; exit 1; fi"#;
     if let Err(err) = Command::new(shell_path)
         .arg("-c")
         .arg(script)
@@ -152,10 +243,61 @@ mod tests {
     }
 
     #[test]
-    fn validate_restart_prerequisites_rejects_missing_target() {
+    fn validate_restart_prerequisites_checks_bundle_inner_binary_and_permissions() {
         let missing = Path::new("/nonexistent/REA Clack Pet.app");
-        let err = validate_restart_prerequisites(missing, Path::new("/bin/sh"))
-            .expect_err("missing target must fail preflight");
-        assert!(matches!(err, AppError::Window(_)));
+        assert!(matches!(
+            validate_restart_prerequisites(
+                missing,
+                Path::new("/bin/sh"),
+                Path::new("/usr/bin/open")
+            ),
+            Err(AppError::Window(_))
+        ));
+
+        let base = std::env::temp_dir().join(format!("rea_restart_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let app_dir = base.join("TestPet.app");
+        let contents = app_dir.join("Contents");
+        let macos_dir = contents.join("MacOS");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        std::fs::write(
+            contents.join("Info.plist"),
+            r#"<plist><dict><key>CFBundleExecutable</key><string>rea-clack-pet</string></dict></plist>"#,
+        )
+        .unwrap();
+
+        // 1. 缺少 Contents/MacOS/rea-clack-pet 时必须拒绝
+        assert!(matches!(
+            validate_restart_prerequisites(
+                &app_dir,
+                Path::new("/bin/sh"),
+                Path::new("/usr/bin/open")
+            ),
+            Err(AppError::Window(_))
+        ));
+
+        // 2. 存在但无 +x 执行权限（0o644）时必须拒绝
+        let bin_path = macos_dir.join("rea-clack-pet");
+        std::fs::write(&bin_path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            validate_restart_prerequisites(
+                &app_dir,
+                Path::new("/bin/sh"),
+                Path::new("/usr/bin/open")
+            ),
+            Err(AppError::Window(_))
+        ));
+
+        // 3. 赋予 +x 执行权限（0o755）后通过预检
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_restart_prerequisites(
+            &app_dir,
+            Path::new("/bin/sh"),
+            Path::new("/usr/bin/open")
+        )
+        .is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

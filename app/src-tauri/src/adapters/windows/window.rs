@@ -5,11 +5,12 @@
 use core::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tauri::{App, AppHandle, WebviewWindow};
+use tauri::{App, AppHandle, Monitor, PhysicalPosition, PhysicalSize, WebviewWindow};
 use windows::core::w;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
+use crate::adapters::window_adapter::{compute_primary_center_physical_pos, WINDOW_H, WINDOW_W};
 use crate::adapters::windows::input;
 use crate::domain::error::AppError;
 use crate::domain::settings::Settings;
@@ -50,12 +51,45 @@ pub(crate) fn cursor_scale(win: &WebviewWindow) -> Option<f64> {
     win.scale_factor().ok()
 }
 
+/// Windows 虚拟桌面采用物理像素坐标系：结合主屏物理原点、主屏物理尺寸与窗口物理尺寸居中定位。
+pub(crate) fn position_main_window_centered(
+    win: &WebviewWindow,
+    monitor: &Monitor,
+) -> Result<(), AppError> {
+    let mpos = monitor.position();
+    let msize = monitor.size();
+    let mscale = monitor.scale_factor();
+    let win_phys = win.outer_size().unwrap_or_else(|_| {
+        let s = if mscale > 0.0 && mscale.is_finite() {
+            mscale
+        } else {
+            1.0
+        };
+        PhysicalSize::new((WINDOW_W * s).round() as u32, (WINDOW_H * s).round() as u32)
+    });
+    let (x, y) = compute_primary_center_physical_pos(
+        (mpos.x, mpos.y),
+        (msize.width, msize.height),
+        (win_phys.width, win_phys.height),
+    );
+    win.set_position(PhysicalPosition::new(x, y))
+        .map_err(|e| AppError::Window(e.to_string()))
+}
+
 pub(crate) fn apply_input_settings(app: &AppHandle, settings: &Settings) -> Result<(), AppError> {
     input::apply_flags(settings.privacy_mode, settings.paused);
     input::apply_enabled(app, settings.input_sync_enabled)
 }
 
 pub(crate) fn restart_app(app: &AppHandle) -> Result<(), AppError> {
+    let exe =
+        std::env::current_exe().map_err(|e| AppError::Window(format!("无法定位应用路径: {e}")))?;
+    if !exe.is_file() {
+        return Err(AppError::Window(format!(
+            "重启目标不存在: {}",
+            exe.display()
+        )));
+    }
     if RESTART_REQUESTED.swap(true, Ordering::AcqRel) {
         return Err(AppError::Window("应用已在重启中，请勿重复操作".into()));
     }

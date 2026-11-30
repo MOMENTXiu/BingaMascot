@@ -81,9 +81,11 @@ impl PermissionPipeline {
             self.tray.is_mono_mode(),
             can_open_privacy_settings,
         );
+        let health_revision = panel_status.map_or(0, |s| s.revision);
         if let Err(err) = self.tray.sync_health(
             settings,
             listener_running,
+            health_revision,
             can_open_privacy_settings,
             health,
         ) {
@@ -195,6 +197,7 @@ mod tests {
     struct MockTray {
         icons: Mutex<Vec<TrayIconState>>,
         tooltips: Mutex<Vec<String>>,
+        health_revisions: Mutex<Vec<u64>>,
         mono: AtomicBool,
         running: AtomicBool,
     }
@@ -204,6 +207,7 @@ mod tests {
             Self {
                 icons: Mutex::new(Vec::new()),
                 tooltips: Mutex::new(Vec::new()),
+                health_revisions: Mutex::new(Vec::new()),
                 mono: AtomicBool::new(false),
                 running: AtomicBool::new(true),
             }
@@ -219,10 +223,12 @@ mod tests {
             &self,
             _fallback_settings: &Settings,
             listener_running: bool,
+            health_revision: u64,
             _can_open_privacy_settings: bool,
             health: TrayHealthPresentation,
         ) -> Result<(), AppError> {
             self.running.store(listener_running, Ordering::Relaxed);
+            self.health_revisions.lock().unwrap().push(health_revision);
             self.icons.lock().unwrap().push(health.icon_state);
             self.tooltips
                 .lock()
@@ -234,6 +240,9 @@ mod tests {
             Ok(())
         }
         fn apply_status_override(&self, _state: TrayIconState) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn on_system_theme_changed(&self, _light_monochrome: bool) -> Result<(), AppError> {
             Ok(())
         }
         fn is_mono_mode(&self) -> bool {

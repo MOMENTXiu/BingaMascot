@@ -84,7 +84,7 @@ impl Settings {
     }
 }
 
-/// 纯函数：逐字段校验并合并 JSON 补丁，再执行范围钳制与枚举回落；单个坏字段不会连累同补丁内的合法字段。
+/// 纯函数：逐字段校验并合并 JSON 补丁；无效类型/越界枚举保留现值而不覆写，有效数值按约定范围钳制。
 pub(crate) fn merge_patch(current: &Settings, patch: &serde_json::Value) -> (Settings, bool) {
     let mut out = current.clone();
     let Some(pat) = patch.as_object() else {
@@ -95,7 +95,7 @@ pub(crate) fn merge_patch(current: &Settings, patch: &serde_json::Value) -> (Set
     };
 
     for (k, v) in pat {
-        if !cur.contains_key(k) {
+        if !cur.contains_key(k) || k == "schemaVersion" {
             continue;
         }
         // 音量字段与前端一致：拒绝小数（如 50.5），但对超出 i32 的大整数（如 5000000000）按 i64/u64 钳制到 0..=100
@@ -104,6 +104,39 @@ pub(crate) fn merge_patch(current: &Settings, patch: &serde_json::Value) -> (Set
                 cur.insert(k.clone(), serde_json::json!(n.clamp(0, 100)));
             } else if let Some(u) = v.as_u64() {
                 cur.insert(k.clone(), serde_json::json!(u.min(100)));
+            }
+            continue;
+        }
+        // IPC 补丁遇到非法枚举值时保留 current 原值，绝不回落默认值覆盖用户当前合法配置
+        if k == "keyboardTone" {
+            if let Some(s) = v.as_str() {
+                if is_valid_keyboard_tone(s) {
+                    cur.insert(k.clone(), serde_json::json!(s));
+                }
+            }
+            continue;
+        }
+        if k == "mouseTone" {
+            if let Some(s) = v.as_str() {
+                if is_valid_mouse_tone(s) {
+                    cur.insert(k.clone(), serde_json::json!(s));
+                }
+            }
+            continue;
+        }
+        if k == "breed" {
+            if let Some(s) = v.as_str() {
+                if is_valid_breed(s) {
+                    cur.insert(k.clone(), serde_json::json!(s));
+                }
+            }
+            continue;
+        }
+        if k == "scale" {
+            if let Some(n) = v.as_f64() {
+                if n.is_finite() {
+                    cur.insert(k.clone(), serde_json::json!(n.clamp(0.65, 1.40)));
+                }
             }
             continue;
         }
@@ -123,7 +156,19 @@ pub(crate) fn merge_patch(current: &Settings, patch: &serde_json::Value) -> (Set
     (out, changed)
 }
 
-/// 纯函数：数值范围钳制与枚举回落
+fn is_valid_keyboard_tone(s: &str) -> bool {
+    matches!(s, "mx-clear" | "mx-blue")
+}
+
+fn is_valid_mouse_tone(s: &str) -> bool {
+    matches!(s, "crisp" | "g502")
+}
+
+fn is_valid_breed(s: &str) -> bool {
+    matches!(s, "bingo" | "black" | "siamese" | "huangzongzi")
+}
+
+/// 纯函数：磁盘加载损坏修复与数值范围钳制（非法枚举回落默认值）
 pub(crate) fn sanitize(mut s: Settings) -> Settings {
     s.keyboard_volume = s.keyboard_volume.clamp(0, 100);
     s.mouse_volume = s.mouse_volume.clamp(0, 100);
@@ -131,16 +176,13 @@ pub(crate) fn sanitize(mut s: Settings) -> Settings {
         s.scale = 1.0;
     }
     s.scale = s.scale.clamp(0.65, 1.40);
-    if !matches!(s.keyboard_tone.as_str(), "mx-clear" | "mx-blue") {
+    if !is_valid_keyboard_tone(&s.keyboard_tone) {
         s.keyboard_tone = "mx-clear".into();
     }
-    if !matches!(s.mouse_tone.as_str(), "crisp" | "g502") {
+    if !is_valid_mouse_tone(&s.mouse_tone) {
         s.mouse_tone = "crisp".into();
     }
-    if !matches!(
-        s.breed.as_str(),
-        "bingo" | "black" | "siamese" | "huangzongzi"
-    ) {
+    if !is_valid_breed(&s.breed) {
         s.breed = "bingo".into();
     }
     s.schema_version = SETTINGS_SCHEMA_VERSION;
@@ -210,5 +252,25 @@ mod tests {
         assert!(clamped_changed);
         assert_eq!(clamped.keyboard_volume, 100);
         assert_eq!(clamped.mouse_volume, 0);
+
+        // 非法枚举在 merge_patch 中必须保留当前合法值而非回落默认 bingo
+        let siamese_base = Settings {
+            breed: "siamese".into(),
+            keyboard_tone: "mx-blue".into(),
+            mouse_tone: "g502".into(),
+            ..Settings::default()
+        };
+        let invalid_enum_patch = serde_json::json!({
+            "breed": "unknown",
+            "keyboardTone": "bad-tone",
+            "mouseTone": "bad-mouse",
+            "paused": true
+        });
+        let (preserved, preserved_changed) = siamese_base.merged_with(&invalid_enum_patch);
+        assert!(preserved_changed);
+        assert_eq!(preserved.breed, "siamese");
+        assert_eq!(preserved.keyboard_tone, "mx-blue");
+        assert_eq!(preserved.mouse_tone, "g502");
+        assert!(preserved.paused);
     }
 }

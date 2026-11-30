@@ -38,8 +38,16 @@ impl SettingsNotifier for TauriRuntime {
 
 impl WindowController for TauriRuntime {
     fn apply_settings(&self, settings: &Settings) -> Result<(), AppError> {
-        window_adapter::apply_main_window_settings(&self.app, settings)?;
-        crate::adapters::platform::window::apply_input_settings(&self.app, settings)
+        // 两个本地副作用必须独立执行，绝不因窗口置顶失败而跳过输入设置应用
+        let win_res = window_adapter::apply_main_window_settings(&self.app, settings);
+        let input_res =
+            crate::adapters::platform::window::apply_input_settings(&self.app, settings);
+        match (win_res, input_res) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(w), Ok(())) => Err(w),
+            (Ok(()), Err(i)) => Err(i),
+            (Err(w), Err(i)) => Err(AppError::Window(format!("{w}; {i}"))),
+        }
     }
 
     fn is_main_visible(&self) -> Result<bool, AppError> {
