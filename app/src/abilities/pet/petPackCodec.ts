@@ -70,6 +70,30 @@ function isPlainRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function isFiniteNumberArray(v: unknown): v is number[] {
+  return Array.isArray(v) && v.every((item) => isFiniteNumber(item));
+}
+
+function isFiniteNumberRecord(v: unknown): v is Record<string, number> {
+  if (!isPlainRecord(v)) return false;
+  return Object.values(v).every((item) => isFiniteNumber(item));
+}
+
+const VALID_EXPRESSION_BLENDS = new Set(["overwrite", "add", "multiply"]);
+
+function isValidExpressionRecord(v: unknown): boolean {
+  if (!isPlainRecord(v)) return false;
+  return Object.values(v).every((item) => {
+    if (isFiniteNumber(item)) return true;
+    if (!isPlainRecord(item) || !isFiniteNumber(item.value)) return false;
+    return item.blend === undefined || (typeof item.blend === "string" && VALID_EXPRESSION_BLENDS.has(item.blend));
+  });
+}
+
 function parseDecodedJson(decodedFiles: Map<string, Uint8Array>, relPath: string): unknown {
   const bytes = decodedFiles.get(relPath);
   if (!bytes) throw new Error(`缺少文件: ${relPath}`);
@@ -171,10 +195,10 @@ function validateAssetJsonStructures(
           typeof s.bone !== "string" ||
           s.bone.trim().length === 0 ||
           !isPlainRecord(s.mesh) ||
-          !Array.isArray(s.mesh.vertices) ||
-          !Array.isArray(s.mesh.uvs) ||
-          !Array.isArray(s.mesh.indices) ||
-          (s.mesh.weights !== undefined && !Array.isArray(s.mesh.weights))
+          !isFiniteNumberArray(s.mesh.vertices) ||
+          !isFiniteNumberArray(s.mesh.uvs) ||
+          !isFiniteNumberArray(s.mesh.indices) ||
+          !Array.isArray(s.mesh.weights)
         ) {
           return `${a.rig} 第 ${i} 个 slot 条目格式无效`;
         }
@@ -199,6 +223,35 @@ function validateAssetJsonStructures(
       for (const [k, v] of Object.entries(anims.states)) {
         if (!isPlainRecord(v)) {
           return `${a.animations} state '${k}' 必须为对象`;
+        }
+        if (v.base !== undefined && !isFiniteNumberRecord(v.base)) {
+          return `${a.animations} state '${k}'.base 必须为有限数值映射`;
+        }
+        if (v.tracks !== undefined) {
+          if (!isPlainRecord(v.tracks)) {
+            return `${a.animations} state '${k}'.tracks 必须为对象`;
+          }
+          for (const [paramName, keyframes] of Object.entries(v.tracks)) {
+            if (!Array.isArray(keyframes)) {
+              return `${a.animations} state '${k}'.tracks['${paramName}'] 必须为数组`;
+            }
+            for (let ki = 0; ki < keyframes.length; ki++) {
+              const kf = keyframes[ki];
+              if (!isPlainRecord(kf) || !isFiniteNumber(kf.t) || !isFiniteNumber(kf.v)) {
+                return `${a.animations} state '${k}'.tracks['${paramName}'][${ki}] 关键帧无效`;
+              }
+            }
+          }
+        }
+      }
+      if (anims.expressions !== undefined) {
+        if (!isPlainRecord(anims.expressions)) {
+          return `${a.animations} expressions 必须为对象`;
+        }
+        for (const [k, v] of Object.entries(anims.expressions)) {
+          if (!isValidExpressionRecord(v)) {
+            return `${a.animations} expression '${k}' 条目格式无效`;
+          }
         }
       }
       for (const [k, v] of Object.entries(anims.parameters)) {
@@ -282,29 +335,36 @@ export function validateReapetBundle(raw: unknown): BundleValidationResult {
     return { ok: false, error: "宠物包不包含任何资源文件" };
   }
 
-  // 计入落盘生成的 pet.manifest.json（若 files 未显式携带）与最大 64 文件上限保持一致
+  // 计入落盘生成的 pet.manifest.json（校验序列化与显式文件条目均 <= 10 MiB，且按较大者计入 25 MiB 总上限）
+  const serializedManifestBytes = utf8Encoder.encode(JSON.stringify(manifest)).byteLength;
+  if (serializedManifestBytes > MAX_BUNDLE_FILE_BYTES) {
+    return { ok: false, error: "manifest 体积超过 10 MiB 限制" };
+  }
   const hasExplicitManifestFile = Object.prototype.hasOwnProperty.call(
     bundle.files,
     "pet.manifest.json",
   );
-  const manifestBytesLen = hasExplicitManifestFile
-    ? 0
-    : utf8Encoder.encode(JSON.stringify(manifest)).byteLength;
-  if (manifestBytesLen > MAX_BUNDLE_FILE_BYTES) {
-    return { ok: false, error: "manifest 体积超过 10 MiB 限制" };
-  }
   const effectiveFileCount = entries.length + (hasExplicitManifestFile ? 0 : 1);
   if (effectiveFileCount > MAX_BUNDLE_FILES) {
     return { ok: false, error: `文件数量超限（含 pet.manifest.json 最多 ${MAX_BUNDLE_FILES} 个）` };
   }
 
   const decodedFiles = new Map<string, Uint8Array>();
-  let totalBytes = manifestBytesLen;
+  const lowerPaths = new Set<string>(hasExplicitManifestFile ? [] : ["pet.manifest.json"]);
+  let totalBytes = hasExplicitManifestFile ? 0 : serializedManifestBytes;
+  if (totalBytes > MAX_BUNDLE_TOTAL_BYTES) {
+    return { ok: false, error: "宠物包总解压体积超过 25 MiB 限制" };
+  }
 
   for (const [relPath, entry] of entries) {
     if (!isSafeRelativePath(relPath)) {
       return { ok: false, error: `检测到非法文件路径: ${relPath}` };
     }
+    const lower = relPath.toLowerCase();
+    if (lowerPaths.has(lower)) {
+      return { ok: false, error: `检测到大小写冲突的文件路径: ${relPath}` };
+    }
+    lowerPaths.add(lower);
     if (!isPlainRecord(entry)) {
       return { ok: false, error: `文件条目无效: ${relPath}` };
     }
@@ -340,7 +400,10 @@ export function validateReapetBundle(raw: unknown): BundleValidationResult {
     if (bytes.byteLength > MAX_BUNDLE_FILE_BYTES) {
       return { ok: false, error: `单个文件超过 10 MiB 限制: ${relPath}` };
     }
-    totalBytes += bytes.byteLength;
+    totalBytes +=
+      relPath === "pet.manifest.json"
+        ? Math.max(serializedManifestBytes, bytes.byteLength)
+        : bytes.byteLength;
     if (totalBytes > MAX_BUNDLE_TOTAL_BYTES) {
       return { ok: false, error: "宠物包总解压体积超过 25 MiB 限制" };
     }

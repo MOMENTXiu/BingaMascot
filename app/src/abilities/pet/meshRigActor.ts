@@ -256,7 +256,11 @@ export class MeshRigActor implements PetActor {
   }
 
   isReady(): boolean {
-    return this.ready && this.rig !== null;
+    return !this.disposed && this.ready && this.rig !== null;
+  }
+
+  isDisposed(): boolean {
+    return this.disposed;
   }
 
   getAlignment(): ResolvedStageAlignment {

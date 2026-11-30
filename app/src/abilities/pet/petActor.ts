@@ -90,5 +90,6 @@ export interface PetActor {
   setReducedMotion?(reduced: boolean): void;
   setAnimationEnabled?(enabled: boolean): void;
   isActiveMotion?(): boolean;
+  isDisposed?(): boolean;
   dispose(): void;
 }

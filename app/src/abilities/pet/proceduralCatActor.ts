@@ -362,6 +362,10 @@ export class ProceduralCatActor implements PetActor {
     return (this.lastSignals?.typingPulse ?? 0) > 0.05;
   }
 
+  isDisposed(): boolean {
+    return this.disposed;
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;

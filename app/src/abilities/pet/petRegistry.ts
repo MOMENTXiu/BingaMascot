@@ -290,7 +290,13 @@ export class PetRegistry {
 
     for (const candidateId of [...this.meshActorLru]) {
       if (activeMeshCount <= MAX_CACHED_MESH_ACTORS) break;
-      if (this.pinnedActorIds.has(candidateId) || keepIds.has(candidateId)) continue;
+      if (
+        this.pinnedActorIds.has(candidateId) ||
+        keepIds.has(candidateId) ||
+        this.inflightInits.has(candidateId)
+      ) {
+        continue;
+      }
       const actor = this.actors.get(candidateId);
       if (!actor || actor.manifest.rendererKind !== "mesh-rig") continue;
       actor.dispose();
@@ -541,8 +547,11 @@ export class PetRegistry {
   getOrCreateActor(id: string): PetActor {
     const existing = this.actors.get(id);
     if (existing) {
-      if (existing.manifest.rendererKind === "mesh-rig") this.touchActorLru(id);
-      return existing;
+      if (!existing.isDisposed?.()) {
+        if (existing.manifest.rendererKind === "mesh-rig") this.touchActorLru(id);
+        return existing;
+      }
+      this.actors.delete(id);
     }
 
     if (id === "huangzongzi") {
@@ -622,9 +631,14 @@ export class PetRegistry {
       const genAfterBundle = this.packGenerations.get(id) ?? 0;
       await actor.init();
 
-      if (this.disposed || (this.packGenerations.get(id) ?? 0) !== genAfterBundle) {
+      if (
+        this.disposed ||
+        actor.isDisposed?.() ||
+        this.actors.get(id) !== actor ||
+        (this.packGenerations.get(id) ?? 0) !== genAfterBundle
+      ) {
         actor.dispose();
-        throw new StalePackLoadError(`宠物包 '${id}' 初始化期间已被移除或失效`);
+        throw new StalePackLoadError(`宠物包 '${id}' 初始化期间已被移除、驱逐或失效`);
       }
       return actor;
     })();
