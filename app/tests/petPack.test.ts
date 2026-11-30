@@ -164,6 +164,9 @@ function installPublicPetsFetchAndImageStub(): () => void {
 
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const raw = typeof input === "string" ? input : input.toString();
+    if (raw.startsWith("blob:")) {
+      return prevFetch(input);
+    }
     if (raw.startsWith("data:")) {
       const comma = raw.indexOf(",");
       if (comma === -1) return new Response("Bad Data URL", { status: 400 });
@@ -932,6 +935,7 @@ describe("HandoverDirector 跨宠物交接与 PetSessionActivity 能力路由", 
 
       activity.dispose();
     } finally {
+      await adapter.deletePack("custom_cat").catch(() => {});
       adapter.dispose();
       cleanup();
     }
@@ -1236,6 +1240,271 @@ describe("Codex 审查回归测试", () => {
       expect(Math.abs(meshActor.getParameters().CreamSwayR ?? 0)).toBeGreaterThan(1.5);
       meshActor.dispose();
     } finally {
+      cleanup();
+    }
+  });
+
+  it("Round 2 回归: 过期加载不会卸载替换包；水合后保持 reducedMotion/animationEnabled/wireframe 与 window.Pet", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    try {
+      const pigBundleBase = await buildBuiltinReapetBundle("pig");
+      const v1Manifest = { ...pigBundleBase.manifest, id: "hydrate_pig", name: "水合小猪 v1" };
+      const v2Manifest = { ...pigBundleBase.manifest, id: "hydrate_pig", name: "水合小猪 v2" };
+      const v1Bundle: ReapetBundleV1 = { ...pigBundleBase, manifest: v1Manifest };
+      const v2Bundle: ReapetBundleV1 = { ...pigBundleBase, manifest: v2Manifest };
+
+      // 1. Stale load rejection (superseded syncPacks) 不得注销新替换包或回退到 bingo
+      let resolveFirstRead!: (b: ReapetBundleV1) => void;
+      let readCount = 0;
+      const stage = new CharacterStage();
+      await stage.init();
+      stage.configure({ reducedMotion: true, animationEnabled: false });
+      stage.setDebugWireframe(true);
+
+      const sync1 = stage.syncPacks(
+        [
+          {
+            id: "hydrate_pig",
+            name: v1Manifest.name,
+            rendererKind: "mesh-rig",
+            builtin: false,
+            manifest: v1Manifest,
+          },
+        ],
+        () => {
+          readCount += 1;
+          if (readCount === 1) {
+            return new Promise<ReapetBundleV1>((resolve) => {
+              resolveFirstRead = resolve;
+            });
+          }
+          return Promise.resolve(v2Bundle);
+        },
+      );
+      await sync1;
+      stage.selectBreed("hydrate_pig", false);
+      const staleActorBeforeHydration = stage.activeActor();
+
+      // 在第一次 readBundle 尚未返回时触发第二次 syncPacks 替换清单
+      const sync2 = stage.syncPacks(
+        [
+          {
+            id: "hydrate_pig",
+            name: v2Manifest.name,
+            rendererKind: "mesh-rig",
+            builtin: false,
+            manifest: v2Manifest,
+          },
+        ],
+        async () => v2Bundle,
+      );
+      // 第一次过期加载晚到完成
+      resolveFirstRead(v1Bundle);
+      await sync2;
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(stage.getBreed()).toBe("hydrate_pig");
+      expect(stage.getRegistry().has("hydrate_pig")).toBe(true);
+      const hydratedActor = stage.activeActor();
+      expect(hydratedActor).not.toBe(staleActorBeforeHydration);
+      expect(hydratedActor?.isReady()).toBe(true);
+      // 2. 水合后的新 Actor 必须保留 debugWireframe、reducedMotion 与 animationEnabled
+      expect(stage.getDebugWireframe()).toBe(true);
+      expect(hydratedActor?.getDebugWireframe?.()).toBe(true);
+      // animationEnabled=false 时即使传入强物理动作也不产生偏移
+      hydratedActor?.playMotion?.("surprised");
+      hydratedActor?.update(0.03, createZeroSignals(), createTestPose());
+      expect(hydratedActor?.getParameters?.().ParamMouthState ?? 0).toBe(0);
+
+      stage.dispose();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("Round 2 回归: PetSessionActivity 在异步自定义包水合后刷新 window.Pet 引用", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    const adapter = new PreviewPetPackAdapter("/assets/pets", "test-hydrate-window-pet");
+    try {
+      const pigBundleBase = await buildBuiltinReapetBundle("pig");
+      const customPig: ReapetBundleV1 = {
+        ...pigBundleBase,
+        manifest: { ...pigBundleBase.manifest, id: "async_pig", name: "异步小猪" },
+      };
+      await adapter.importPack(customPig);
+
+      let resolveDelayedRead!: (b: ReapetBundleV1) => void;
+      const delayedGateway = {
+        listPacks: () => adapter.listPacks(),
+        readPack: () =>
+          new Promise<ReapetBundleV1>((resolve) => {
+            resolveDelayedRead = resolve;
+          }),
+        importPack: (b: ReapetBundleV1) => adapter.importPack(b),
+        exportPack: (id: string) => adapter.exportPack(id),
+        deletePack: (id: string) => adapter.deletePack(id),
+        onPacksChanged: (cb: () => void) => adapter.onPacksChanged(cb),
+      };
+
+      const settings = { ...DEFAULT_SETTINGS, breed: "bingo" };
+      const gateway: PetGateway = {
+        isNative: false,
+        getState: async () => ({ settings, input: emptyInput(), version: APP_VERSION }),
+        updateSettings: async (p) => ({ ...settings, ...p }),
+        onInput: async () => () => {},
+        onSettings: async () => () => {},
+        onAction: async () => () => {},
+        setHitRegions: async () => {},
+        resetWindowBounds: async () => "ok",
+        setTrayStatus: async () => {},
+        quitApp: async () => {},
+        dispose: vi.fn(),
+      };
+      const dragPort: WindowDragPort = {
+        beginDrag: async () => {},
+        onWindowMoved: async () => () => {},
+      };
+      const inputProvider: InputProviderPort = {
+        name: "mock",
+        start: async () => {},
+        stop: vi.fn(),
+        heldKeys: () => new Set(),
+        heldButtons: () => new Set(),
+        drainPulses: () => [],
+        cursor: () => null,
+      };
+      const sound: SoundPort = {
+        play: () => false,
+        stopAll: vi.fn(),
+        dispose: vi.fn(),
+      };
+      const renderer = {
+        setOptions: vi.fn(),
+        setRecoveryRect: vi.fn(),
+        resize: vi.fn(),
+        hitRegions: () => [],
+        draw: vi.fn(),
+      } as unknown as Renderer;
+      const engine = new PoseEngine({
+        privacyMode: false,
+        paused: false,
+        reducedMotion: false,
+        scale: 1,
+        showKeyBubbles: true,
+        idleSleepEnabled: true,
+      });
+      const stage = new CharacterStage();
+      const activity = new PetSessionActivity({
+        gateway,
+        dragPort,
+        inputProvider,
+        sound,
+        renderer,
+        engine,
+        characterStage: stage,
+        petPackGateway: delayedGateway,
+      });
+
+      await activity.start();
+      activity.selectBreed("async_pig", false);
+      const preHydrationActor = stage.activeActor();
+      const win = (globalThis as unknown as { window?: { Pet?: unknown } }).window;
+      if (win) expect(win.Pet).toBe(preHydrationActor);
+
+      resolveDelayedRead(customPig);
+      await new Promise((r) => setTimeout(r, 25));
+      const postHydrationActor = stage.activeActor();
+      expect(postHydrationActor).not.toBe(preHydrationActor);
+      expect(postHydrationActor?.isReady()).toBe(true);
+      if (win) expect(win.Pet).toBe(postHydrationActor);
+
+      activity.dispose();
+    } finally {
+      await adapter.deletePack("async_pig").catch(() => {});
+      adapter.dispose();
+      cleanup();
+    }
+  });
+
+  it("Round 2 回归: 元素级校验拦截 bones:[null] 与残缺 slots，多实例 PreviewPetPackAdapter 共享降级存储，且 Mouse*/Wheel* 不触发 typingPulse", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    const a1 = new PreviewPetPackAdapter("/assets/pets", "test-shared-fallback-key");
+    const a2 = new PreviewPetPackAdapter("/assets/pets", "test-shared-fallback-key");
+    try {
+      const pigBase = await buildBuiltinReapetBundle("pig");
+      const rigData = JSON.parse(pigBase.files["rig.json"]!.content) as Record<string, unknown>;
+
+      // 1. 元素级 rig 校验：bones: [null] 与残缺 slots 被拒绝
+      expect(
+        validateReapetBundle({
+          ...pigBase,
+          manifest: { ...pigBase.manifest, id: "null_bone_rig" },
+          files: {
+            ...pigBase.files,
+            "rig.json": {
+              encoding: "utf8",
+              mime: "application/json",
+              content: JSON.stringify({ ...rigData, bones: [null] }),
+            },
+          },
+        }).ok,
+      ).toBe(false);
+
+      expect(
+        validateReapetBundle({
+          ...pigBase,
+          manifest: { ...pigBase.manifest, id: "bad_slot_rig" },
+          files: {
+            ...pigBase.files,
+            "rig.json": {
+              encoding: "utf8",
+              mime: "application/json",
+              content: JSON.stringify({ ...rigData, slots: [{ name: "BrokenSlot" }] }),
+            },
+          },
+        }).ok,
+      ).toBe(false);
+
+      // 2. 多实例 PreviewPetPackAdapter 共享降级内存存储与变更通知
+      const catBase = await buildBuiltinReapetBundle("black");
+      let notifiedOnSecond = false;
+      const unlisten = await a2.onPacksChanged(() => {
+        notifiedOnSecond = true;
+      });
+      await a1.importPack({
+        ...catBase,
+        manifest: { ...catBase.manifest, id: "shared_cat", name: "共享猫" },
+      });
+      expect(notifiedOnSecond).toBe(true);
+      const listFromSecond = await a2.listPacks();
+      expect(listFromSecond.map((p) => p.id)).toContain("shared_cat");
+      unlisten();
+
+      // 3. Mouse* / Wheel* flash 不触发 typingPulse / typingFallback
+      const stage = new CharacterStage();
+      stage.getRegistry().registerBundle({
+        ...catBase,
+        manifest: {
+          ...catBase.manifest,
+          id: "wheel_test_cat",
+          interactions: { hitZones: [], typingFallback: "ear-twitch" },
+        },
+      });
+      stage.selectBreed("wheel_test_cat", false);
+      const catActor = await stage.getRegistry().ensureActorInitialized("wheel_test_cat");
+      const mouseOnlyPose = createTestPose({
+        flashes: new Map([
+          ["MouseLeft", Date.now()],
+          ["WheelUp", Date.now()],
+        ]),
+      });
+      stage.update(0.016, mouseOnlyPose);
+      expect(catActor.isActiveMotion?.()).toBe(false);
+      stage.dispose();
+    } finally {
+      await a1.deletePack("shared_cat").catch(() => {});
+      a1.dispose();
+      a2.dispose();
       cleanup();
     }
   });
