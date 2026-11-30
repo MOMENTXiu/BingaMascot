@@ -1,31 +1,15 @@
 // 角色舞台编排:拥有清晰实例作用域与 dispose() 的有状态 Ability
-// 支持 Bingo（冰狗 2D 骨骼网格）与 原版双猫（黑猫 / 暹罗猫）切换:
-// - Bingo ↔ 猫: 伸爪推走抢座演出（bingoPushHandover）
-// - 黑猫 ↔ 暹罗猫: 保留原版双猫对峙交接演出（handover + DuelVoice）
+// 基于 PetRegistry、PetActor、SignalNormalizer 与 HandoverDirector 统一编排任意角色（Bingo / 粉色小猪 / 黑猫 / 暹罗猫 / 自定义 .reapet 包）。
 
+import type { PetPackSummary, ReapetBundleV1 } from "../../types/petManifest";
 import type { Breed, EllipseRegion } from "../../types/protocol";
-import type { Pose } from "../pose/pose";
 import { BingoController } from "../bingo/controller";
+import { HandoverDirector } from "../pet/handoverDirector";
+import type { PetActor } from "../pet/petActor";
+import { PetRegistry } from "../pet/petRegistry";
+import { createZeroSignals, poseToNormalizedSignals } from "../pet/signals";
+import type { Pose } from "../pose/pose";
 import type { CharacterRenderLayer } from "../scene/renderer";
-import {
-  BingoPushHandover,
-  drawPushHandoverBack,
-  drawPushHandoverFront,
-  pushHandoverHitRegions,
-  type PushBingoDrawer,
-  type PushHandoverFrame,
-} from "./bingoPushHandover";
-import { DuelVoice } from "./cat/duelVoice";
-import {
-  CatHandover,
-  drawHandoverBack,
-  drawHandoverFront,
-  handoverHitRegions,
-  type HandoverFrame,
-} from "./cat/handover";
-import { paletteOf } from "./cat/palette";
-import { sittingHitRegions } from "./cat/shared";
-import { drawSittingCatBack, drawSittingCatFront } from "./cat/sitting";
 
 export interface CharacterConfigureOptions {
   duelVoice?: boolean;
@@ -39,49 +23,104 @@ export interface CharacterConfigureOptions {
  * 避免模块级可变全局状态在多会话或测试间互相污染。
  */
 export class CharacterStage implements CharacterRenderLayer {
+  private readonly registry: PetRegistry;
   private readonly bingo: BingoController;
-  private readonly handover = new CatHandover();
-  private readonly pushHandover = new BingoPushHandover();
-  private readonly duelVoice = new DuelVoice();
+  private readonly handover = new HandoverDirector();
 
   private activeBreed: Breed = "bingo";
   private scale = 1;
-  private duelVoiceEnabled = true;
-  private debugFrame: HandoverFrame | null = null;
-  private debugPushFrame: PushHandoverFrame | null = null;
-  private lastCatFrame: HandoverFrame | null = null;
-  private lastPushFrame: PushHandoverFrame | null = null;
+  private reducedMotion = false;
+  private animationEnabled = true;
+  private debugWireframe = false;
   private disposed = false;
 
-  private readonly drawPushBingo: PushBingoDrawer = (ctx, state, pass, pose) => {
-    this.bingo.drawPushHandover(ctx, state, pass, pose);
-  };
-
-  constructor(bingo?: BingoController) {
+  constructor(bingo?: BingoController, registry?: PetRegistry) {
+    this.registry = registry ?? new PetRegistry();
     this.bingo = bingo ?? new BingoController();
+    this.registry.setActor("bingo", this.bingo.meshActor);
+  }
+
+  getRegistry(): PetRegistry {
+    return this.registry;
   }
 
   getBingoController(): BingoController {
     return this.bingo;
   }
 
+  activeActor(): PetActor | null {
+    if (this.disposed) return null;
+    return this.registry.getOrCreateActor(this.activeBreed);
+  }
+
   isDisposed(): boolean {
     return this.disposed;
   }
 
-  init(basePath?: string): Promise<void> {
-    if (this.disposed) return Promise.resolve();
-    return this.bingo.init(basePath);
+  async init(basePath?: string): Promise<void> {
+    if (this.disposed) return;
+    if (basePath) {
+      await this.bingo.init(basePath);
+    }
+    await this.registry.loadBuiltins();
+    if (this.disposed) return;
+    // 确保默认 BingoController 在 loadBuiltins 更新清单后仍保持注册（避免丢弃测试中注入的 mockRenderer）
+    this.registry.setActor("bingo", this.bingo.meshActor);
+    await this.registry.ensureActorInitialized(this.activeBreed);
+  }
+
+  /** 将后端宠物包列表同步至本地注册表（惰性按需读取 .reapet 资源） */
+  async syncPacks(
+    packs: PetPackSummary[],
+    readBundle?: (id: string) => Promise<ReapetBundleV1>,
+  ): Promise<void> {
+    if (this.disposed) return;
+    const incomingIds = new Set(packs.map((p) => p.id));
+    for (const existing of this.registry.listSummaries()) {
+      if (!existing.builtin && !incomingIds.has(existing.id)) {
+        this.registry.unregister(existing.id);
+      }
+    }
+    for (const p of packs) {
+      if (!p.builtin) {
+        this.registry.registerSummary(
+          p,
+          readBundle ? () => readBundle(p.id) : undefined,
+        );
+      }
+    }
+    if (!this.registry.has(this.activeBreed)) {
+      this.selectBreed("bingo", false);
+    } else {
+      await this.registry.ensureActorInitialized(this.activeBreed);
+    }
   }
 
   update(dt: number, pose?: Pose): void {
     if (this.disposed) return;
-    if (this.activeBreed !== "bingo" && !this.isHandoverActive()) return;
-    this.bingo.update(dt, pose);
+    const actor = this.activeActor();
+    if (!actor) return;
+    const signals = pose ? poseToNormalizedSignals(pose) : createZeroSignals();
+    actor.update(dt, signals, pose);
   }
 
   setDebugWireframe(enabled: boolean): void {
-    this.bingo.setDebugWireframe(enabled);
+    this.debugWireframe = enabled;
+    this.activeActor()?.setDebugWireframe?.(enabled);
+  }
+
+  getDebugWireframe(): boolean {
+    return this.activeActor()?.getDebugWireframe?.() ?? this.debugWireframe;
+  }
+
+  getWireframeCapable(): boolean {
+    return Boolean(this.activeActor()?.capabilities.wireframeDebug);
+  }
+
+  providesOwnShadow(): boolean {
+    const actor = this.activeActor();
+    if (!actor) return false;
+    return Boolean(actor.manifest.stageAlignment.providesOwnShadow && actor.isReady());
   }
 
   isUsingBingo(): boolean {
@@ -92,38 +131,31 @@ export class CharacterStage implements CharacterRenderLayer {
     return this.bingo.isReady();
   }
 
+  isActiveMotion(): boolean {
+    if (this.disposed) return false;
+    return this.handover.isActive() || Boolean(this.activeActor()?.isActiveMotion?.());
+  }
+
   setScale(scale: number): void {
     this.scale = scale;
   }
 
-  /** 角色切换(Bingo ↔ 猫播放伸爪推走动画，黑猫 ↔ 暹罗猫保留原版对峙交接) */
+  /** 角色切换（双猫走对峙交接，其余任意宠物组合走通用推走/跃入交接） */
   selectBreed(breed: Breed, animate: boolean, now = performance.now()): void {
+    if (this.disposed) return;
     const prev = this.activeBreed;
     this.activeBreed = breed;
-    this.debugFrame = null;
-    this.debugPushFrame = null;
-    this.lastCatFrame = null;
-    this.lastPushFrame = null;
+    this.handover.start(this.registry, prev, breed, animate, now);
 
-    if (!animate || prev === breed) {
-      this.pushHandover.stop();
-      if (breed === "bingo") this.handover.play = undefined;
-      else this.handover.select(breed, now, false);
-      this.duelVoice.sync(null, now);
-      return;
+    const nextActor = this.activeActor();
+    if (nextActor) {
+      nextActor.setReducedMotion?.(this.reducedMotion);
+      nextActor.setAnimationEnabled?.(this.animationEnabled);
+      nextActor.setDebugWireframe?.(this.debugWireframe);
+      void this.registry.ensureActorInitialized(breed).catch((err) => {
+        console.warn(`Failed to initialize pet actor '${breed}':`, err);
+      });
     }
-
-    if (prev === "bingo" || breed === "bingo") {
-      this.handover.play = undefined;
-      if (breed !== "bingo") this.handover.chosen = breed;
-      this.duelVoice.sync(null, now);
-      this.pushHandover.start(prev, breed, now);
-      return;
-    }
-
-    this.pushHandover.stop();
-    this.handover.chosen = prev;
-    this.handover.select(breed, now, true);
   }
 
   getBreed(): Breed {
@@ -132,113 +164,63 @@ export class CharacterStage implements CharacterRenderLayer {
 
   configure(opts: CharacterConfigureOptions): void {
     if (typeof opts.duelVoice === "boolean") {
-      this.duelVoiceEnabled = opts.duelVoice;
-      if (!opts.duelVoice) this.duelVoice.sync(null, performance.now());
+      this.handover.setDuelVoiceEnabled(opts.duelVoice, performance.now());
     }
-    if (typeof opts.reducedMotion === "boolean") this.bingo.setReducedMotion(opts.reducedMotion);
-    if (typeof opts.animationEnabled === "boolean") this.bingo.setAnimationEnabled(opts.animationEnabled);
+    if (typeof opts.reducedMotion === "boolean") {
+      this.reducedMotion = opts.reducedMotion;
+    }
+    if (typeof opts.animationEnabled === "boolean") {
+      this.animationEnabled = opts.animationEnabled;
+    }
+    const actor = this.activeActor();
+    if (actor) {
+      actor.setReducedMotion?.(this.reducedMotion);
+      actor.setAnimationEnabled?.(this.animationEnabled);
+    }
   }
 
   isHandoverActive(): boolean {
-    return (
-      this.debugPushFrame !== null ||
-      this.debugFrame !== null ||
-      this.pushHandover.playing ||
-      this.handover.playing
-    );
+    return this.handover.isActive();
   }
 
   debugHandoverFrame(from: Breed, to: Breed, t: number): void {
-    if (from === "bingo" || to === "bingo") {
-      this.debugFrame = null;
-      this.debugPushFrame = this.pushHandover.debugFrame(from, to, t);
-    } else {
-      this.debugPushFrame = null;
-      this.debugFrame = this.handover.debugFrame(from, to, t, this.scale);
-    }
+    this.handover.debugFrame(this.registry, from, to, t, this.scale);
   }
 
   clearDebugHandover(): void {
-    this.debugFrame = null;
-    this.debugPushFrame = null;
+    this.handover.clearDebug();
   }
 
-  private currentPushFrame(): PushHandoverFrame | null {
-    if (this.debugPushFrame) return this.debugPushFrame;
-    return this.pushHandover.frame(performance.now());
-  }
-
-  private currentCatFrame(): HandoverFrame | null {
-    if (this.debugFrame) return this.debugFrame;
-    const now = performance.now();
-    const frame = this.handover.frame(now, this.scale);
-    this.duelVoice.sync(this.duelVoiceEnabled && this.handover.playing ? this.handover.duelStart : null, now);
-    return frame;
-  }
-
-  /** 背层:推走交接 / 双猫交接 或常驻角色背层(键盘/鼠标之下) */
+  /** 背层:交接或常驻角色背层(键盘/鼠标之下) */
   drawBack(ctx: CanvasRenderingContext2D, pose: Pose): void {
     if (this.disposed) return;
-    const push = this.currentPushFrame();
-    if (push) {
-      this.lastPushFrame = push;
-      this.lastCatFrame = null;
-      this.duelVoice.sync(null, performance.now());
-      drawPushHandoverBack(ctx, push, pose, this.drawPushBingo);
+    if (this.handover.drawBack(ctx, this.registry, pose, this.scale)) {
       return;
     }
-
-    this.lastPushFrame = null;
-    const catFrame = this.currentCatFrame();
-    this.lastCatFrame = catFrame;
-    if (catFrame) {
-      drawHandoverBack(ctx, catFrame, pose);
-      return;
-    }
-    if (this.activeBreed === "bingo") this.bingo.drawBack(ctx);
-    else drawSittingCatBack(ctx, pose, paletteOf(this.activeBreed));
+    this.activeActor()?.drawBack(ctx);
   }
 
-  /** 前层:落座过渡前掌 / 双猫前层 或常驻角色前层(键盘/鼠标之上) */
+  /** 前层:交接前层或常驻角色前层(键盘/鼠标之上) */
   drawFront(ctx: CanvasRenderingContext2D, pose: Pose): void {
     if (this.disposed) return;
-    if (this.lastPushFrame) {
-      const push = this.lastPushFrame;
-      this.lastPushFrame = null;
-      drawPushHandoverFront(ctx, push, pose, this.drawPushBingo);
+    if (this.handover.drawFront(ctx, this.registry, pose)) {
       return;
     }
-
-    const catFrame = this.lastCatFrame;
-    this.lastCatFrame = null;
-    if (catFrame) {
-      drawHandoverFront(ctx, catFrame, pose);
-      return;
-    }
-    if (this.activeBreed === "bingo") this.bingo.drawFront(ctx);
-    else drawSittingCatFront(ctx, pose, paletteOf(this.activeBreed));
+    this.activeActor()?.drawFront(ctx);
   }
 
   /** 命中区域:与当前角色/交接帧同源 */
   hitRegions(pose: Pose): EllipseRegion[] {
-    const push = this.lastPushFrame ?? (this.debugPushFrame ?? this.pushHandover.frame(performance.now()));
-    if (push) return pushHandoverHitRegions(push, pose);
-    const catFrame = this.lastCatFrame ?? (this.debugFrame ?? this.handover.frame(performance.now(), this.scale));
-    if (catFrame) return handoverHitRegions(catFrame, pose);
-    if (this.activeBreed === "bingo") return this.bingo.hitRegions();
-    return sittingHitRegions(pose);
+    const handoverRegions = this.handover.hitRegions(this.registry, pose, this.scale);
+    if (handoverRegions) return handoverRegions;
+    return this.activeActor()?.hitRegions(pose) ?? [];
   }
 
-  /** 卸载释放 GPU/WebGL、音频与交接状态 */
+  /** 卸载释放 GPU/WebGL、音频、Blob ObjectURL 与交接状态 */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.clearDebugHandover();
-    this.lastCatFrame = null;
-    this.lastPushFrame = null;
-    this.pushHandover.stop();
-    this.handover.play = undefined;
-    this.bingo.dispose();
-    this.duelVoice.dispose();
+    this.handover.dispose();
+    this.registry.dispose();
   }
 }
