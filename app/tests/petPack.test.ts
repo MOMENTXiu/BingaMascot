@@ -2536,11 +2536,12 @@ describe("Codex 审查回归测试", () => {
 
       await tabA.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "per_id_a", name: "Pet A" } });
       await tabB.importPack({ ...catBase, manifest: { ...catBase.manifest, id: "per_id_b", name: "Pet B" } });
-      expect(lsBacking.has(`${lsKey}:entry:per_id_a`)).toBe(true);
-      expect(lsBacking.has(`${lsKey}:entry:per_id_b`)).toBe(true);
+      expect(lsBacking.has(`${lsKey}:upsert:per_id_a`)).toBe(true);
+      expect(lsBacking.has(`${lsKey}:upsert:per_id_b`)).toBe(true);
 
       // Tab B deletes per_id_a at higher version while Tab A performs an equal/lower concurrent import/delete
       await tabB.deletePack("per_id_a");
+      expect(lsBacking.has(`${lsKey}:delete:per_id_a`)).toBe(true);
       expect((await tabA.listPacks()).map((p) => p.id)).toEqual(["per_id_b"]);
       expect((await tabB.listPacks()).map((p) => p.id)).toEqual(["per_id_b"]);
 
@@ -2553,12 +2554,206 @@ describe("Codex 审查回归测试", () => {
       tabA.dispose();
       tabB.dispose();
 
-      // Reload fresh adapter from localStorage
-      const reloaded = new PreviewPetPackAdapter("/assets/pets", lsKey);
+      // True isolated module reload (clears SHARED_FALLBACK_STORES completely)
+      vi.resetModules();
+      const { PreviewPetPackAdapter: FreshAdapter1 } = await import("../src/adapters/previewPetPackAdapter");
+      const reloaded = new FreshAdapter1("/assets/pets", lsKey);
       expect((await reloaded.listPacks()).map((p) => ({ id: p.id, name: p.name }))).toEqual(expectedAfterInterleave);
       reloaded.dispose();
     } finally {
       dateNowSpy.mockRestore();
+      if (prevLocalStorageDesc) {
+        Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
+      } else {
+        delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+      }
+      if (prevBroadcast === undefined) {
+        delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      } else {
+        (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = prevBroadcast;
+      }
+      cleanup();
+    }
+  });
+
+  it("Round 8 回归: 无 Web Locks 下旧版本导入不覆盖已完成删除（独立模块重载验证）、满配额旧快照删除成功且 0.9999999999999999 配额一致", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    const prevBroadcast = (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+    const prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+    try {
+      const catBase = await buildBuiltinReapetBundle("black");
+
+      // 1. 0.9999999999999999 fractional anchor manifest parity at 10,485,760 vs 10,485,764 bytes
+      const nearOneManifestBase = {
+        ...catBase.manifest,
+        id: "near_one_cat",
+        subtitle: "",
+        stageAlignment: {
+          ...catBase.manifest.stageAlignment,
+          groundAnchor: { x: 0.9999999999999999, y: 330 },
+        },
+      };
+      const baseBytes = new TextEncoder().encode(JSON.stringify(nearOneManifestBase)).byteLength;
+      const exactNearOne = {
+        ...nearOneManifestBase,
+        subtitle: "a".repeat(MAX_BUNDLE_FILE_BYTES - baseBytes),
+      };
+      const overNearOne = {
+        ...nearOneManifestBase,
+        subtitle: "a".repeat(MAX_BUNDLE_FILE_BYTES + 4 - baseBytes),
+      };
+      expect(new TextEncoder().encode(JSON.stringify(exactNearOne)).byteLength).toBe(MAX_BUNDLE_FILE_BYTES);
+      expect(new TextEncoder().encode(JSON.stringify(overNearOne)).byteLength).toBe(MAX_BUNDLE_FILE_BYTES + 4);
+      expect(validateReapetBundle({ ...catBase, manifest: exactNearOne }).ok).toBe(true);
+      expect(validateReapetBundle({ ...catBase, manifest: overNearOne }).ok).toBe(false);
+
+      // 2. Without Web Locks: older import interleaved after higher-version delete does NOT resurrect deleted pack on isolated reload
+      delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: {},
+      });
+
+      const lsBacking = new Map<string, string>();
+      const lsKey = "round8-no-locks-crdt";
+      const targetId = "interleave_cat";
+      const upsertKey = `${lsKey}:upsert:${targetId}`;
+
+      // 模拟：Tab A 在低时间戳导入期间，Tab B 先完成了高时间戳 delete；
+      // 即便 Tab A 随后向 :upsert: 写入低版本条目，独立 :delete: 键上的高版本墓碑仍保持删除态
+      let interceptedFirstUpsert = false;
+      let tabBDeletePromise: Promise<void> | null = null;
+      vi.resetModules();
+      const { PreviewPetPackAdapter: ModA } = await import("../src/adapters/previewPetPackAdapter");
+      vi.resetModules();
+      const { PreviewPetPackAdapter: ModB } = await import("../src/adapters/previewPetPackAdapter");
+
+      const dateSpy = vi.spyOn(Date, "now");
+      let currentNow = 1_700_001_000_000;
+      dateSpy.mockImplementation(() => currentNow);
+
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          get length() {
+            return lsBacking.size;
+          },
+          key: (idx: number) => Array.from(lsBacking.keys())[idx] ?? null,
+          getItem: (k: string) => lsBacking.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            if (!interceptedFirstUpsert && k === upsertKey) {
+              interceptedFirstUpsert = true;
+              // 在 Tab A 写入低版本 upsert 前，Tab B 以更高时间戳执行删除
+              currentNow = 1_700_001_005_000;
+              tabBDeletePromise = adapterB.deletePack(targetId);
+            }
+            lsBacking.set(k, v);
+          },
+          removeItem: (k: string) => {
+            lsBacking.delete(k);
+          },
+        },
+      });
+
+      const adapterA = new ModA("/assets/pets", lsKey);
+      const adapterB = new ModB("/assets/pets", lsKey);
+      await adapterA.importPack({ ...catBase, manifest: { ...catBase.manifest, id: targetId, name: "Older Import" } });
+      if (tabBDeletePromise) await tabBDeletePromise;
+      adapterA.dispose();
+      adapterB.dispose();
+      dateSpy.mockRestore();
+
+      // 独立重新加载模块（清空一切内存状态）：应保持已删除状态
+      vi.resetModules();
+      const { PreviewPetPackAdapter: FreshMod } = await import("../src/adapters/previewPetPackAdapter");
+      const fresh1 = new FreshMod("/assets/pets", lsKey);
+      expect(await fresh1.listPacks()).toEqual([]);
+      fresh1.dispose();
+
+      // 3. Full legacy localStorage store (QuotaExceededError on oversized writes) during deletePack strips legacy entry & stays deleted on reload
+      const legacyKey = "round8-full-legacy";
+      const legacyId = "legacy_full_cat";
+      const legacyBacking = new Map<string, string>();
+      const legacyBundle = {
+        ...catBase,
+        manifest: { ...catBase.manifest, id: legacyId, name: "Legacy Full Cat" },
+      };
+      const legacyEntryJson = JSON.stringify({
+        [legacyId]: {
+          id: legacyId,
+          summary: {
+            id: legacyId,
+            name: "Legacy Full Cat",
+            rendererKind: "procedural-cat",
+            builtin: false,
+            manifest: legacyBundle.manifest,
+          },
+          bundle: legacyBundle,
+          updatedAt: 1_700_000_000_000,
+        },
+        keep_other: {
+          id: "keep_other",
+          summary: {
+            id: "keep_other",
+            name: "Other Cat",
+            rendererKind: "procedural-cat",
+            builtin: false,
+            manifest: { ...catBase.manifest, id: "keep_other", name: "Other Cat" },
+          },
+          bundle: { ...catBase, manifest: { ...catBase.manifest, id: "keep_other", name: "Other Cat" } },
+          updatedAt: 1_700_000_000_000,
+        },
+      });
+      legacyBacking.set(legacyKey, legacyEntryJson);
+
+      const quotaLimit = legacyEntryJson.length + 50; // 几乎已满，无法额外追加 tombstone 除非先清理旧条目
+      const totalChars = () =>
+        Array.from(legacyBacking.entries()).reduce((acc, [k, v]) => acc + k.length + v.length, 0);
+
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          get length() {
+            return legacyBacking.size;
+          },
+          key: (idx: number) => Array.from(legacyBacking.keys())[idx] ?? null,
+          getItem: (k: string) => legacyBacking.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            const prevLen = legacyBacking.has(k) ? k.length + legacyBacking.get(k)!.length : 0;
+            const nextTotal = totalChars() - prevLen + k.length + v.length;
+            if (nextTotal > quotaLimit) {
+              throw new Error("QuotaExceededError: localStorage full");
+            }
+            legacyBacking.set(k, v);
+          },
+          removeItem: (k: string) => {
+            legacyBacking.delete(k);
+          },
+        },
+      });
+
+      vi.resetModules();
+      const { PreviewPetPackAdapter: LegacyMod } = await import("../src/adapters/previewPetPackAdapter");
+      const legacyAdapter = new LegacyMod("/assets/pets", legacyKey);
+      expect((await legacyAdapter.listPacks()).map((p) => p.id)).toEqual(["keep_other", legacyId]);
+      await legacyAdapter.deletePack(legacyId);
+      expect((await legacyAdapter.listPacks()).map((p) => p.id)).toEqual(["keep_other"]);
+      legacyAdapter.dispose();
+
+      // 独立重新加载验证 legacy_full_cat 已被彻底移除且 keep_other 完好
+      vi.resetModules();
+      const { PreviewPetPackAdapter: LegacyFresh } = await import("../src/adapters/previewPetPackAdapter");
+      const legacyReloaded = new LegacyFresh("/assets/pets", legacyKey);
+      expect((await legacyReloaded.listPacks()).map((p) => p.id)).toEqual(["keep_other"]);
+      legacyReloaded.dispose();
+    } finally {
+      if (prevNavigatorDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavigatorDesc);
+      } else {
+        delete (globalThis as unknown as { navigator?: unknown }).navigator;
+      }
       if (prevLocalStorageDesc) {
         Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
       } else {
