@@ -26,11 +26,20 @@ export function sanitizeSettingsPatch(base: Settings, rawPatch: unknown): Partia
   return patch;
 }
 
+/** 将后端拒绝错误（字符串或 Error 实例）提取为用户可读的提示文本 */
+export function formatActionError(err: unknown, fallback = "操作未完成，请重试"): string {
+  if (typeof err === "string" && err.trim().length > 0) return err;
+  if (err instanceof Error && err.message.trim().length > 0) return err.message;
+  return fallback;
+}
+
 export class SettingsActivity {
   private settings: Settings = { ...DEFAULT_SETTINGS };
   private status: PanelStatus | null = null;
   private pendingId = 0;
   private scaleTimer: ReturnType<typeof setTimeout> | null = null;
+  private requestingPermission = false;
+  private restarting = false;
   private disposed = false;
   private unlisteners: Array<() => void> = [];
   private listeners = new Set<SettingsActivityListener>();
@@ -111,7 +120,7 @@ export class SettingsActivity {
     } catch (err) {
       console.error(err);
       if (id === this.pendingId && !this.disposed) {
-        this.emitToast(typeof err === "string" ? err : "操作未完成，请重试");
+        this.emitToast(formatActionError(err));
         this.emitSettings(this.settings);
       }
     }
@@ -144,47 +153,72 @@ export class SettingsActivity {
       }
     } catch (err) {
       console.error(err);
-      if (!this.disposed) this.emitToast("操作未完成，请重试");
+      if (!this.disposed) this.emitToast(formatActionError(err));
     }
   }
 
   async requestInputPermission(): Promise<void> {
+    if (this.disposed || this.requestingPermission) return;
+    this.requestingPermission = true;
     try {
       const st = await this.gateway.requestInputPermission();
       if (this.disposed) return;
       if (st) {
         this.status = st;
         this.emitStatus(st);
+        if (this.gateway.isNative) {
+          if (st.permissions.listenerRunning) {
+            this.emitToast("输入监控权限已生效");
+          } else if (st.permissions.inputMonitoring || st.permissions.accessibility) {
+            this.emitToast("已检测到系统授权，请点击「重启应用」使监听生效");
+          } else {
+            this.emitToast("已触发系统授权并尝试打开「输入监控」；若未弹窗，请移除旧项后重新勾选并重启");
+          }
+        }
       } else if (!this.gateway.isNative) {
         this.emitToast("已在系统层面触发输入监控授权（预览模式）");
+      } else {
+        this.emitToast("已触发系统授权并尝试打开「输入监控」；若未弹窗，请移除旧项后重新勾选并重启");
       }
     } catch (err) {
       console.error(err);
-      if (!this.disposed) this.emitToast("操作未完成，请重试");
+      if (!this.disposed) this.emitToast(formatActionError(err));
+    } finally {
+      this.requestingPermission = false;
     }
   }
 
   async openPrivacySettings(): Promise<void> {
     try {
       await this.gateway.openPrivacySettings();
-      if (!this.gateway.isNative && !this.disposed) {
+      if (this.disposed) return;
+      if (this.gateway.isNative) {
+        this.emitToast("已打开系统「输入监控」设置，勾选授权后请点击「重启应用」");
+      } else {
         this.emitToast("正在打开系统设置 → 输入监控（预览模式）");
       }
     } catch (err) {
       console.error(err);
-      if (!this.disposed) this.emitToast("操作未完成，请重试");
+      if (!this.disposed) this.emitToast(formatActionError(err));
     }
   }
 
   async restartApp(): Promise<void> {
+    if (this.disposed || this.restarting) return;
+    this.restarting = true;
     try {
       await this.gateway.restartApp();
-      if (!this.gateway.isNative && !this.disposed) {
+      if (this.disposed) return;
+      if (this.gateway.isNative) {
+        this.emitToast("正在重启应用…");
+      } else {
         this.emitToast("已触发重启应用（预览模式）");
       }
     } catch (err) {
       console.error(err);
-      if (!this.disposed) this.emitToast("操作未完成，请重试");
+      if (!this.disposed) this.emitToast(formatActionError(err));
+    } finally {
+      this.restarting = false;
     }
   }
 
@@ -197,7 +231,7 @@ export class SettingsActivity {
       await this.gateway.quitApp();
     } catch (err) {
       console.error(err);
-      if (!this.disposed) this.emitToast("操作未完成，请重试");
+      if (!this.disposed) this.emitToast(formatActionError(err));
     }
   }
 

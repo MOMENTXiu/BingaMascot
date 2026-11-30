@@ -738,15 +738,18 @@ input:focus-visible {
   bottom: 20px;
   left: 50%;
   transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
   background: #2f2722;
   color: #fffaf3;
   padding: 9px 16px;
   border-radius: 10px;
   font-size: 12.5px;
   font-weight: 500;
+  line-height: 1.4;
+  text-align: center;
+  white-space: normal;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
   z-index: 20;
-  white-space: nowrap;
 }
 
 /* ---------- 窄窗口响应式布局 (<= 580px) ---------- */
