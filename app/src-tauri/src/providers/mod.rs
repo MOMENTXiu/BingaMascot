@@ -1,0 +1,62 @@
+//! 消费方窄 Provider 契约，仅依赖 domain 层纯类型与错误枚举。
+
+use crate::domain::error::AppError;
+use crate::domain::input::{CapabilityState, HitRegion, InputCapability, InputFrame, PanelStatus};
+use crate::domain::settings::Settings;
+use crate::domain::tray::TrayIconState;
+
+/// 设置持久化存储契约：负责从持久介质加载与原子写盘。
+pub(crate) trait SettingsStore: Send + Sync {
+    /// 启动加载设置；文件缺失或损坏时内部自愈并回落默认值。
+    fn load(&self) -> Settings;
+    /// 原子化保存设置；失败返回 `AppError::Persistence`，不静默吞错。
+    fn save(&self, settings: &Settings) -> Result<(), AppError>;
+}
+
+/// 设置与面板状态广播契约：向前端视图通知配置或监听状态变化。
+pub(crate) trait SettingsNotifier: Send + Sync {
+    /// 广播完整设置快照（`pet-settings`）。
+    fn emit_settings(&self, settings: &Settings) -> Result<(), AppError>;
+    /// 向设置面板推送权限与隐私状态（`panel-status`）。
+    fn emit_panel_status(&self, status: &PanelStatus) -> Result<(), AppError>;
+}
+
+/// 窗口控制契约：抽象主窗口与设置窗口的可见性、拖动、尺寸与穿透区域。
+pub(crate) trait WindowController: Send + Sync {
+    fn apply_settings(&self, settings: &Settings);
+    fn is_main_visible(&self) -> Result<bool, AppError>;
+    fn toggle_main_visibility(&self) -> Result<(), AppError>;
+    fn open_settings(&self) -> Result<bool, AppError>;
+    fn begin_drag(&self) -> Result<(), AppError>;
+    fn reset_position(&self) -> Result<(), AppError>;
+    fn reset_window_bounds(&self, width: f64, height: f64) -> Result<(), AppError>;
+    fn set_hit_regions(&self, regions: Vec<HitRegion>);
+}
+
+/// 全局输入与系统权限网关契约（内建 Capability Discovery）。
+pub(crate) trait InputPermissionGateway: Send + Sync {
+    fn capability_state(&self, cap: InputCapability) -> CapabilityState;
+    fn supports(&self, cap: InputCapability) -> bool {
+        matches!(self.capability_state(cap), CapabilityState::Available)
+    }
+    fn snapshot_frame(&self) -> InputFrame;
+    fn request_input_monitoring(&self);
+    fn open_privacy_settings(&self) -> Result<(), AppError>;
+}
+
+/// 系统托盘网关契约：封装菜单勾选状态、图标切换与悬停提示。
+pub(crate) trait TrayGateway: Send + Sync {
+    fn sync_menu_checks(&self, settings: &Settings);
+    fn apply_icon(&self, state: TrayIconState) -> Result<(), AppError>;
+    fn set_tooltip(&self, tooltip: &str);
+    fn set_mono_mode(&self, enabled: bool);
+    fn is_mono_mode(&self) -> bool;
+    fn set_listener_running(&self, running: bool);
+    fn is_listener_running(&self) -> bool;
+}
+
+/// 应用生命周期控制契约。
+pub(crate) trait AppLifecycle: Send + Sync {
+    fn quit(&self);
+    fn restart(&self);
+}

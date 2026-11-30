@@ -1,4 +1,4 @@
-//! macOS 输入监听。事件监听只读，键位和按键脉冲只在内存中保留。
+//! macOS 输入监听适配器。事件监听只读，键位和按键脉冲只在内存中保留。
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,12 +10,17 @@ use core_graphics::event::{
     CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
     CallbackResult, EventField, KeyCode,
 };
-use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::input_frame::{now_ms, CursorPos, InputFrame, Permissions, PointingDevice, PulseEvent};
-use crate::state::SharedState;
-use crate::windowctl::cursor_in_window;
+use crate::adapters::window_adapter::cursor_in_window;
+use crate::domain::error::AppError;
+use crate::domain::input::{
+    evaluate_permissions, now_ms, stabilize_trackpad_cursor, CapabilityState, CursorPos,
+    InputCapability, InputFrame, PanelStatus, PointingDevice, PulseEvent, ScrollTracker, NO_CURSOR,
+    SCROLL_MAY_BEGIN,
+};
+use crate::domain::settings::Settings;
+use crate::providers::InputPermissionGateway;
 
 const TICK: Duration = Duration::from_millis(33);
 const PERMISSION_CHECK: Duration = Duration::from_millis(500);
@@ -25,19 +30,7 @@ const TYPING_ACTIVE: Duration = Duration::from_millis(400);
 const TOUCH_MOUSE_SUBTYPE: i64 = 3;
 const SCROLL_PHASE: u32 = 99;
 const SCROLL_MOMENTUM_PHASE: u32 = 123;
-const SCROLL_MAY_BEGIN: i64 = 128;
-const SCROLL_ENDED: i64 = 4;
-const SCROLL_CANCELLED: i64 = 8;
-const TRACKPAD_SCROLL_THRESHOLD: i64 = 18;
-const TRACKPAD_SCROLL_COOLDOWN: Duration = Duration::from_millis(220);
-const MOUSE_SCROLL_COOLDOWN: Duration = Duration::from_millis(90);
-const SCROLL_IDLE_RESET: Duration = Duration::from_millis(220);
 const TRACKPAD_HYSTERESIS: Duration = Duration::from_millis(450);
-const CURSOR_JITTER_THRESHOLD: f64 = 2.0;
-const NO_CURSOR: CursorPos = CursorPos {
-    x: -10000.0,
-    y: -10000.0,
-};
 
 static PULSE_SEQ: AtomicU64 = AtomicU64::new(1);
 static STATUS: Mutex<Option<PanelStatus>> = Mutex::new(None);
@@ -58,45 +51,74 @@ extern "C" {
     fn IsSecureEventInputEnabled() -> u8;
 }
 
-#[derive(Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PanelStatus {
-    permissions: Permissions,
-    privacy: bool,
-    system_privacy: bool,
-    paused: bool,
-    typing_active: bool,
-}
+pub(crate) type HealthStatusCallback = Arc<dyn Fn(&Settings, bool, &PanelStatus) + Send + Sync>;
 
-fn permissions(
-    enabled: bool,
-    input_mon: bool,
-    ax_trusted: bool,
-    running: bool,
-    paused: bool,
-    tap_failed: bool,
-) -> Permissions {
-    let allowed = input_mon || ax_trusted;
-    let message = match (enabled, allowed, paused, running, tap_failed) {
-        (false, ..) => "全局输入同步已关闭",
-        (true, false, ..) => "全局输入同步已开启但未取得权限：若覆盖安装前已授权，请先在「输入监控」中取消勾选或移除旧项后重新添加并重启",
-        (true, true, true, ..) => "已暂停 · 休息中",
-        (true, true, false, false, true) => {
-            "监听未启动：请在「输入监控」中取消勾选或移除旧项后重新勾选 REA Clack Pet 并重启应用"
-        }
-        (true, true, false, false, false) => "正在连接输入监听",
-        (true, true, false, true, _) => "",
-    };
-    Permissions {
-        input_monitoring: input_mon,
-        accessibility: ax_trusted,
-        supported: true,
-        listener_running: running,
-        message: message.into(),
+#[derive(Default)]
+pub(crate) struct MacOSInputAdapter;
+
+impl MacOSInputAdapter {
+    pub fn new() -> Self {
+        Self
     }
 }
 
-pub fn request_input_monitoring() {
+impl InputPermissionGateway for MacOSInputAdapter {
+    fn capability_state(&self, cap: InputCapability) -> CapabilityState {
+        let input_mon = unsafe { CGPreflightListenEventAccess() };
+        let ax_trusted = unsafe { AXIsProcessTrusted() };
+        let allowed = input_mon || ax_trusted;
+        match cap {
+            InputCapability::PointerActivity => CapabilityState::Available,
+            InputCapability::KeyboardActivity
+            | InputCapability::ScrollActivity
+            | InputCapability::DeviceDiscovery
+            | InputCapability::TrackpadGesture
+            | InputCapability::SecureInputDetection => {
+                if allowed {
+                    CapabilityState::Available
+                } else {
+                    CapabilityState::PermissionRequired
+                }
+            }
+            InputCapability::InputMonitoringPermission => {
+                if input_mon {
+                    CapabilityState::Available
+                } else {
+                    CapabilityState::PermissionRequired
+                }
+            }
+            InputCapability::AccessibilityPermission => {
+                if ax_trusted {
+                    CapabilityState::Available
+                } else {
+                    CapabilityState::PermissionRequired
+                }
+            }
+        }
+    }
+
+    fn snapshot_frame(&self) -> InputFrame {
+        snapshot_frame()
+    }
+
+    fn request_input_monitoring(&self) {
+        request_input_monitoring();
+    }
+
+    fn open_privacy_settings(&self) -> Result<(), AppError> {
+        open_privacy_settings()
+    }
+}
+
+pub(crate) fn start_emitter(
+    app: &AppHandle,
+    settings: Arc<Mutex<Settings>>,
+    on_status_change: HealthStatusCallback,
+) {
+    InputService::start_emitter(app, settings, on_status_change);
+}
+
+pub(crate) fn request_input_monitoring() {
     // 只有用户在设置中打开全局同步或主动点击请求授权时才调用系统授权弹窗。
     unsafe {
         if !CGPreflightListenEventAccess() {
@@ -105,47 +127,51 @@ pub fn request_input_monitoring() {
     }
 }
 
-pub fn open_privacy_settings() -> Result<(), String> {
+pub(crate) fn open_privacy_settings() -> Result<(), AppError> {
     std::process::Command::new("open")
         .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("无法打开系统设置: {e}"))
+        .map_err(|e| AppError::Permission(format!("无法打开系统设置: {e}")))
 }
 
-pub struct InputService;
+pub(crate) struct InputService;
 
 impl InputService {
-    pub fn start_emitter(app: &AppHandle) {
+    pub fn start_emitter(
+        app: &AppHandle,
+        settings: Arc<Mutex<Settings>>,
+        on_status_change: HealthStatusCallback,
+    ) {
         let handle = app.clone();
         std::thread::Builder::new()
             .name("macos-input".into())
-            .spawn(move || input_loop(handle))
+            .spawn(move || input_loop(handle, settings, on_status_change))
             .expect("启动 macOS 输入线程失败");
     }
 }
 
-pub fn snapshot_frame() -> serde_json::Value {
+pub(crate) fn snapshot_frame() -> InputFrame {
     let status = STATUS.lock().unwrap().clone().unwrap_or(PanelStatus {
-        permissions: permissions(false, false, false, false, false, false),
+        permissions: evaluate_permissions(false, false, false, false, false, false),
         privacy: false,
         system_privacy: false,
         paused: false,
         typing_active: false,
     });
-    serde_json::json!(InputFrame {
+    InputFrame {
         seq: 0,
         keys: vec![],
         buttons: vec![],
         cursor: NO_CURSOR,
-        pointing_device: PointingDevice::Mouse,
+        pointing_device: Some(PointingDevice::Mouse),
         pulses: vec![],
         privacy: status.privacy,
         system_privacy: status.system_privacy,
         typing_active: status.typing_active,
         paused: status.paused,
         permissions: status.permissions,
-    })
+    }
 }
 
 #[derive(Default)]
@@ -158,10 +184,7 @@ struct Capture {
     interrupted: bool,
     pointing_device: Option<PointingDevice>,
     scroll_device: Option<PointingDevice>,
-    scroll_accum_x: i64,
-    scroll_accum_y: i64,
-    last_scroll_event: Option<Instant>,
-    last_scroll_pulse: Option<Instant>,
+    scroll_tracker: ScrollTracker,
     last_trackpad_seen: Option<Instant>,
 }
 
@@ -222,116 +245,25 @@ impl Capture {
                         .get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2);
                     let phase = event.get_integer_value_field(SCROLL_PHASE);
                     let momentum = event.get_integer_value_field(SCROLL_MOMENTUM_PHASE);
-                    let continuous =
-                        event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS) != 0;
-                    self.record_scroll(
+                    let continuous = event
+                        .get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS)
+                        != 0;
+                    if let Some(code) = self.scroll_tracker.record_scroll(
                         delta,
                         horizontal,
                         continuous,
                         phase,
                         momentum,
                         Instant::now(),
-                    );
+                    ) {
+                        self.pulses.push(pulse(code));
+                    }
                     return;
                 }
                 _ => return,
             };
             let down = matches!(kind, LeftMouseDown | RightMouseDown | OtherMouseDown);
             update_held(&mut self.buttons, &mut self.pulses, button, down);
-        }
-    }
-
-    fn record_scroll(
-        &mut self,
-        delta_y: i64,
-        delta_x: i64,
-        continuous: bool,
-        phase: i64,
-        momentum: i64,
-        now: Instant,
-    ) {
-        if continuous {
-            // 丢弃松手后的系统惯性滚动事件
-            if momentum != 0 {
-                return;
-            }
-            if phase == SCROLL_MAY_BEGIN
-                || phase == SCROLL_ENDED
-                || phase == SCROLL_CANCELLED
-                || self
-                    .last_scroll_event
-                    .is_some_and(|prev| now.duration_since(prev) > SCROLL_IDLE_RESET)
-            {
-                self.scroll_accum_x = 0;
-                self.scroll_accum_y = 0;
-            }
-            if phase == SCROLL_ENDED || phase == SCROLL_CANCELLED {
-                return;
-            }
-
-            if self
-                .last_scroll_pulse
-                .is_some_and(|prev| now.duration_since(prev) < TRACKPAD_SCROLL_COOLDOWN)
-            {
-                self.last_scroll_event = Some(now);
-                return;
-            }
-
-            // 反向滑动时立即清零旧累计，避免拖拽方向切换迟滞
-            if (self.scroll_accum_y > 0 && delta_y < 0)
-                || (self.scroll_accum_y < 0 && delta_y > 0)
-            {
-                self.scroll_accum_y = 0;
-            }
-            if (self.scroll_accum_x > 0 && delta_x < 0)
-                || (self.scroll_accum_x < 0 && delta_x > 0)
-            {
-                self.scroll_accum_x = 0;
-            }
-
-            self.scroll_accum_y += delta_y;
-            self.scroll_accum_x += delta_x;
-            self.last_scroll_event = Some(now);
-
-            let abs_y = self.scroll_accum_y.abs();
-            let abs_x = self.scroll_accum_x.abs();
-            if abs_y.max(abs_x) < TRACKPAD_SCROLL_THRESHOLD {
-                return;
-            }
-
-            // 轴向主次判定，抑制斜向手势抖动
-            let code = if abs_y * 2 >= abs_x * 3 || abs_y >= abs_x {
-                if self.scroll_accum_y > 0 {
-                    "WheelUp"
-                } else {
-                    "WheelDown"
-                }
-            } else if self.scroll_accum_x > 0 {
-                "WheelLeft"
-            } else {
-                "WheelRight"
-            };
-
-            self.scroll_accum_x = 0;
-            self.scroll_accum_y = 0;
-            self.last_scroll_pulse = Some(now);
-            self.pulses.push(pulse(code));
-        } else {
-            if self
-                .last_scroll_pulse
-                .is_some_and(|prev| now.duration_since(prev) < MOUSE_SCROLL_COOLDOWN)
-            {
-                return;
-            }
-            let code = match (delta_y, delta_x) {
-                (y, _) if y > 0 => "WheelUp",
-                (y, _) if y < 0 => "WheelDown",
-                (_, x) if x > 0 => "WheelLeft",
-                (_, x) if x < 0 => "WheelRight",
-                _ => return,
-            };
-            self.last_scroll_pulse = Some(now);
-            self.pulses.push(pulse(code));
         }
     }
 
@@ -461,7 +393,11 @@ impl Drop for EventTap {
     }
 }
 
-fn input_loop(app: AppHandle) {
+fn input_loop(
+    app: AppHandle,
+    settings_store: Arc<Mutex<Settings>>,
+    on_status_change: HealthStatusCallback,
+) {
     let capture = Arc::new(Mutex::new(Capture::default()));
     let mut tap = None;
     let mut input_mon = false;
@@ -476,15 +412,11 @@ fn input_loop(app: AppHandle) {
     let mut pointing_device = PointingDevice::Mouse;
     let mut seq = 1;
     loop {
-        let (enabled, privacy, paused) = {
-            let state = app.state::<SharedState>();
-            let settings = state.settings.lock().unwrap();
-            (
-                settings.input_sync_enabled,
-                settings.privacy_mode,
-                settings.paused,
-            )
-        };
+        let settings_snapshot = settings_store.lock().unwrap().clone();
+        let enabled = settings_snapshot.input_sync_enabled;
+        let privacy = settings_snapshot.privacy_mode;
+        let paused = settings_snapshot.paused;
+
         let now = Instant::now();
         if enabled != was_enabled || now >= next_permission_check {
             if enabled {
@@ -506,6 +438,7 @@ fn input_loop(app: AppHandle) {
             tap = None;
         }
         if tap.is_none() || privacy != state.privacy {
+            state.scroll_tracker.reset();
             *state = Capture {
                 privacy,
                 ..Capture::default()
@@ -535,7 +468,7 @@ fn input_loop(app: AppHandle) {
             pointing_device = device;
         }
         let status = PanelStatus {
-            permissions: permissions(
+            permissions: evaluate_permissions(
                 enabled,
                 input_mon,
                 ax_trusted,
@@ -556,7 +489,7 @@ fn input_loop(app: AppHandle) {
             keys: state.keys.iter().copied().map(str::to_owned).collect(),
             buttons: state.buttons.iter().copied().map(str::to_owned).collect(),
             cursor: NO_CURSOR,
-            pointing_device,
+            pointing_device: Some(pointing_device),
             pulses: std::mem::take(&mut state.pulses),
             privacy,
             system_privacy: secure,
@@ -571,24 +504,18 @@ fn input_loop(app: AppHandle) {
             .as_ref()
             .and_then(cursor_in_window)
         {
-            let mut next_cursor = CursorPos {
+            let rounded = CursorPos {
                 x: cursor.x.round(),
                 y: cursor.y.round(),
             };
-            // 触控板微颤防抖：无按键/脉冲时忽略 < 2.0px 的静止微抖
-            if pointing_device == PointingDevice::Trackpad
-                && frame.pulses.is_empty()
-                && frame.keys.is_empty()
-                && frame.buttons.is_empty()
-            {
-                if let Some(prev_c) = last_emitted_cursor {
-                    if (next_cursor.x - prev_c.x).hypot(next_cursor.y - prev_c.y)
-                        < CURSOR_JITTER_THRESHOLD
-                    {
-                        next_cursor = prev_c;
-                    }
-                }
-            }
+            let has_activity =
+                !(frame.pulses.is_empty() && frame.keys.is_empty() && frame.buttons.is_empty());
+            let next_cursor = stabilize_trackpad_cursor(
+                pointing_device,
+                has_activity,
+                rounded,
+                last_emitted_cursor,
+            );
             frame.cursor = next_cursor;
             last_emitted_cursor = Some(next_cursor);
         }
@@ -601,8 +528,7 @@ fn input_loop(app: AppHandle) {
             changed
         };
         if status_changed {
-            crate::tray::sync_input_health(&app, enabled, paused, running);
-            let _ = app.emit_to("settings", "panel-status", &status);
+            on_status_change(&settings_snapshot, running, &status);
         }
         if previous_frame.as_ref() != Some(&frame) {
             frame.seq = seq;
@@ -757,45 +683,4 @@ fn key_code(key: u16) -> Option<&'static str> {
         _ => return None,
     };
     Some(code)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn trackpad_filters_momentum_and_throttles_bursts() {
-        let mut cap = Capture::default();
-        let t0 = Instant::now();
-
-        // 惯性滚动事件必须被完全过滤
-        cap.record_scroll(-25, 0, true, 0, 2, t0);
-        assert!(cap.pulses.is_empty());
-
-        // 连续细粒度触控板滚动累计未达阈值不触发，达阈值后在冷却时间内仅触发 1 次
-        for i in 0..15 {
-            cap.record_scroll(-4, 0, true, 2, 0, t0 + Duration::from_millis(i * 12));
-        }
-        assert_eq!(cap.pulses.len(), 1);
-        assert_eq!(cap.pulses[0].code, "WheelDown");
-
-        // 冷却期过后再累计足够距离可触发第 2 次
-        for i in 0..8 {
-            cap.record_scroll(5, 0, true, 2, 0, t0 + Duration::from_millis(260 + i * 12));
-        }
-        assert_eq!(cap.pulses.len(), 2);
-        assert_eq!(cap.pulses[1].code, "WheelUp");
-    }
-
-    #[test]
-    fn discrete_mouse_wheel_triggers_within_mouse_cooldown() {
-        let mut cap = Capture::default();
-        let t0 = Instant::now();
-        cap.record_scroll(-3, 0, false, 0, 0, t0);
-        cap.record_scroll(-3, 0, false, 0, 0, t0 + Duration::from_millis(20));
-        assert_eq!(cap.pulses.len(), 1);
-        cap.record_scroll(3, 0, false, 0, 0, t0 + Duration::from_millis(120));
-        assert_eq!(cap.pulses.len(), 2);
-        assert_eq!(cap.pulses[1].code, "WheelUp");
-    }
 }
