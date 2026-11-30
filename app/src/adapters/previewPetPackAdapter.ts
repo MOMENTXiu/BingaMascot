@@ -50,6 +50,7 @@ function getSafeNavigatorLocks(): LockManager | null {
 }
 
 const IN_PROCESS_LOCK_CHAINS = new Map<string, Promise<void>>();
+const LOCK_NO_ERROR = Symbol("lock-no-error");
 
 async function withStorageEntryLock<T>(lockName: string, fn: () => T | Promise<T>): Promise<T> {
   const prev = IN_PROCESS_LOCK_CHAINS.get(lockName) ?? Promise.resolve();
@@ -65,11 +66,20 @@ async function withStorageEntryLock<T>(lockName: string, fn: () => T | Promise<T
     const locks = getSafeNavigatorLocks();
     if (locks) {
       let entered = false;
+      let capturedErr: unknown = LOCK_NO_ERROR;
       try {
-        return await locks.request(lockName, () => {
+        // 确保传入 locks.request 的回调正常返回再释放锁，避免部分运行时在回调抛错时泄漏锁
+        const result = await locks.request(lockName, async () => {
           entered = true;
-          return fn();
+          try {
+            return await fn();
+          } catch (err) {
+            capturedErr = err;
+            return undefined as T;
+          }
         });
+        if (capturedErr !== LOCK_NO_ERROR) throw capturedErr;
+        return result;
       } catch (err) {
         if (entered) throw err;
         // 沙箱/opaque origin 下 Web Locks 不可用时退回本地队列互斥执行
@@ -893,6 +903,99 @@ export class PreviewPetPackAdapter implements PetPackGateway {
     return false;
   }
 
+  private snapshotLocalStorageEntriesForId(
+    storage: Storage,
+    id: string,
+  ): {
+    perIdEntries: Array<[string, string]>;
+    legacyRawValue: unknown;
+    hasLegacyEntry: boolean;
+  } {
+    const perIdEntries: Array<[string, string]> = [];
+    const seenKeys = new Set<string>();
+    const addKey = (key: string) => {
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      try {
+        const val = storage.getItem(key);
+        if (val !== null) perIdEntries.push([key, val]);
+      } catch {
+        // ignore read error
+      }
+    };
+    try {
+      for (const key of listMatchingStorageKeys(storage, this.opStoragePrefixForId(id))) {
+        addKey(key);
+      }
+    } catch {
+      // ignore enumeration error
+    }
+    addKey(this.legacyEntryStorageKey(id));
+    addKey(this.upsertStorageKey(id));
+    addKey(this.deleteStorageKey(id));
+
+    let legacyRawValue: unknown = undefined;
+    let hasLegacyEntry = false;
+    try {
+      const legacyRaw = storage.getItem(this.storageKey);
+      if (legacyRaw) {
+        const parsed = JSON.parse(legacyRaw) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object" && id in parsed) {
+          legacyRawValue = parsed[id];
+          hasLegacyEntry = true;
+        }
+      }
+    } catch {
+      // ignore parse error
+    }
+    return { perIdEntries, legacyRawValue, hasLegacyEntry };
+  }
+
+  private restoreLocalStorageBackupForId(
+    storage: Storage,
+    id: string,
+    backup: {
+      perIdEntries: Array<[string, string]>;
+      legacyRawValue: unknown;
+      hasLegacyEntry: boolean;
+    },
+  ): void {
+    for (const [key, val] of backup.perIdEntries) {
+      try {
+        if (storage.getItem(key) === null) {
+          storage.setItem(key, val);
+        }
+      } catch {
+        // ignore restore error
+      }
+    }
+    if (backup.hasLegacyEntry) {
+      try {
+        const currentRaw = storage.getItem(this.storageKey);
+        const parsed = currentRaw
+          ? (JSON.parse(currentRaw) as Record<string, unknown>)
+          : {};
+        if (parsed && typeof parsed === "object" && !(id in parsed)) {
+          parsed[id] = backup.legacyRawValue;
+          storage.setItem(this.storageKey, JSON.stringify(parsed));
+        }
+      } catch {
+        // ignore legacy restore error
+      }
+    }
+  }
+
+  private restoreSharedEntryForId(id: string, existing: PersistedPackEntry | null): void {
+    this.shared.records.delete(id);
+    this.shared.tombstones.delete(id);
+    if (!existing) return;
+    if (existing.kind === "delete") {
+      this.shared.tombstones.set(id, existing.version);
+    } else {
+      this.shared.records.set(id, existing.record);
+    }
+  }
+
   private persistLocalStorageEntry(storage: Storage, incoming: PersistedPackEntry): void {
     const existing = this.readSingleLocalStorageEntry(storage, incoming.id);
     if (existing && compareMutationVersion(incoming.version, existing.version) <= 0) {
@@ -911,7 +1014,9 @@ export class PreviewPetPackAdapter implements PetPackGateway {
       this.shared.degraded = false;
       writeSucceeded = true;
     } catch {
-      // 配额不足时先按版本安全压缩同一 id 的严格更旧条目，再重试写入不可变 `:op:` 键
+      // 配额不足时先快照同一 id 的已有持久条目，压缩后再重试；若重试仍失败则回滚快照避免丢失原有持久包
+      const backup = this.snapshotLocalStorageEntriesForId(storage, incoming.id);
+      const hasBackup = backup.perIdEntries.length > 0 || backup.hasLegacyEntry;
       this.compactLocalStorageForId(storage, incoming);
       const afterCompact = this.readSingleLocalStorageEntry(storage, incoming.id);
       if (afterCompact && compareMutationVersion(incoming.version, afterCompact.version) <= 0) {
@@ -925,11 +1030,18 @@ export class PreviewPetPackAdapter implements PetPackGateway {
         this.shared.degraded = false;
         writeSucceeded = true;
       } catch {
+        if (hasBackup) {
+          this.restoreLocalStorageBackupForId(storage, incoming.id, backup);
+          this.restoreSharedEntryForId(incoming.id, existing);
+        }
         if (
           incoming.kind === "delete" &&
           this.hasPersistedUpsertNotNewerThan(storage, incoming.id, incoming.version)
         ) {
           throw new Error(`无法删除角色包 "${incoming.id}"：本地存储已满且删除标记写入失败`);
+        }
+        if (incoming.kind === "upsert" && hasBackup) {
+          throw new Error(`浏览器本地存储空间不足，无法替换角色包 "${incoming.id}"`);
         }
         this.shared.degraded = true;
         return;
@@ -1149,8 +1261,8 @@ export class PreviewPetPackAdapter implements PetPackGateway {
       version,
     };
     const entry = makeUpsertEntry(record);
-    this.applyPersistedEntryToShared(entry);
     await this.persistEntries([entry]);
+    this.applyPersistedEntryToShared(entry);
     this.notifyUpsert(record);
     return summary;
   }
