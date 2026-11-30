@@ -2767,4 +2767,94 @@ describe("Codex 审查回归测试", () => {
       cleanup();
     }
   });
+
+  it("Round 9 回归: 无 Web Locks 下旧版本 delete(v200) 不会擦除并发新版本 import(v300)，独立重载后保留 v300 包", async () => {
+    const cleanup = installPublicPetsFetchAndImageStub();
+    const prevBroadcast = (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+    const prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+    try {
+      const catBase = await buildBuiltinReapetBundle("black");
+      delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: {} });
+
+      const lsKey = "round9-del200-imp300";
+      const targetId = "race_del_imp_cat";
+      const deleteKey = `${lsKey}:delete:${targetId}`;
+      const lsBacking = new Map<string, string>();
+
+      vi.resetModules();
+      const { PreviewPetPackAdapter: ModA } = await import("../src/adapters/previewPetPackAdapter");
+      vi.resetModules();
+      const { PreviewPetPackAdapter: ModB } = await import("../src/adapters/previewPetPackAdapter");
+
+      let currentNow = 1_700_002_000_200;
+      const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+
+      let interceptedDeleteWrite = false;
+      let tabBImportPromise: Promise<unknown> | null = null;
+      const adapterA = new ModA("/assets/pets", lsKey);
+      const adapterB = new ModB("/assets/pets", lsKey);
+
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          get length() {
+            return lsBacking.size;
+          },
+          key: (idx: number) => Array.from(lsBacking.keys())[idx] ?? null,
+          getItem: (k: string) => lsBacking.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            if (!interceptedDeleteWrite && k === deleteKey) {
+              interceptedDeleteWrite = true;
+              // 在 Tab A 写入 v200 delete 前，Tab B 以更高时间戳 v300 完成导入
+              currentNow = 1_700_002_000_300;
+              tabBImportPromise = adapterB.importPack({
+                ...catBase,
+                manifest: { ...catBase.manifest, id: targetId, name: "Newer Import v300" },
+              });
+            }
+            lsBacking.set(k, v);
+          },
+          removeItem: (k: string) => {
+            lsBacking.delete(k);
+          },
+        },
+      });
+
+      await adapterA.deletePack(targetId);
+      if (tabBImportPromise) await tabBImportPromise;
+      adapterA.dispose();
+      adapterB.dispose();
+      dateSpy.mockRestore();
+
+      // 独立重新加载验证 v300 新导入包未被 v200 删除擦除
+      vi.resetModules();
+      const { PreviewPetPackAdapter: FreshMod } = await import("../src/adapters/previewPetPackAdapter");
+      const reloaded = new FreshMod("/assets/pets", lsKey);
+      const list = await reloaded.listPacks();
+      expect(list.map((p) => ({ id: p.id, name: p.name }))).toEqual([
+        { id: targetId, name: "Newer Import v300" },
+      ]);
+      reloaded.dispose();
+    } finally {
+      if (prevNavigatorDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavigatorDesc);
+      } else {
+        delete (globalThis as unknown as { navigator?: unknown }).navigator;
+      }
+      if (prevLocalStorageDesc) {
+        Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
+      } else {
+        delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+      }
+      if (prevBroadcast === undefined) {
+        delete (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel;
+      } else {
+        (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = prevBroadcast;
+      }
+      cleanup();
+    }
+  });
 });
