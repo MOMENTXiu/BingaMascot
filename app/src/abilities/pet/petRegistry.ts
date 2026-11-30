@@ -242,6 +242,13 @@ interface RegisteredPackEntry {
 
 const MAX_CACHED_MESH_ACTORS = 3;
 
+export class StalePackLoadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StalePackLoadError";
+  }
+}
+
 /**
  * 宠物包注册表：
  * 管理内置宠物（`/assets/pets/{id}/pet.manifest.json`）与用户导入的 `.reapet` 宠物包，
@@ -584,7 +591,7 @@ export class PetRegistry {
   /** 若该包是通过摘要延迟注册的，加载其完整 `.reapet` 资源并初始化 Actor（按 id 去重并发加载并带删除/销毁竞态保护） */
   ensureActorInitialized(id: string): Promise<PetActor> {
     if (this.disposed) {
-      return Promise.reject(new Error("PetRegistry 已销毁"));
+      return Promise.reject(new StalePackLoadError("PetRegistry 已销毁"));
     }
     const existing = this.inflightInits.get(id);
     if (existing) {
@@ -602,13 +609,13 @@ export class PetRegistry {
           !this.packs.has(id) ||
           (this.packGenerations.get(id) ?? 0) !== genAtStart
         ) {
-          throw new Error(`宠物包 '${id}' 在加载完成前已被移除或失效`);
+          throw new StalePackLoadError(`宠物包 '${id}' 在加载完成前已被移除或失效`);
         }
         this.applyBundleRegistration(bundle, false);
       }
 
       if (this.disposed) {
-        throw new Error("PetRegistry 已销毁");
+        throw new StalePackLoadError("PetRegistry 已销毁");
       }
 
       const actor = this.getOrCreateActor(id);
@@ -617,7 +624,7 @@ export class PetRegistry {
 
       if (this.disposed || (this.packGenerations.get(id) ?? 0) !== genAfterBundle) {
         actor.dispose();
-        throw new Error(`宠物包 '${id}' 初始化期间已被移除或失效`);
+        throw new StalePackLoadError(`宠物包 '${id}' 初始化期间已被移除或失效`);
       }
       return actor;
     })();

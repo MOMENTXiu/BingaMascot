@@ -855,6 +855,21 @@ export function drawWalkingCat(ctx: CanvasRenderingContext2D, e: WalkCat): void 
   ctx.scale(o, 1);
   strokeLeg(ctx, e, s, n);
   const i = n.landingArms ? morphingBody(ctx, e, n, s) : standingBody(ctx, e, n, s);
+  if (s.tabby) {
+    ctx.save();
+    ctx.clip(i);
+    ctx.strokeStyle = s.stripe ?? s.edge;
+    ctx.lineWidth = 3;
+    ctx.lineCap = "round";
+    ctx.globalAlpha *= 0.42;
+    for (const sx of [-26, -6, 14]) {
+      ctx.beginPath();
+      ctx.moveTo(sx, -112);
+      ctx.quadraticCurveTo(sx + 5, -96, sx + 1, -80);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
   const r = { path: i, transform: ctx.getTransform() };
   ctx.translate(o * n.headX, n.headY);
   const a = (e.look < 0 ? -1 : 1) * o;

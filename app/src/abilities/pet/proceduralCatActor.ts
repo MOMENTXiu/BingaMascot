@@ -14,10 +14,7 @@ import { defaultPose, type Pose } from "../pose/pose";
 import type { PetActor, PetActorEvent, PetTransform } from "./petActor";
 import type { NormalizedPetSignals } from "./signals";
 
-export interface ExtendedCatPalette extends CatPalette {
-  tabby?: boolean;
-  stripe?: string;
-}
+export type ExtendedCatPalette = CatPalette;
 
 export const HUANGZONGZI_PALETTE: ExtendedCatPalette = {
   fur: "#dfa155",
@@ -32,60 +29,6 @@ function fallbackPaletteForId(id: string): ExtendedCatPalette {
   if (id === "black") return { ...CAT_BREEDS.black };
   if (id === "huangzongzi") return { ...HUANGZONGZI_PALETTE };
   return { ...CAT_BREEDS.siamese };
-}
-
-function drawTabbyBackStripes(
-  ctx: CanvasRenderingContext2D,
-  pose: Pose,
-  palette: ExtendedCatPalette,
-): void {
-  if (!palette.tabby) return;
-  const stripe = palette.stripe ?? palette.edge;
-  ctx.save();
-  ctx.strokeStyle = stripe;
-  ctx.lineWidth = 3.2;
-  ctx.lineCap = "round";
-  ctx.globalAlpha *= 0.45;
-  const bx = pose.trunk.x * 0.45;
-  const by = pose.trunk.y * 0.45 + pose.breath * 0.6;
-  // 脊背与肩侧虎斑条纹
-  for (const side of [-1, 1] as const) {
-    ctx.beginPath();
-    ctx.moveTo(231 + side * 40 + bx, 198 + by);
-    ctx.quadraticCurveTo(231 + side * 52 + bx, 206 + by, 231 + side * 46 + bx, 214 + by);
-    ctx.moveTo(231 + side * 44 + bx, 232 + by);
-    ctx.quadraticCurveTo(231 + side * 56 + bx, 240 + by, 231 + side * 48 + bx, 248 + by);
-    ctx.stroke();
-  }
-  ctx.restore();
-}
-
-function drawTabbyHeadStripes(
-  ctx: CanvasRenderingContext2D,
-  pose: Pose,
-  palette: ExtendedCatPalette,
-): void {
-  if (!palette.tabby) return;
-  const stripe = palette.stripe ?? palette.edge;
-  ctx.save();
-  const hx = 231 + pose.headLean.x + pose.turn * 1.35;
-  const hy = 126 + pose.headLean.y + pose.gaze.y * 0.65 + pose.breath;
-  ctx.translate(hx, hy);
-  ctx.rotate(pose.turn * 0.008 + pose.headLean.x * 35e-5);
-  ctx.strokeStyle = stripe;
-  ctx.lineWidth = 2.4;
-  ctx.lineCap = "round";
-  ctx.globalAlpha *= 0.55;
-  // 额头 M 字虎斑纹
-  const yawShift = Math.sin(pose.headYaw) * 18;
-  ctx.beginPath();
-  ctx.moveTo(yawShift - 11, -24);
-  ctx.lineTo(yawShift - 5, -14);
-  ctx.lineTo(yawShift, -22);
-  ctx.lineTo(yawShift + 5, -14);
-  ctx.lineTo(yawShift + 11, -24);
-  ctx.stroke();
-  ctx.restore();
 }
 
 export interface ProceduralCatActorOptions {
@@ -259,16 +202,35 @@ export class ProceduralCatActor implements PetActor {
     this.lastPose = this.applyTypingFallback(base, signals);
   }
 
+  private anchorOffset(): { x: number; y: number } {
+    const a = this.manifest.stageAlignment.worldAnchor;
+    return a ? { x: a.x - 231, y: a.y - 330 } : { x: 0, y: 0 };
+  }
+
   drawBack(ctx: CanvasRenderingContext2D): void {
     if (this.disposed) return;
+    const off = this.anchorOffset();
+    if (off.x !== 0 || off.y !== 0) {
+      ctx.save();
+      ctx.translate(off.x, off.y);
+      drawSittingCatBack(ctx, this.lastPose, this.palette);
+      ctx.restore();
+      return;
+    }
     drawSittingCatBack(ctx, this.lastPose, this.palette);
-    drawTabbyBackStripes(ctx, this.lastPose, this.palette);
   }
 
   drawFront(ctx: CanvasRenderingContext2D): void {
     if (this.disposed) return;
+    const off = this.anchorOffset();
+    if (off.x !== 0 || off.y !== 0) {
+      ctx.save();
+      ctx.translate(off.x, off.y);
+      drawSittingCatFront(ctx, this.lastPose, this.palette);
+      ctx.restore();
+      return;
+    }
     drawSittingCatFront(ctx, this.lastPose, this.palette);
-    drawTabbyHeadStripes(ctx, this.lastPose, this.palette);
   }
 
   drawWithTransform(
@@ -352,27 +314,27 @@ export class ProceduralCatActor implements PetActor {
 
     if (pass === "back" || pass === "all") {
       drawSittingCatBack(ctx, blendedPose, this.palette);
-      drawTabbyBackStripes(ctx, blendedPose, this.palette);
     }
     if (pass === "front") {
       drawSittingCatFront(ctx, blendedPose, this.palette);
-      drawTabbyHeadStripes(ctx, blendedPose, this.palette);
     } else if (pass === "all") {
       drawCatArm(ctx, blendedPose, "left", this.palette);
       drawCatArm(ctx, blendedPose, "right", this.palette);
       drawCatHead(ctx, blendedPose, this.palette, tension * 0.55);
-      drawTabbyHeadStripes(ctx, blendedPose, this.palette);
     }
 
     ctx.restore();
   }
 
   hitRegions(pose: Pose): EllipseRegion[] {
-    return sittingHitRegions(pose);
+    const regions = sittingHitRegions(pose);
+    const off = this.anchorOffset();
+    if (off.x === 0 && off.y === 0) return regions;
+    return regions.map((r) => ({ ...r, x: r.x + off.x, y: r.y + off.y }));
   }
 
   isPointInCharacter(worldX: number, worldY: number): boolean {
-    for (const r of sittingHitRegions(this.lastPose)) {
+    for (const r of this.hitRegions(this.lastPose)) {
       const cx = r.x + r.width * 0.5;
       const cy = r.y + r.height * 0.5;
       const rx = Math.max(1, r.width * 0.5);

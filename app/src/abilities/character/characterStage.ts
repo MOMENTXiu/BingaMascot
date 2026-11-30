@@ -6,7 +6,7 @@ import type { Breed, EllipseRegion } from "../../types/protocol";
 import { BingoController } from "../bingo/controller";
 import { HandoverDirector } from "../pet/handoverDirector";
 import type { PetActor } from "../pet/petActor";
-import { PetRegistry } from "../pet/petRegistry";
+import { PetRegistry, StalePackLoadError } from "../pet/petRegistry";
 import { createZeroSignals, poseToNormalizedSignals } from "../pet/signals";
 import type { Pose } from "../pose/pose";
 import type { CharacterRenderLayer } from "../scene/renderer";
@@ -35,12 +35,26 @@ export class CharacterStage implements CharacterRenderLayer {
   private lastFlashAt = 0;
   private typingPulseBoost = 0;
   private lastLoadError: Error | null = null;
+  private initEpoch = 0;
+  private onActorChangeCb?: (actor: PetActor | null) => void;
   private disposed = false;
 
   constructor(bingo?: BingoController, registry?: PetRegistry) {
     this.registry = registry ?? new PetRegistry();
     this.bingo = bingo ?? new BingoController();
     this.registry.setActor("bingo", this.bingo.meshActor);
+  }
+
+  /** 注册角色实例变更回调（含异步水合替换与异常回退），供上层刷新全局调试句柄 */
+  setOnActorChange(cb: ((actor: PetActor | null) => void) | undefined): void {
+    this.onActorChangeCb = cb;
+  }
+
+  private applyActorSettings(actor: PetActor | null): void {
+    if (!actor || this.disposed) return;
+    actor.setReducedMotion?.(this.reducedMotion);
+    actor.setAnimationEnabled?.(this.animationEnabled);
+    actor.setDebugWireframe?.(this.debugWireframe);
   }
 
   getRegistry(): PetRegistry {
@@ -64,15 +78,23 @@ export class CharacterStage implements CharacterRenderLayer {
     return this.lastLoadError;
   }
 
-  private async initializeWithSafeFallback(breed: Breed): Promise<void> {
+  private async initializeWithSafeFallback(breed: Breed, expectedEpoch?: number): Promise<void> {
     if (this.disposed) return;
+    const token = expectedEpoch ?? this.initEpoch;
     try {
-      await this.registry.ensureActorInitialized(breed);
-      if (!this.disposed && this.activeBreed === breed) {
-        this.lastLoadError = null;
+      const actor = await this.registry.ensureActorInitialized(breed);
+      if (this.disposed || this.activeBreed !== breed || token !== this.initEpoch) {
+        return;
       }
+      this.applyActorSettings(actor);
+      this.lastLoadError = null;
+      this.onActorChangeCb?.(actor);
     } catch (err) {
       if (this.disposed) return;
+      // 被较新的 syncPacks / selectBreed 替代的过期加载结果绝不能误删新包或回退 Bingo
+      if (err instanceof StalePackLoadError || this.activeBreed !== breed || token !== this.initEpoch) {
+        return;
+      }
       const error = err instanceof Error ? err : new Error(String(err));
       this.lastLoadError = error;
       if (breed !== "bingo") {
@@ -83,9 +105,16 @@ export class CharacterStage implements CharacterRenderLayer {
         if (this.activeBreed === breed) {
           this.activeBreed = "bingo";
           this.handover.stop();
-          await this.registry.ensureActorInitialized("bingo").catch((fallbackErr) => {
-            console.warn("Fallback 'bingo' initialization failed:", fallbackErr);
-          });
+          const fallbackActor = await this.registry
+            .ensureActorInitialized("bingo")
+            .catch((fallbackErr) => {
+              console.warn("Fallback 'bingo' initialization failed:", fallbackErr);
+              return this.activeActor();
+            });
+          if (!this.disposed && this.activeBreed === "bingo") {
+            this.applyActorSettings(fallbackActor);
+            this.onActorChangeCb?.(fallbackActor);
+          }
         }
       } else {
         console.warn("Failed to initialize default pet actor 'bingo':", error);
@@ -104,7 +133,9 @@ export class CharacterStage implements CharacterRenderLayer {
     if (this.disposed) return;
     // 确保默认 BingoController 在 loadBuiltins 更新清单后仍保持注册（避免丢弃测试中注入的 mockRenderer）
     this.registry.setActor("bingo", this.bingo.meshActor);
-    await this.initializeWithSafeFallback(this.activeBreed);
+    this.applyActorSettings(this.activeActor());
+    const epoch = ++this.initEpoch;
+    await this.initializeWithSafeFallback(this.activeBreed, epoch);
   }
 
   /** 将后端宠物包列表同步至本地注册表（惰性按需读取 .reapet 资源） */
@@ -127,10 +158,12 @@ export class CharacterStage implements CharacterRenderLayer {
         );
       }
     }
+    const epoch = ++this.initEpoch;
     if (!this.registry.has(this.activeBreed)) {
       this.selectBreed("bingo", false);
     } else {
-      await this.initializeWithSafeFallback(this.activeBreed);
+      this.applyActorSettings(this.activeActor());
+      await this.initializeWithSafeFallback(this.activeBreed, epoch);
     }
   }
 
@@ -141,7 +174,8 @@ export class CharacterStage implements CharacterRenderLayer {
 
     if (pose && !pose.sleeping && !pose.paused) {
       let newestFlash = this.lastFlashAt;
-      for (const [, at] of pose.flashes) {
+      for (const [code, at] of pose.flashes) {
+        if (code.startsWith("Mouse") || code.startsWith("Wheel")) continue;
         if (at > newestFlash) newestFlash = at;
       }
       if (newestFlash > this.lastFlashAt) {
@@ -200,15 +234,15 @@ export class CharacterStage implements CharacterRenderLayer {
     if (this.disposed) return;
     const prev = this.activeBreed;
     this.activeBreed = breed;
+    const epoch = ++this.initEpoch;
     this.handover.start(this.registry, prev, breed, animate, now);
 
     const nextActor = this.activeActor();
     if (nextActor) {
-      nextActor.setReducedMotion?.(this.reducedMotion);
-      nextActor.setAnimationEnabled?.(this.animationEnabled);
-      nextActor.setDebugWireframe?.(this.debugWireframe);
+      this.applyActorSettings(nextActor);
+      this.onActorChangeCb?.(nextActor);
       this.registry.evictInactiveMeshActors(new Set([prev, breed]));
-      void this.initializeWithSafeFallback(breed);
+      void this.initializeWithSafeFallback(breed, epoch);
     }
   }
 

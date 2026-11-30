@@ -157,7 +157,10 @@ export function computeGenericPushFrame(
     if (rAlpha > 0.01) {
       resident = {
         actor: fromActor,
-        passMode: t < T.approachEnd ? "split" : "all",
+        passMode:
+          t < T.approachEnd || (fromActor.manifest.rendererKind === "mesh-rig" && t < T.burstEnd)
+            ? "split"
+            : "all",
         transform: {
           x: rx,
           y: ry,
@@ -210,18 +213,20 @@ export function computeGenericPushFrame(
     vUseWalk = Boolean(toActor.capabilities.walkingSprite || toActor.manifest.handover.duelGroup === "cat");
     vWalkPhase = t / 1000;
     if (vUseWalk) vPassMode = "all";
+    // 在 650ms 落地切换前先抑制伸爪，切换后从 0 平滑拉起避免瞬间突变
     vPawWeight = !vUseWalk && toActor.capabilities.pawIK ? lerp(0, 0.85, smooth(norm(t, 220, T.approachEnd))) : 0;
     if (vPawWeight > 0) vPawTarget = { x: lerp(vx + 65, 178, p), y: pawTargetY };
   } else if (t < T.shoveEnd) {
     const u = norm(t, T.approachEnd, T.shoveEnd);
     const su = smooth(u);
     const bout = Math.sin(u * Math.PI * 5);
+    const ikBlend = smooth(norm(t, T.approachEnd, T.approachEnd + 150));
     vx = lerp(vAnchor.x - 144, vAnchor.x - 98, su) + bout * 13;
     vy = vAnchor.y - Math.max(0, bout) * 6;
-    vTilt = 0.08 + bout * 0.06;
-    vGazeX = 0.92;
-    vPawWeight = toActor.capabilities.pawIK ? 1 : 0;
-    if (vPawWeight > 0) vPawTarget = { x: rxForPaw - 54, y: pawTargetY };
+    vTilt = lerp(0, 0.08 + bout * 0.06, ikBlend);
+    vGazeX = lerp(0.85, 0.92, ikBlend);
+    vPawWeight = toActor.capabilities.pawIK ? ikBlend : 0;
+    if (vPawWeight > 0) vPawTarget = { x: lerp(vx + 60, rxForPaw - 54, ikBlend), y: pawTargetY };
   } else if (t < T.burstEnd) {
     const b = norm(t, T.shoveEnd, T.burstEnd);
     vGazeX = 0.95;

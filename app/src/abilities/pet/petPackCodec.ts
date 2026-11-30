@@ -146,9 +146,47 @@ function validateAssetJsonStructures(
       if (!isPlainRecord(rig) || !Array.isArray(rig.bones) || !Array.isArray(rig.slots)) {
         return `${a.rig} 缺少有效的 bones 或 slots 数组`;
       }
+      for (let i = 0; i < rig.bones.length; i++) {
+        const b = rig.bones[i];
+        if (
+          !isPlainRecord(b) ||
+          typeof b.name !== "string" ||
+          b.name.trim().length === 0 ||
+          typeof b.x !== "number" ||
+          !Number.isFinite(b.x) ||
+          typeof b.y !== "number" ||
+          !Number.isFinite(b.y)
+        ) {
+          return `${a.rig} 第 ${i} 个 bone 条目格式无效`;
+        }
+      }
+      for (let i = 0; i < rig.slots.length; i++) {
+        const s = rig.slots[i];
+        if (
+          !isPlainRecord(s) ||
+          typeof s.name !== "string" ||
+          s.name.trim().length === 0 ||
+          typeof s.frame !== "string" ||
+          s.frame.trim().length === 0 ||
+          typeof s.bone !== "string" ||
+          s.bone.trim().length === 0 ||
+          !isPlainRecord(s.mesh) ||
+          !Array.isArray(s.mesh.vertices) ||
+          !Array.isArray(s.mesh.uvs) ||
+          !Array.isArray(s.mesh.indices) ||
+          (s.mesh.weights !== undefined && !Array.isArray(s.mesh.weights))
+        ) {
+          return `${a.rig} 第 ${i} 个 slot 条目格式无效`;
+        }
+      }
       const atlas = parseDecodedJson(decodedFiles, a.atlas);
       if (!isPlainRecord(atlas) || !isPlainRecord(atlas.frames)) {
         return `${a.atlas} 缺少有效的 frames 对象`;
+      }
+      for (const [k, v] of Object.entries(atlas.frames)) {
+        if (!isPlainRecord(v)) {
+          return `${a.atlas} frame '${k}' 必须为对象`;
+        }
       }
       const anims = parseDecodedJson(decodedFiles, a.animations);
       if (
@@ -158,10 +196,26 @@ function validateAssetJsonStructures(
       ) {
         return `${a.animations} 缺少有效的 states 或 parameters 对象`;
       }
+      for (const [k, v] of Object.entries(anims.states)) {
+        if (!isPlainRecord(v)) {
+          return `${a.animations} state '${k}' 必须为对象`;
+        }
+      }
+      for (const [k, v] of Object.entries(anims.parameters)) {
+        if (!isPlainRecord(v)) {
+          return `${a.animations} parameter '${k}' 必须为对象`;
+        }
+      }
       if (a.walkingMeta) {
         const walk = parseDecodedJson(decodedFiles, a.walkingMeta);
         if (!isPlainRecord(walk) || !Array.isArray(walk.frames)) {
           return `${a.walkingMeta} 缺少有效的 frames 数组`;
+        }
+        for (let i = 0; i < walk.frames.length; i++) {
+          const f = walk.frames[i];
+          if (!(typeof f === "string" && f.trim().length > 0) && !isPlainRecord(f)) {
+            return `${a.walkingMeta} 第 ${i} 个 frame 条目无效`;
+          }
         }
       }
     } catch (err) {

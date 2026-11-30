@@ -43,6 +43,8 @@ export class GenericMeshRenderer {
   private offscreen: HTMLCanvasElement;
   private gl: WebGLRenderingContext | null = null;
   private ctx2d: CanvasRenderingContext2D | null = null;
+  private fallbackCanvas: HTMLCanvasElement | null = null;
+  private fallbackCtx2d: CanvasRenderingContext2D | null = null;
   private program: WebGLProgram | null = null;
   private texture: WebGLTexture | null = null;
   private posBuf: WebGLBuffer | null = null;
@@ -91,9 +93,12 @@ export class GenericMeshRenderer {
         };
         this.onContextRestored = () => {
           if (this.disposed || !this.gl) return;
-          this.contextLost = false;
           this.textureUploaded = false;
-          this.initWebGL(this.gl);
+          if (!this.gl.isContextLost?.() && this.initWebGL(this.gl)) {
+            this.contextLost = false;
+          } else {
+            this.switchToCanvas2DFallback();
+          }
         };
         this.offscreen.addEventListener("webglcontextlost", this.onContextLost);
         this.offscreen.addEventListener("webglcontextrestored", this.onContextRestored);
@@ -113,6 +118,47 @@ export class GenericMeshRenderer {
     canvas.width = size;
     canvas.height = size;
     return canvas;
+  }
+
+  private detachContextListeners(): void {
+    if (this.offscreen && typeof this.offscreen.removeEventListener === "function") {
+      if (this.onContextLost) this.offscreen.removeEventListener("webglcontextlost", this.onContextLost);
+      if (this.onContextRestored) this.offscreen.removeEventListener("webglcontextrestored", this.onContextRestored);
+    }
+    this.onContextLost = undefined;
+    this.onContextRestored = undefined;
+  }
+
+  private ensureFallback2d(): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+    if (this.fallbackCanvas && this.fallbackCtx2d) {
+      return { canvas: this.fallbackCanvas, ctx: this.fallbackCtx2d };
+    }
+    const size = this.offscreen?.width || 1280;
+    const canvas = this.createFreshOffscreen(size);
+    const ctx2d = canvas.getContext("2d");
+    if (!ctx2d) return null;
+    this.fallbackCanvas = canvas;
+    this.fallbackCtx2d = ctx2d;
+    return { canvas, ctx: ctx2d };
+  }
+
+  private switchToCanvas2DFallback(): void {
+    this.detachContextListeners();
+    this.gl = null;
+    this.program = null;
+    this.posBuf = null;
+    this.uvBuf = null;
+    this.idxBuf = null;
+    this.texture = null;
+    this.textureUploaded = false;
+    this.contextLost = false;
+    const fb = this.ensureFallback2d();
+    if (fb) {
+      this.offscreen = fb.canvas;
+      this.ctx2d = fb.ctx;
+      this.fallbackCanvas = null;
+      this.fallbackCtx2d = null;
+    }
   }
 
   get backend(): "webgl" | "canvas2d" | "none" {
@@ -244,11 +290,18 @@ export class GenericMeshRenderer {
         : skelPose.deformedSlots.filter((s) => s.slot.renderPass === pass);
     if (slots.length === 0) return;
 
+    let sourceCanvas = this.offscreen;
     if (this.gl) {
-      if (this.contextLost || !this.ensureTexture()) return;
-      this.renderWebGL(rig, skelPose, slots, align);
+      if (this.contextLost || this.gl.isContextLost?.() || !this.ensureTexture()) {
+        const fb = this.ensureFallback2d();
+        if (!fb) return;
+        this.renderCanvas2D(rig, slots, align, fb.ctx, fb.canvas.width, fb.canvas.height);
+        sourceCanvas = fb.canvas;
+      } else {
+        this.renderWebGL(rig, skelPose, slots, align);
+      }
     } else if (this.ctx2d) {
-      this.renderCanvas2D(rig, slots, align);
+      this.renderCanvas2D(rig, slots, align, this.ctx2d, this.offscreen.width, this.offscreen.height);
     }
 
     const totalW = align.sourceSize.w + align.renderMargin * 2;
@@ -261,11 +314,11 @@ export class GenericMeshRenderer {
     const dh = totalH * align.assetToWorld;
 
     targetCtx.drawImage(
-      this.offscreen,
+      sourceCanvas,
       0,
       0,
-      this.offscreen.width,
-      this.offscreen.height,
+      sourceCanvas.width,
+      sourceCanvas.height,
       dx,
       dy,
       dw,
@@ -358,15 +411,20 @@ export class GenericMeshRenderer {
     _rig: GenericRigData,
     slots: GenericDeformedSlot[],
     align: ResolvedStageAlignment,
+    target2d?: CanvasRenderingContext2D,
+    canvasW?: number,
+    canvasH?: number,
   ): void {
-    const ctx = this.ctx2d!;
+    const ctx = target2d ?? this.ctx2d!;
+    const outW = canvasW ?? this.offscreen.width;
+    const outH = canvasH ?? this.offscreen.height;
     const img = this.atlasImage!;
     const totalW = align.sourceSize.w + align.renderMargin * 2;
     const totalH = align.sourceSize.h + align.renderMargin * 2;
-    const scaleX = this.offscreen.width / totalW;
-    const scaleY = this.offscreen.height / totalH;
+    const scaleX = outW / totalW;
+    const scaleY = outH / totalH;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, this.offscreen.width, this.offscreen.height);
+    ctx.clearRect(0, 0, outW, outH);
     ctx.setTransform(
       scaleX,
       0,
@@ -494,12 +552,7 @@ export class GenericMeshRenderer {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    if (this.offscreen && typeof this.offscreen.removeEventListener === "function") {
-      if (this.onContextLost) this.offscreen.removeEventListener("webglcontextlost", this.onContextLost);
-      if (this.onContextRestored) this.offscreen.removeEventListener("webglcontextrestored", this.onContextRestored);
-    }
-    this.onContextLost = undefined;
-    this.onContextRestored = undefined;
+    this.detachContextListeners();
     const gl = this.gl;
     if (gl) {
       if (this.posBuf) gl.deleteBuffer(this.posBuf);
@@ -511,6 +564,8 @@ export class GenericMeshRenderer {
     }
     this.gl = null;
     this.ctx2d = null;
+    this.fallbackCanvas = null;
+    this.fallbackCtx2d = null;
     this.atlasImage = null;
   }
 }
