@@ -247,9 +247,21 @@ pub(crate) fn delete_pack_in_dir(root: &Path, id: &str) -> Result<(), AppError> 
             "内置角色 \"{id}\" 不能删除"
         )));
     }
-    let pack_dir = resolve_existing_pack_dir(root, id)
+    let canonical_root = fs::canonicalize(root)
         .map_err(|_| AppError::InvalidInput(format!("未找到角色包: \"{id}\"")))?;
-    fs::remove_dir_all(&pack_dir).map_err(|e| AppError::Persistence(e.to_string()))?;
+    let pack_dir = resolve_existing_pack_dir(&canonical_root, id)
+        .map_err(|_| AppError::InvalidInput(format!("未找到角色包: \"{id}\"")))?;
+
+    // 先原子重命名为 `.deleting-*` 临时目录，确保无论后续递归清理是否部分失败，目录对 list()/exists() 立即不可见且不会残留半删包
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let trash_dir = canonical_root.join(format!(".deleting-{id}-{pid}-{seq}"));
+    let _ = fs::remove_dir_all(&trash_dir);
+    fs::rename(&pack_dir, &trash_dir).map_err(|e| AppError::Persistence(e.to_string()))?;
+
+    if let Err(err) = fs::remove_dir_all(&trash_dir) {
+        log::warn!("清理已删除角色包暂存目录 \"{}\" 失败: {err}", trash_dir.display());
+    }
     Ok(())
 }
 
@@ -694,6 +706,12 @@ mod tests {
         delete_pack_in_dir(&root, "shiba-inu").expect("delete must succeed");
         assert!(list_packs_in_dir(&root).is_empty());
         assert!(read_bundle_from_dir(&root, "shiba-inu").is_err());
+
+        // 即使存在残留 `.deleting-*` 清理暂存目录，list() 也绝不能暴露它
+        let stray_trash = root.join(".deleting-ghost-1-1");
+        fs::create_dir_all(&stray_trash).unwrap();
+        fs::write(stray_trash.join("pet.manifest.json"), "{}").unwrap();
+        assert!(list_packs_in_dir(&root).is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }
