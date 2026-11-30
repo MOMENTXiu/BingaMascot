@@ -1364,6 +1364,31 @@ describe("PetSessionActivity 并发、拖拽、命中区与高 DPI 回归", () =
     h.activity.dispose();
   });
 
+  it("BUG-13(切角色拖拽): 拖动 Bingo 产生位移后切至黑猫再释放与重新按下拖拽，第 2 次 beginDrag 正常触发", async () => {
+    vi.useFakeTimers();
+    const h = createSessionHarness({ isNative: true });
+    await h.activity.start();
+
+    // 1) 拖动 Bingo 并产生一次 onWindowMoved（挂载 180ms settle 定时器）
+    h.activity.handlePointerDown({ clientX: 200, clientY: 200, button: 0, ctrlKey: false, now: 100 });
+    h.activity.handlePointerMove({ clientX: 220, clientY: 210, button: 0, ctrlKey: false, now: 116 });
+    expect(h.dragPort.beginDrag).toHaveBeenCalledTimes(1);
+    h.fireMoved({ x: 108, y: 104 });
+
+    // 2) 拖动途中切换为黑猫，再松手释放：旧 settle 定时器必须被清掉，且 Bingo 退出 dragging
+    h.activity.selectBreed("black", false);
+    h.activity.handlePointerEnd({ clientX: 220, clientY: 210, now: 140 });
+    expect(h.stage.getBingoController().getState()).toBe("landing");
+
+    // 3) 立即重新按下，推进 200ms 跨过原 180ms 窗口后移动 >5px：旧定时器绝不得清除新 downPos
+    h.activity.handlePointerDown({ clientX: 210, clientY: 210, button: 0, ctrlKey: false, now: 160 });
+    await vi.advanceTimersByTimeAsync(200);
+    h.activity.handlePointerMove({ clientX: 230, clientY: 225, button: 0, ctrlKey: false, now: 360 });
+    expect(h.dragPort.beginDrag).toHaveBeenCalledTimes(2);
+
+    h.activity.dispose();
+  });
+
   it("R2-01: 晚到的 seq=0 启动快照不得覆盖已到达的实时 pet-input (如 systemPrivacy=true)", async () => {
     let onInputCb: ((f: PetInputFrame) => void) | null = null;
     let resolveState!: (v: { settings: Settings; input: PetInputFrame; version: string; visible?: boolean }) => void;
