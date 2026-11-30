@@ -532,6 +532,7 @@ export class MeshRigActor implements PetActor {
     const s = this.stateMachine.getState();
     if (s !== "idle" && s !== "sleep" && s !== "sleeping") return true;
     for (const ch of this.rig?.physicsChains ?? []) {
+      if (!ch || typeof ch !== "object") continue;
       const val = this.lastSolvedParams[ch.param] ?? this.params.current[ch.param] ?? 0;
       if (Math.abs(val) > 0.4) return true;
     }
@@ -546,9 +547,11 @@ export class MeshRigActor implements PetActor {
     targets: Record<string, number>,
     syncOverrides = true,
   ): void {
+    if (!Array.isArray(rules)) return;
     const isSleepOrPaused = signals.sleeping > 0.5 || signals.paused > 0.5;
     const nextOverrides = new Set<string>();
     for (const rule of rules) {
+      if (!rule || typeof rule !== "object") continue;
       if (rule.whenActive && isSleepOrPaused) continue;
       if (rule.whenNotHovering && this.isHovered) continue;
       if (rule.whenNotDragging && this.isDragging) continue;

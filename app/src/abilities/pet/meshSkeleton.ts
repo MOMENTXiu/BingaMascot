@@ -133,10 +133,11 @@ function evaluateDataDrivenBoneDelta(
   params: Readonly<Record<string, number>>,
 ): BoneDelta {
   const out: BoneDelta = { dx: 0, dy: 0, drot: 0, sx: 1, sy: 1 };
-  if (!rules || rules.length === 0) return out;
+  if (!Array.isArray(rules) || rules.length === 0) return out;
 
   const postRules: BoneBindingRule[] = [];
   for (const rule of rules) {
+    if (!rule || typeof rule !== "object") continue;
     if (rule.mode === "volumeSquashFromSy") {
       postRules.push(rule);
       continue;
