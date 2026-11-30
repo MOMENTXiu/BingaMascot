@@ -13,6 +13,7 @@ use tauri::{
 };
 
 use crate::domain::error::AppError;
+use crate::domain::pet_pack::{is_builtin_pet_id, is_valid_pet_id, PetPackSummary, BUILTIN_BREEDS};
 use crate::domain::settings::Settings;
 use crate::domain::tray::{
     tray_state_for_mode, tray_tooltip, TrayAction, TrayHealthPresentation, TrayIconState,
@@ -29,8 +30,10 @@ pub(crate) const MI_TOGGLE_CLICKTHROUGH: &str = "mi-clickthrough";
 pub(crate) const MI_TOGGLE_INPUT_SYNC: &str = "mi-input-sync";
 pub(crate) const MI_TOGGLE_TRAY_MONO: &str = "mi-tray-mono";
 pub(crate) const MI_CHAR_BINGO: &str = "mi-char-bingo";
+pub(crate) const MI_CHAR_PIG: &str = "mi-char-pig";
 pub(crate) const MI_CHAR_BLACK: &str = "mi-char-black";
 pub(crate) const MI_CHAR_SIAMESE: &str = "mi-char-siamese";
+pub(crate) const MI_CHAR_PACK_PREFIX: &str = "mi-char-pack:";
 pub(crate) const MI_RESET_POS: &str = "mi-resetpos";
 pub(crate) const MI_QUIT: &str = "mi-quit";
 
@@ -57,9 +60,8 @@ const ICON_STATUS_UPDATE_32: &[u8] = include_bytes!("../../icons/tray/tray-statu
 
 #[derive(Clone)]
 struct TrayMenuHandles {
-    char_bingo: CheckMenuItem<Wry>,
-    char_black: CheckMenuItem<Wry>,
-    char_siamese: CheckMenuItem<Wry>,
+    char_menu: Submenu<Wry>,
+    char_items: Vec<(String, CheckMenuItem<Wry>)>,
     pause: CheckMenuItem<Wry>,
     privacy: CheckMenuItem<Wry>,
     clickthrough: CheckMenuItem<Wry>,
@@ -304,11 +306,9 @@ impl TauriTrayGateway {
         let settings = s.clone();
         let update_checks = move || {
             let breed = settings.breed.as_str();
-            let _ = h.char_bingo.set_checked(breed == "bingo");
-            let _ = h.char_black.set_checked(breed == "black");
-            let _ = h
-                .char_siamese
-                .set_checked(breed == "siamese" || breed == "huangzongzi");
+            for (id, item) in &h.char_items {
+                let _ = item.set_checked(is_breed_checked(id, breed));
+            }
             let _ = h.pause.set_checked(settings.paused);
             let _ = h.privacy.set_checked(settings.privacy_mode);
             let _ = h.clickthrough.set_checked(settings.click_through);
@@ -459,6 +459,52 @@ impl TrayGateway for TauriTrayGateway {
     fn sync_menu_checks(&self, s: &Settings) {
         let mono = self.is_mono_mode();
         self.sync_menu_checks_inner(s, mono);
+    }
+
+    fn refresh_breeds(
+        &self,
+        settings: &Settings,
+        packs: &[PetPackSummary],
+    ) -> Result<(), AppError> {
+        let char_menu = {
+            let guard = self.shared.lock().unwrap();
+            guard.handles.as_ref().map(|h| h.char_menu.clone())
+        };
+        let Some(char_menu) = char_menu else {
+            return Ok(());
+        };
+
+        let breed = settings.breed.clone();
+        let packs_owned = packs.to_vec();
+        if std::thread::current().id() == self.main_thread_id {
+            let new_items = populate_char_submenu(&self.app, &char_menu, &breed, &packs_owned)
+                .map_err(|e| AppError::Tray(e.to_string()))?;
+            let mut guard = self.shared.lock().unwrap();
+            if let Some(handles) = guard.handles.as_mut() {
+                handles.char_items = new_items;
+            }
+            return Ok(());
+        }
+
+        let app_cloned = self.app.clone();
+        let shared_cloned = Arc::clone(&self.shared);
+        let (tx, rx) = mpsc::sync_channel::<Result<(), AppError>>(1);
+        self.app
+            .run_on_main_thread(move || {
+                let res = populate_char_submenu(&app_cloned, &char_menu, &breed, &packs_owned)
+                    .map_err(|e| AppError::Tray(e.to_string()))
+                    .map(|new_items| {
+                        let mut guard = shared_cloned.lock().unwrap();
+                        if let Some(handles) = guard.handles.as_mut() {
+                            handles.char_items = new_items;
+                        }
+                    });
+                let _ = tx.send(res);
+            })
+            .map_err(|e| AppError::Tray(e.to_string()))?;
+
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|e| AppError::Tray(format!("等待主线程刷新角色菜单超时或通道关闭: {e}")))?
     }
 
     fn sync_for_settings(&self, s: &Settings, revision: u64) -> Result<(), AppError> {
@@ -621,13 +667,86 @@ pub(crate) fn load_icon(state: TrayIconState) -> tauri::Result<Image<'static>> {
     Ok(img.to_owned())
 }
 
+fn builtin_char_menu_id(id: &str) -> Option<&'static str> {
+    match id {
+        "bingo" => Some(MI_CHAR_BINGO),
+        "pig" => Some(MI_CHAR_PIG),
+        "black" => Some(MI_CHAR_BLACK),
+        "siamese" => Some(MI_CHAR_SIAMESE),
+        _ => None,
+    }
+}
+
+fn is_breed_checked(item_id: &str, current_breed: &str) -> bool {
+    if item_id == "siamese" {
+        current_breed == "siamese" || current_breed == "huangzongzi"
+    } else {
+        current_breed == item_id
+    }
+}
+
+fn populate_char_submenu(
+    app: &AppHandle,
+    char_menu: &Submenu<Wry>,
+    current_breed: &str,
+    packs: &[PetPackSummary],
+) -> tauri::Result<Vec<(String, CheckMenuItem<Wry>)>> {
+    if let Ok(existing) = char_menu.items() {
+        for item in existing {
+            let _ = char_menu.remove(&item);
+        }
+    }
+
+    let mut char_items = Vec::with_capacity(BUILTIN_BREEDS.len() + packs.len());
+    for (id, label) in BUILTIN_BREEDS {
+        let Some(menu_id) = builtin_char_menu_id(id) else {
+            continue;
+        };
+        let item = CheckMenuItem::with_id(
+            app,
+            menu_id,
+            *label,
+            true,
+            is_breed_checked(id, current_breed),
+            None::<&str>,
+        )?;
+        char_menu.append(&item)?;
+        char_items.push(((*id).to_string(), item));
+    }
+
+    let user_packs: Vec<&PetPackSummary> = packs
+        .iter()
+        .filter(|p| is_valid_pet_id(&p.id) && !is_builtin_pet_id(&p.id))
+        .collect();
+    if !user_packs.is_empty() {
+        let sep = PredefinedMenuItem::separator(app)?;
+        char_menu.append(&sep)?;
+        for pack in user_packs {
+            let menu_id = format!("{MI_CHAR_PACK_PREFIX}{}", pack.id);
+            let item = CheckMenuItem::with_id(
+                app,
+                menu_id,
+                &pack.name,
+                true,
+                is_breed_checked(&pack.id, current_breed),
+                None::<&str>,
+            )?;
+            char_menu.append(&item)?;
+            char_items.push((pack.id.clone(), item));
+        }
+    }
+
+    Ok(char_items)
+}
+
 fn menu_id_to_action(id: &str) -> Option<TrayAction> {
     match id {
         MI_TOGGLE_VISIBLE => Some(TrayAction::ToggleVisible),
         MI_SETTINGS => Some(TrayAction::OpenSettings),
-        MI_CHAR_BINGO => Some(TrayAction::SelectBreed("bingo")),
-        MI_CHAR_BLACK => Some(TrayAction::SelectBreed("black")),
-        MI_CHAR_SIAMESE => Some(TrayAction::SelectBreed("siamese")),
+        MI_CHAR_BINGO => Some(TrayAction::SelectBreed("bingo".into())),
+        MI_CHAR_PIG => Some(TrayAction::SelectBreed("pig".into())),
+        MI_CHAR_BLACK => Some(TrayAction::SelectBreed("black".into())),
+        MI_CHAR_SIAMESE => Some(TrayAction::SelectBreed("siamese".into())),
         MI_TOGGLE_PAUSE => Some(TrayAction::TogglePause),
         MI_TOGGLE_PRIVACY => Some(TrayAction::TogglePrivacy),
         MI_TOGGLE_CLICKTHROUGH => Some(TrayAction::ToggleClickThrough),
@@ -635,13 +754,20 @@ fn menu_id_to_action(id: &str) -> Option<TrayAction> {
         MI_TOGGLE_TRAY_MONO => Some(TrayAction::ToggleMonoMode),
         MI_RESET_POS => Some(TrayAction::ResetPosition),
         MI_QUIT => Some(TrayAction::Quit),
-        _ => None,
+        _ => id.strip_prefix(MI_CHAR_PACK_PREFIX).and_then(|pack_id| {
+            if is_valid_pet_id(pack_id) && !is_builtin_pet_id(pack_id) {
+                Some(TrayAction::SelectBreed(pack_id.to_string()))
+            } else {
+                None
+            }
+        }),
     }
 }
 
 pub(crate) fn setup(
     app: &AppHandle,
     init_settings: &Settings,
+    init_packs: &[PetPackSummary],
     init_state: TrayIconState,
     gateway: &TauriTrayGateway,
     on_action: Arc<dyn Fn(TrayAction) + Send + Sync>,
@@ -655,36 +781,8 @@ pub(crate) fn setup(
         true,
         None::<&str>,
     )?;
-    let char_bingo = CheckMenuItem::with_id(
-        app,
-        MI_CHAR_BINGO,
-        "Bingo（冰狗）",
-        true,
-        init_settings.breed == "bingo",
-        None::<&str>,
-    )?;
-    let char_black = CheckMenuItem::with_id(
-        app,
-        MI_CHAR_BLACK,
-        "黑猫",
-        true,
-        init_settings.breed == "black",
-        None::<&str>,
-    )?;
-    let char_siamese = CheckMenuItem::with_id(
-        app,
-        MI_CHAR_SIAMESE,
-        "暹罗猫",
-        true,
-        init_settings.breed == "siamese" || init_settings.breed == "huangzongzi",
-        None::<&str>,
-    )?;
-    let char_menu = Submenu::with_items(
-        app,
-        "切换角色",
-        true,
-        &[&char_bingo, &char_black, &char_siamese],
-    )?;
+    let char_menu = Submenu::new(app, "切换角色", true)?;
+    let char_items = populate_char_submenu(app, &char_menu, &init_settings.breed, init_packs)?;
     let settings = MenuItem::with_id(app, MI_SETTINGS, "打开设置...", true, None::<&str>)?;
     let pause = CheckMenuItem::with_id(
         app,
@@ -754,9 +852,8 @@ pub(crate) fn setup(
     )?;
 
     gateway.set_handles(TrayMenuHandles {
-        char_bingo,
-        char_black,
-        char_siamese,
+        char_menu,
+        char_items,
         pause,
         privacy,
         clickthrough,
@@ -1114,5 +1211,36 @@ mod tests {
         assert_eq!(attempts, 5);
         assert_eq!(sleeps, 5);
         assert_eq!(shared.lock().unwrap().failed_generation, Some(1));
+    }
+
+    #[test]
+    fn menu_id_to_action_handles_all_builtins_and_dynamic_packs() {
+        assert_eq!(
+            menu_id_to_action(MI_CHAR_BINGO),
+            Some(TrayAction::SelectBreed("bingo".into()))
+        );
+        assert_eq!(
+            menu_id_to_action(MI_CHAR_PIG),
+            Some(TrayAction::SelectBreed("pig".into()))
+        );
+        assert_eq!(
+            menu_id_to_action(MI_CHAR_BLACK),
+            Some(TrayAction::SelectBreed("black".into()))
+        );
+        assert_eq!(
+            menu_id_to_action(MI_CHAR_SIAMESE),
+            Some(TrayAction::SelectBreed("siamese".into()))
+        );
+        assert_eq!(
+            menu_id_to_action("mi-char-pack:custom-shiba_1"),
+            Some(TrayAction::SelectBreed("custom-shiba_1".into()))
+        );
+        assert_eq!(menu_id_to_action("mi-char-pack:bingo"), None);
+        assert_eq!(menu_id_to_action("mi-char-pack:Bad!Id"), None);
+        assert_eq!(menu_id_to_action("mi-char-pack:"), None);
+
+        assert!(is_breed_checked("siamese", "huangzongzi"));
+        assert!(is_breed_checked("pig", "pig"));
+        assert!(!is_breed_checked("bingo", "pig"));
     }
 }
