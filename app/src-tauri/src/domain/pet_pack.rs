@@ -1,6 +1,6 @@
 //! 通用桌宠包（.reapet / reapet-bundle/v1）领域模型、路径安全校验与纯 Rust Base64 编解码。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -8,6 +8,7 @@ use crate::domain::error::AppError;
 
 pub(crate) const REAPET_BUNDLE_FORMAT: &str = "reapet-bundle/v1";
 pub(crate) const PET_MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub(crate) const PET_MANIFEST_FILENAME: &str = "pet.manifest.json";
 pub(crate) const MAX_PACK_FILES: usize = 64;
 pub(crate) const MAX_PACK_FILE_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const MAX_PACK_TOTAL_BYTES: usize = 25 * 1024 * 1024;
@@ -98,10 +99,8 @@ pub(crate) struct PetManifestSummary {
     pub assets: serde_json::Value,
     pub stage_alignment: StageAlignmentSummary,
     pub capabilities: CapabilitiesSummary,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interactions: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handover: Option<serde_json::Value>,
+    pub interactions: serde_json::Value,
+    pub handover: serde_json::Value,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -135,6 +134,13 @@ pub(crate) struct ReapetBundleV1 {
     pub exported_at: String,
     pub manifest: PetManifestSummary,
     pub files: BTreeMap<String, ReapetFileEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ValidatedReapetBundle {
+    pub manifest: PetManifestSummary,
+    /// 包含规范化 `pet.manifest.json` 在内的全部已校验文件（总文件数 <= 64，总解码体积 <= 25 MiB）。
+    pub files: Vec<(String, Vec<u8>)>,
 }
 
 /// 校验宠物 ID：`^[a-z0-9][a-z0-9_-]{1,47}$`（2..=48 字符，小写字母/数字开头）。
@@ -187,27 +193,57 @@ pub(crate) fn is_safe_relative_path(rel: &str) -> bool {
         .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
-/// 纯 Rust 标准 Base64 解码器（RFC 4648，忽略 ASCII 空白并校验填充与字符集）。
+/// 纯 Rust 流式 Base64 解码器（RFC 4648，零中间 Vec 分配，并在解码前/中严格限制最大输出字节数）。
 pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, AppError> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if clean.is_empty() {
+    decode_base64_bounded(input, MAX_PACK_FILE_BYTES)
+}
+
+pub(crate) fn decode_base64_bounded(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, AppError> {
+    // O(1) 原始输入上限保护（允许最多 2x 空白/换行开销），防止恶意超大字符串在扫描阶段耗尽内存
+    let max_raw_len = max_decoded_bytes.saturating_mul(2).saturating_add(64);
+    if input.len() > max_raw_len {
+        return Err(AppError::Validation(
+            "Base64 编码输入长度超出允许上限".into(),
+        ));
+    }
+
+    let non_ws_len = input.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+    if non_ws_len == 0 {
         return Ok(Vec::new());
     }
-    if clean.len() % 4 != 0 {
+    if non_ws_len % 4 != 0 {
         return Err(AppError::Validation(
             "Base64 内容长度必须为 4 的倍数".into(),
         ));
     }
+    let estimated_max_out = (non_ws_len / 4).saturating_mul(3);
+    if estimated_max_out > max_decoded_bytes.saturating_add(3) {
+        return Err(AppError::Validation(
+            "Base64 解码体积超出单文件上限".into(),
+        ));
+    }
 
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    let num_chunks = clean.len() / 4;
+    let mut out = Vec::with_capacity(estimated_max_out.min(max_decoded_bytes));
+    let total_chunks = non_ws_len / 4;
+    let mut chunk = [0u8; 4];
+    let mut chunk_pos = 0usize;
+    let mut chunk_idx = 0usize;
 
-    for (chunk_idx, chunk) in clean.chunks_exact(4).enumerate() {
-        let is_last = chunk_idx + 1 == num_chunks;
-        let pad_count = chunk.iter().filter(|&&b| b == b'=').count();
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        chunk[chunk_pos] = b;
+        chunk_pos += 1;
+        if chunk_pos < 4 {
+            continue;
+        }
+        chunk_pos = 0;
+
+        let is_last = chunk_idx + 1 == total_chunks;
+        chunk_idx += 1;
+
+        let pad_count = chunk.iter().filter(|&&c| c == b'=').count();
         if pad_count > 0 && !is_last {
             return Err(AppError::Validation(
                 "Base64 填充符 '=' 仅允许出现在末尾".into(),
@@ -235,6 +271,19 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, AppError> {
         } else {
             decode_b64_char(chunk[3])?
         };
+
+        let append_len = if chunk[2] == b'=' {
+            1
+        } else if chunk[3] == b'=' {
+            2
+        } else {
+            3
+        };
+        if out.len().saturating_add(append_len) > max_decoded_bytes {
+            return Err(AppError::Validation(
+                "Base64 解码体积超出单文件上限".into(),
+            ));
+        }
 
         out.push((v0 << 2) | (v1 >> 4));
         if chunk[2] != b'=' {
@@ -291,10 +340,10 @@ pub(crate) fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-/// 校验导入的 `.reapet` 包并解码为 `(相对路径, 字节)` 列表（不含 `pet.manifest.json` 的自动覆盖）。
+/// 严格校验导入的 `.reapet` 包（含清单必填项、JSON 资源结构、路径安全及含 `pet.manifest.json` 在内的 64 文件 / 25 MiB 配额）。
 pub(crate) fn validate_reapet_bundle(
     bundle: &ReapetBundleV1,
-) -> Result<Vec<(String, Vec<u8>)>, AppError> {
+) -> Result<ValidatedReapetBundle, AppError> {
     if bundle.format != REAPET_BUNDLE_FORMAT {
         return Err(AppError::Validation(format!(
             "不支持的宠物包格式: {}（期望 {REAPET_BUNDLE_FORMAT}）",
@@ -329,17 +378,37 @@ pub(crate) fn validate_reapet_bundle(
             manifest.renderer_kind
         )));
     }
+    validate_manifest_interactions_and_handover(manifest)?;
 
-    if bundle.files.len() > MAX_PACK_FILES {
+    // 计算最终落盘文件总数（含自动生成的规范化 pet.manifest.json），与 read_bundle 一致按 <= 64 校验
+    let non_manifest_count = bundle
+        .files
+        .keys()
+        .filter(|k| k.as_str() != PET_MANIFEST_FILENAME)
+        .count();
+    let total_disk_files = non_manifest_count + 1;
+    if total_disk_files > MAX_PACK_FILES {
         return Err(AppError::Validation(format!(
-            "宠物包文件数量超出上限（{} > {MAX_PACK_FILES}）",
-            bundle.files.len()
+            "宠物包文件总数（含 {PET_MANIFEST_FILENAME}）超出上限（{total_disk_files} > {MAX_PACK_FILES}）"
         )));
     }
 
-    let mut decoded_files = Vec::with_capacity(bundle.files.len());
-    let mut seen_paths = HashSet::with_capacity(bundle.files.len());
-    let mut total_bytes: usize = 0;
+    let manifest_bytes = serde_json::to_vec_pretty(manifest)
+        .map_err(|e| AppError::Validation(format!("序列化清单失败: {e}")))?;
+    if manifest_bytes.len() > MAX_PACK_FILE_BYTES {
+        return Err(AppError::Validation(format!(
+            "清单 {PET_MANIFEST_FILENAME} 超出单文件 10 MiB 上限"
+        )));
+    }
+
+    let mut decoded_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(total_disk_files);
+    let mut seen_paths = HashSet::with_capacity(bundle.files.len() + 1);
+    let mut total_bytes: usize = manifest_bytes.len();
+    if total_bytes > MAX_PACK_TOTAL_BYTES {
+        return Err(AppError::Validation(
+            "宠物包解码总大小超出 25 MiB 上限".into(),
+        ));
+    }
 
     for (rel_path, entry) in &bundle.files {
         if !is_safe_relative_path(rel_path) {
@@ -362,29 +431,9 @@ pub(crate) fn validate_reapet_bundle(
                 }
                 entry.content.as_bytes().to_vec()
             }
-            "base64" => {
-                let estimated_max = (entry.content.len() / 4) * 3 + 3;
-                if estimated_max > MAX_PACK_FILE_BYTES + 4096 {
-                    // 精确检查前避免超大无效内存分配；仍需考虑空白符，仅当远超上限时提前拒绝
-                    let non_ws = entry
-                        .content
-                        .bytes()
-                        .filter(|b| !b.is_ascii_whitespace())
-                        .count();
-                    if (non_ws / 4) * 3 > MAX_PACK_FILE_BYTES + 3 {
-                        return Err(AppError::Validation(format!(
-                            "文件 \"{rel_path}\" 超出单文件 10 MiB 上限"
-                        )));
-                    }
-                }
-                let raw = decode_base64(&entry.content)?;
-                if raw.len() > MAX_PACK_FILE_BYTES {
-                    return Err(AppError::Validation(format!(
-                        "文件 \"{rel_path}\" 超出单文件 10 MiB 上限"
-                    )));
-                }
-                raw
-            }
+            "base64" => decode_base64(&entry.content).map_err(|e| {
+                AppError::Validation(format!("文件 \"{rel_path}\" 解码失败: {e}"))
+            })?,
             other => {
                 return Err(AppError::Validation(format!(
                     "文件 \"{rel_path}\" 使用了不支持的编码 \"{other}\""
@@ -392,31 +441,73 @@ pub(crate) fn validate_reapet_bundle(
             }
         };
 
-        total_bytes = total_bytes.saturating_add(bytes.len());
-        if total_bytes > MAX_PACK_TOTAL_BYTES {
-            return Err(AppError::Validation(
-                "宠物包解码总大小超出 25 MiB 上限".into(),
-            ));
+        if rel_path != PET_MANIFEST_FILENAME {
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            if total_bytes > MAX_PACK_TOTAL_BYTES {
+                return Err(AppError::Validation(
+                    "宠物包解码总大小（含 pet.manifest.json）超出 25 MiB 上限".into(),
+                ));
+            }
+            decoded_files.push((rel_path.clone(), bytes));
         }
-
-        decoded_files.push((rel_path.clone(), bytes));
     }
 
-    validate_manifest_asset_refs(manifest, &seen_paths)?;
+    let file_map: HashMap<&str, &[u8]> = decoded_files
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    validate_manifest_asset_refs_and_json(manifest, &file_map)?;
 
-    Ok(decoded_files)
+    decoded_files.push((PET_MANIFEST_FILENAME.into(), manifest_bytes));
+
+    Ok(ValidatedReapetBundle {
+        manifest: manifest.clone(),
+        files: decoded_files,
+    })
 }
 
-fn validate_manifest_asset_refs(
+fn validate_manifest_interactions_and_handover(
     manifest: &PetManifestSummary,
-    present_paths: &HashSet<&str>,
+) -> Result<(), AppError> {
+    let interactions = manifest
+        .interactions
+        .as_object()
+        .ok_or_else(|| AppError::Validation("manifest.interactions 必须为 JSON 对象".into()))?;
+    if !interactions
+        .get("hitZones")
+        .is_some_and(|v| v.is_array())
+    {
+        return Err(AppError::Validation(
+            "manifest.interactions.hitZones 必须为数组".into(),
+        ));
+    }
+
+    let handover = manifest
+        .handover
+        .as_object()
+        .ok_or_else(|| AppError::Validation("manifest.handover 必须为 JSON 对象".into()))?;
+    let style = handover
+        .get("style")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AppError::Validation("manifest.handover.style 缺失或非字符串".into()))?;
+    if !matches!(style, "cat-duel" | "push-squish" | "hop-slide") {
+        return Err(AppError::Validation(format!(
+            "不支持的 manifest.handover.style=\"{style}\""
+        )));
+    }
+    Ok(())
+}
+
+fn validate_manifest_asset_refs_and_json(
+    manifest: &PetManifestSummary,
+    files: &HashMap<&str, &[u8]>,
 ) -> Result<(), AppError> {
     let assets_obj = manifest
         .assets
         .as_object()
         .ok_or_else(|| AppError::Validation("manifest.assets 必须为 JSON 对象".into()))?;
 
-    let require_asset_file = |key: &str| -> Result<(), AppError> {
+    let require_asset_bytes = |key: &str| -> Result<(&str, &[u8]), AppError> {
         let rel = assets_obj
             .get(key)
             .and_then(|v| v.as_str())
@@ -426,30 +517,57 @@ fn validate_manifest_asset_refs(
                 "manifest.assets.{key} 路径不安全: \"{rel}\""
             )));
         }
-        if !present_paths.contains(rel) {
-            return Err(AppError::Validation(format!(
-                "缺少必需资源文件 \"{rel}\"（manifest.assets.{key}）"
-            )));
-        }
-        Ok(())
+        let bytes = files.get(rel).copied().ok_or_else(|| {
+            AppError::Validation(format!("缺少必需资源文件 \"{rel}\"（manifest.assets.{key}）"))
+        })?;
+        Ok((rel, bytes))
     };
 
     if manifest.renderer_kind == "mesh-rig" {
-        require_asset_file("rig")?;
-        require_asset_file("atlas")?;
-        require_asset_file("atlasImage")?;
-        require_asset_file("animations")?;
+        let (rig_rel, rig_bytes) = require_asset_bytes("rig")?;
+        let (atlas_rel, atlas_bytes) = require_asset_bytes("atlas")?;
+        let _ = require_asset_bytes("atlasImage")?;
+        let (anim_rel, anim_bytes) = require_asset_bytes("animations")?;
+
+        let rig_json = parse_json_object(rig_rel, rig_bytes)?;
+        if !rig_json.get("bones").is_some_and(|v| v.is_array())
+            || !rig_json.get("slots").is_some_and(|v| v.is_array())
+        {
+            return Err(AppError::Validation(format!(
+                "{rig_rel} 必须包含 bones 与 slots 数组"
+            )));
+        }
+
+        let atlas_json = parse_json_object(atlas_rel, atlas_bytes)?;
+        if !atlas_json.get("frames").is_some_and(|v| v.is_object()) {
+            return Err(AppError::Validation(format!(
+                "{atlas_rel} 必须包含 frames 对象"
+            )));
+        }
+
+        let anim_json = parse_json_object(anim_rel, anim_bytes)?;
+        if !anim_json.get("states").is_some_and(|v| v.is_object())
+            || !anim_json.get("parameters").is_some_and(|v| v.is_object())
+        {
+            return Err(AppError::Validation(format!(
+                "{anim_rel} 必须包含 states 与 parameters 对象"
+            )));
+        }
 
         if let Some(meta_val) = assets_obj.get("walkingMeta") {
             if !meta_val.is_null() {
                 let rel = meta_val.as_str().ok_or_else(|| {
                     AppError::Validation("manifest.assets.walkingMeta 必须为字符串".into())
                 })?;
-                if !is_safe_relative_path(rel) || !present_paths.contains(rel) {
+                if !is_safe_relative_path(rel) {
                     return Err(AppError::Validation(format!(
-                        "缺少或非法 walkingMeta 资源文件: \"{rel}\""
+                        "manifest.assets.walkingMeta 路径不安全: \"{rel}\""
                     )));
                 }
+                let bytes = files.get(rel).copied().ok_or_else(|| {
+                    AppError::Validation(format!("缺少 walkingMeta 资源文件: \"{rel}\""))
+                })?;
+                let _ = parse_json_object(rel, bytes)?;
             }
         }
 
@@ -462,7 +580,7 @@ fn validate_manifest_asset_refs(
                     let rel = item.as_str().ok_or_else(|| {
                         AppError::Validation("manifest.assets.walkingFrames 元素必须为字符串".into())
                     })?;
-                    if !is_safe_relative_path(rel) || !present_paths.contains(rel) {
+                    if !is_safe_relative_path(rel) || !files.contains_key(rel) {
                         return Err(AppError::Validation(format!(
                             "缺少或非法 walkingFrames 资源文件: \"{rel}\""
                         )));
@@ -471,12 +589,24 @@ fn validate_manifest_asset_refs(
             }
         }
     } else if manifest.renderer_kind == "procedural-cat" {
-        require_asset_file("palette")?;
+        let (palette_rel, palette_bytes) = require_asset_bytes("palette")?;
+        let palette_json = parse_json_object(palette_rel, palette_bytes)?;
+        for color_key in ["fur", "edge", "iris", "whisker"] {
+            let valid = palette_json
+                .get(color_key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if !valid {
+                return Err(AppError::Validation(format!(
+                    "{palette_rel} 缺少或非法颜色字段 \"{color_key}\""
+                )));
+            }
+        }
 
         if let Some(voice_val) = assets_obj.get("duelVoice") {
             if let Some(rel) = voice_val.as_str() {
                 if !rel.is_empty() && !rel.starts_with("/assets/") {
-                    if !is_safe_relative_path(rel) || !present_paths.contains(rel) {
+                    if !is_safe_relative_path(rel) || !files.contains_key(rel) {
                         return Err(AppError::Validation(format!(
                             "缺少或非法 duelVoice 资源文件: \"{rel}\""
                         )));
@@ -493,7 +623,7 @@ fn validate_manifest_asset_refs(
                     "manifest.avatar 路径不安全: \"{avatar}\""
                 )));
             }
-            if !present_paths.contains(avatar) {
+            if !files.contains_key(avatar) {
                 return Err(AppError::Validation(format!(
                     "缺少 manifest.avatar 指定文件: \"{avatar}\""
                 )));
@@ -502,6 +632,18 @@ fn validate_manifest_asset_refs(
     }
 
     Ok(())
+}
+
+fn parse_json_object<'a>(
+    rel_path: &str,
+    bytes: &[u8],
+) -> Result<serde_json::Map<String, serde_json::Value>, AppError> {
+    let val: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
+        AppError::Validation(format!("解析资源 JSON \"{rel_path}\" 失败: {e}"))
+    })?;
+    val.as_object().cloned().ok_or_else(|| {
+        AppError::Validation(format!("资源 JSON \"{rel_path}\" 顶层必须为对象"))
+    })
 }
 
 #[cfg(test)]
@@ -555,8 +697,8 @@ mod tests {
                 motions: vec![],
                 extra: BTreeMap::new(),
             },
-            interactions: Some(serde_json::json!({ "hitZones": [] })),
-            handover: Some(serde_json::json!({ "style": "push-squish" })),
+            interactions: serde_json::json!({ "hitZones": [] }),
+            handover: serde_json::json!({ "style": "push-squish" }),
             extra: BTreeMap::new(),
         }
     }
@@ -571,8 +713,14 @@ mod tests {
 
     fn sample_mesh_bundle(id: &str) -> ReapetBundleV1 {
         let mut files = BTreeMap::new();
-        files.insert("rig.json".into(), utf8_entry("{}", "application/json"));
-        files.insert("atlas.json".into(), utf8_entry("{}", "application/json"));
+        files.insert(
+            "rig.json".into(),
+            utf8_entry(r#"{"bones":[],"slots":[]}"#, "application/json"),
+        );
+        files.insert(
+            "atlas.json".into(),
+            utf8_entry(r#"{"frames":{}}"#, "application/json"),
+        );
         files.insert(
             "atlas.png".into(),
             ReapetFileEntry {
@@ -583,7 +731,7 @@ mod tests {
         );
         files.insert(
             "animations.json".into(),
-            utf8_entry("{}", "application/json"),
+            utf8_entry(r#"{"parameters":{},"states":{}}"#, "application/json"),
         );
         files.insert(
             "avatar.svg".into(),
@@ -593,6 +741,27 @@ mod tests {
             format: REAPET_BUNDLE_FORMAT.into(),
             exported_at: "2026-12-01T00:00:00Z".into(),
             manifest: sample_manifest(id, "mesh-rig"),
+            files,
+        }
+    }
+
+    fn sample_cat_bundle(id: &str) -> ReapetBundleV1 {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "palette.json".into(),
+            utf8_entry(
+                r##"{"fur":"#111111","edge":"#222222","iris":"#333333","whisker":"#444444"}"##,
+                "application/json",
+            ),
+        );
+        files.insert(
+            "avatar.svg".into(),
+            utf8_entry("<svg></svg>", "image/svg+xml"),
+        );
+        ReapetBundleV1 {
+            format: REAPET_BUNDLE_FORMAT.into(),
+            exported_at: "2026-12-01T00:00:00Z".into(),
+            manifest: sample_manifest(id, "procedural-cat"),
             files,
         }
     }
@@ -653,7 +822,6 @@ mod tests {
             assert_eq!(decoded, raw);
         }
 
-        // 支持忽略合法空白
         assert_eq!(decode_base64("Zm9v\n YmFy\r\n").unwrap(), b"foobar");
 
         assert!(decode_base64("abc").is_err());
@@ -661,13 +829,18 @@ mod tests {
         assert!(decode_base64("a===").is_err());
         assert!(decode_base64("ab==cdef").is_err());
         assert!(decode_base64("ab$d").is_err());
+        assert!(decode_base64_bounded("Zm9vYmFy", 5).is_err());
     }
 
     #[test]
     fn validate_bundle_accepts_valid_and_protects_builtins() {
         let valid = sample_mesh_bundle("custom-shiba_1");
-        let files = validate_reapet_bundle(&valid).expect("valid bundle must pass");
-        assert_eq!(files.len(), 5);
+        let validated = validate_reapet_bundle(&valid).expect("valid bundle must pass");
+        assert_eq!(validated.files.len(), 6); // 5 asset files + pet.manifest.json
+
+        let valid_cat = sample_cat_bundle("custom-cat_1");
+        let validated_cat = validate_reapet_bundle(&valid_cat).expect("valid cat bundle must pass");
+        assert_eq!(validated_cat.files.len(), 3);
 
         for builtin in ["bingo", "pig", "black", "siamese", "huangzongzi"] {
             let mut b = sample_mesh_bundle(builtin);
@@ -679,7 +852,43 @@ mod tests {
     }
 
     #[test]
-    fn validate_bundle_rejects_bad_format_missing_files_and_size_caps() {
+    fn validate_bundle_enforces_strict_asset_schemas_and_manifest_fields() {
+        let mut missing_hit_zones = sample_mesh_bundle("custom-a");
+        missing_hit_zones.manifest.interactions = serde_json::json!({});
+        assert!(validate_reapet_bundle(&missing_hit_zones).is_err());
+
+        let mut bad_handover = sample_mesh_bundle("custom-a");
+        bad_handover.manifest.handover = serde_json::json!({ "style": "invalid-style" });
+        assert!(validate_reapet_bundle(&bad_handover).is_err());
+
+        let mut bad_rig = sample_mesh_bundle("custom-a");
+        bad_rig
+            .files
+            .insert("rig.json".into(), utf8_entry(r#"{"bones":[]}"#, "application/json"));
+        assert!(validate_reapet_bundle(&bad_rig).is_err());
+
+        let mut bad_atlas = sample_mesh_bundle("custom-a");
+        bad_atlas
+            .files
+            .insert("atlas.json".into(), utf8_entry(r#"{}"#, "application/json"));
+        assert!(validate_reapet_bundle(&bad_atlas).is_err());
+
+        let mut bad_anim = sample_mesh_bundle("custom-a");
+        bad_anim
+            .files
+            .insert("animations.json".into(), utf8_entry(r#"{"states":{}}"#, "application/json"));
+        assert!(validate_reapet_bundle(&bad_anim).is_err());
+
+        let mut bad_cat = sample_cat_bundle("custom-cat-bad");
+        bad_cat.files.insert(
+            "palette.json".into(),
+            utf8_entry(r##"{"fur":"#111","edge":"#222"}"##, "application/json"),
+        );
+        assert!(validate_reapet_bundle(&bad_cat).is_err());
+    }
+
+    #[test]
+    fn validate_bundle_rejects_bad_format_missing_files_and_unified_quotas() {
         let mut bad_fmt = sample_mesh_bundle("custom-a");
         bad_fmt.format = "other/v1".into();
         assert!(validate_reapet_bundle(&bad_fmt).is_err());
@@ -688,14 +897,23 @@ mod tests {
         missing_rig.files.remove("rig.json");
         assert!(validate_reapet_bundle(&missing_rig).is_err());
 
-        let mut too_many = sample_mesh_bundle("custom-a");
-        for idx in 0..61 {
-            too_many
+        // 5 资产 + 58 extra = 63 非清单文件 (+ pet.manifest.json = 64 个盘上文件) 必须通过
+        let mut exact_64 = sample_mesh_bundle("custom-exact64");
+        for idx in 0..58 {
+            exact_64
                 .files
                 .insert(format!("extra_{idx}.txt"), utf8_entry("ok", "text/plain"));
         }
-        assert!(too_many.files.len() > MAX_PACK_FILES);
-        assert!(validate_reapet_bundle(&too_many).is_err());
+        assert_eq!(exact_64.files.len(), 63);
+        let validated_64 = validate_reapet_bundle(&exact_64).expect("63 non-manifest + manifest = 64 must pass");
+        assert_eq!(validated_64.files.len(), 64);
+
+        // 再加 1 个则总盘上文件为 65 > 64，必须拒绝
+        let mut over_64 = exact_64;
+        over_64
+            .files
+            .insert("extra_58.txt".into(), utf8_entry("ok", "text/plain"));
+        assert!(validate_reapet_bundle(&over_64).is_err());
 
         let mut oversized_file = sample_mesh_bundle("custom-a");
         oversized_file.files.insert(

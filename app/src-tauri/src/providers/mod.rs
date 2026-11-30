@@ -2,15 +2,18 @@
 
 use crate::domain::error::AppError;
 use crate::domain::input::{CapabilityState, HitRegion, InputCapability, InputFrame, PanelStatus};
-use crate::domain::pet_pack::{PetPackSummary, ReapetBundleV1};
+use crate::domain::pet_pack::{PetPackSummary, ReapetBundleV1, ValidatedReapetBundle};
 use crate::domain::settings::{Settings, VersionedSettings};
 use crate::domain::tray::{TrayHealthPresentation, TrayIconState};
 
-/// 宠物包持久化存储契约：负责用户导入宠物包的列表、读取、原子写入与删除。
+/// 宠物包持久化存储契约：负责用户导入宠物包的列表、存在性检查、读取、原子写入与删除。
 pub(crate) trait PetPackStore: Send + Sync {
     fn list(&self) -> Vec<PetPackSummary>;
+    fn exists(&self, id: &str) -> bool {
+        self.list().iter().any(|p| p.id == id)
+    }
     fn read_bundle(&self, id: &str) -> Result<ReapetBundleV1, AppError>;
-    fn save_bundle(&self, bundle: &ReapetBundleV1) -> Result<PetPackSummary, AppError>;
+    fn save_bundle(&self, bundle: &ValidatedReapetBundle) -> Result<PetPackSummary, AppError>;
     fn delete(&self, id: &str) -> Result<(), AppError>;
 }
 
@@ -62,7 +65,9 @@ pub(crate) trait TrayGateway: Send + Sync {
     fn refresh_breeds(
         &self,
         settings: &Settings,
+        settings_revision: u64,
         packs: &[PetPackSummary],
+        packs_revision: u64,
     ) -> Result<(), AppError>;
     fn sync_for_settings(&self, settings: &Settings, revision: u64) -> Result<(), AppError>;
     fn sync_health(

@@ -101,14 +101,17 @@ pub(crate) fn bootstrap(app: &mut tauri::App) -> Result<(), Box<dyn std::error::
     let tray_gateway = Arc::new(TauriTrayGateway::new(handle.clone(), main_thread_id));
     let input_gateway = Arc::new(PlatformInputAdapter::new());
 
-    let settings_pipeline = Arc::new(SettingsPipeline::new(
-        Arc::clone(&settings_state),
-        store,
-        tauri_runtime.clone(),
-        tauri_runtime.clone(),
-        tray_gateway.clone(),
-        input_gateway.clone(),
-    ));
+    let settings_pipeline = Arc::new(
+        SettingsPipeline::new(
+            Arc::clone(&settings_state),
+            store,
+            tauri_runtime.clone(),
+            tauri_runtime.clone(),
+            tray_gateway.clone(),
+            input_gateway.clone(),
+        )
+        .with_pet_pack_store(pet_pack_store.clone()),
+    );
     let pet_pack_pipeline = Arc::new(PetPackPipeline::new(
         pet_pack_store,
         settings_pipeline.clone(),

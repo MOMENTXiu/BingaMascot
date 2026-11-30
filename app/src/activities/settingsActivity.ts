@@ -10,6 +10,15 @@ import { DEFAULT_SETTINGS, mergeSettings, sanitizeSettingsPatch } from "../types
 
 export { sanitizeSettingsPatch };
 
+/** 原始 `.reapet` JSON 文件大小上限（36 MiB 封顶，容纳 25 MiB 解码限制与 ~33% Base64 开销） */
+export const MAX_REAPET_RAW_FILE_BYTES = 36 * 1024 * 1024;
+
+export interface ImportablePetFile {
+  name: string;
+  size?: number;
+  text: () => Promise<string>;
+}
+
 export interface SettingsActivityListener {
   onSettings?(settings: Settings): void;
   onStatus?(status: PanelStatus): void;
@@ -199,10 +208,18 @@ export class SettingsActivity {
     }
   }
 
-  async importPetPackFile(file: { name: string; text: () => Promise<string> }): Promise<PetPackSummary | null> {
+  async importPetPackFile(file: ImportablePetFile): Promise<PetPackSummary | null> {
     if (this.disposed) return null;
+    if (typeof file.size === "number" && file.size > MAX_REAPET_RAW_FILE_BYTES) {
+      this.emitToast(`宠物包文件过大（${(file.size / (1024 * 1024)).toFixed(1)} MiB），上限为 36 MiB`);
+      return null;
+    }
     try {
       const text = await file.text();
+      if (text.length > MAX_REAPET_RAW_FILE_BYTES) {
+        this.emitToast("宠物包文件过大，上限为 36 MiB");
+        return null;
+      }
       const parsed = JSON.parse(text) as ReapetBundleV1;
       return await this.importPetPack(parsed);
     } catch (err) {

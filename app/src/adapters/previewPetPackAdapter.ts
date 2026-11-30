@@ -124,6 +124,7 @@ export class PreviewPetPackAdapter implements PetPackGateway {
   private channel: BroadcastChannel | null = null;
   private storageHandler: ((ev: StorageEvent) => void) | null = null;
   private dbPromise: Promise<IDBDatabase | null> | null = null;
+  private storageDegraded = false;
 
   constructor(private readonly basePetsUrl = "/assets/pets") {
     this.setupCrossTabSync();
@@ -186,25 +187,33 @@ export class PreviewPetPackAdapter implements PetPackGateway {
   }
 
   private readLocalStorageMap(): Map<string, StoredPackRecord> {
-    if (typeof localStorage === "undefined") return this.memoryStore;
+    if (typeof localStorage === "undefined" || this.storageDegraded) {
+      return new Map(this.memoryStore);
+    }
     try {
       const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
       if (!raw) return new Map();
       const parsed = JSON.parse(raw) as Record<string, StoredPackRecord>;
-      return new Map(Object.entries(parsed));
+      const loaded = new Map(Object.entries(parsed));
+      this.memoryStore.clear();
+      for (const [k, v] of loaded) this.memoryStore.set(k, v);
+      return loaded;
     } catch {
       return new Map(this.memoryStore);
     }
   }
 
   private writeLocalStorageMap(map: Map<string, StoredPackRecord>): void {
+    const snapshot = map === this.memoryStore ? Array.from(map.entries()) : Array.from(map.entries());
     this.memoryStore.clear();
-    for (const [k, v] of map) this.memoryStore.set(k, v);
+    for (const [k, v] of snapshot) this.memoryStore.set(k, v);
     if (typeof localStorage === "undefined") return;
     try {
-      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(Object.fromEntries(map)));
+      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(Object.fromEntries(snapshot)));
+      this.storageDegraded = false;
     } catch {
-      // 超过 localStorage 配额时保留内存存储
+      // 超过 localStorage 配额时切换为内存权威视图，防止后续读取返回过期持久化快照
+      this.storageDegraded = true;
     }
   }
 
