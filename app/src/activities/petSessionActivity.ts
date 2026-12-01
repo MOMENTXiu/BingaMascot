@@ -10,7 +10,7 @@ import { defaultPose, type Pose } from "../abilities/pose/pose";
 import { ANCHOR_X, ANCHOR_Y, CANVAS_HEIGHT, CANVAS_WIDTH, GLOBAL_SCALE } from "../abilities/scene/layout";
 import type { Renderer } from "../abilities/scene/renderer";
 import type { InputProviderPort, PetGateway, PetPackGateway, SoundPort, WindowDragPort } from "../ports";
-import type { PetPackSummary } from "../types/petManifest";
+import { BUILTIN_PET_IDS, type PetPackSummary } from "../types/petManifest";
 import type { Breed, PetInputFrame, Settings } from "../types/protocol";
 import { DEFAULT_SETTINGS, mergeSettings } from "../types/settings";
 
@@ -468,7 +468,7 @@ export class PetSessionActivity {
 
   switchBreedDemo(): void {
     const summaries = this.characterStage.getRegistry().listSummaries();
-    const order: Breed[] = summaries.length > 0 ? summaries.map((s) => s.id) : ["bingo", "pig", "black", "siamese"];
+    const order: Breed[] = summaries.length > 0 ? summaries.map((s) => s.id) : [...BUILTIN_PET_IDS];
     const cur = this.characterStage.getBreed();
     const next = order[(order.indexOf(cur) + 1) % order.length] ?? "bingo";
     this.selectBreed(next, true);

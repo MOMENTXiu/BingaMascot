@@ -6,6 +6,7 @@ import {
   isBuiltinPetId,
   isMeshRigAssets,
   isProceduralCatAssets,
+  isProceduralNaiwaAssets,
   isSafeRelativePath,
   type PetManifestV1,
   type PetPackSummary,
@@ -321,8 +322,20 @@ export async function buildBuiltinReapetBundle(
     if (Array.isArray(manifest.assets.walkingFrames)) {
       for (const frame of manifest.assets.walkingFrames) assetPaths.add(frame);
     }
+  } else if (isProceduralNaiwaAssets(manifest.assets)) {
+    assetPaths.add(manifest.assets.palette);
+    if (
+      manifest.assets.laughVoice &&
+      !manifest.assets.laughVoice.startsWith("/")
+    ) {
+      assetPaths.add(manifest.assets.laughVoice);
+    }
   } else if (isProceduralCatAssets(manifest.assets)) {
     assetPaths.add(manifest.assets.palette);
+    const catAssets = manifest.assets;
+    if (catAssets.duelVoice && !catAssets.duelVoice.startsWith("/")) {
+      assetPaths.add(catAssets.duelVoice);
+    }
   }
   if (manifest.avatar) {
     assetPaths.add(manifest.avatar);

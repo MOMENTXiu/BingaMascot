@@ -33,6 +33,9 @@ pub(crate) const MI_CHAR_BINGO: &str = "mi-char-bingo";
 pub(crate) const MI_CHAR_PIG: &str = "mi-char-pig";
 pub(crate) const MI_CHAR_BLACK: &str = "mi-char-black";
 pub(crate) const MI_CHAR_SIAMESE: &str = "mi-char-siamese";
+pub(crate) const MI_CHAR_NAIWA: &str = "mi-char-naiwa";
+pub(crate) const MI_CHAR_NAIWA_MATCHA: &str = "mi-char-naiwa-matcha";
+pub(crate) const MI_CHAR_NAIWA_PINK: &str = "mi-char-naiwa-pink";
 pub(crate) const MI_CHAR_PACK_PREFIX: &str = "mi-char-pack:";
 pub(crate) const MI_RESET_POS: &str = "mi-resetpos";
 pub(crate) const MI_QUIT: &str = "mi-quit";
@@ -736,6 +739,9 @@ fn builtin_char_menu_id(id: &str) -> Option<&'static str> {
         "pig" => Some(MI_CHAR_PIG),
         "black" => Some(MI_CHAR_BLACK),
         "siamese" => Some(MI_CHAR_SIAMESE),
+        "naiwa" => Some(MI_CHAR_NAIWA),
+        "naiwa-matcha" => Some(MI_CHAR_NAIWA_MATCHA),
+        "naiwa-pink" => Some(MI_CHAR_NAIWA_PINK),
         _ => None,
     }
 }
@@ -810,6 +816,9 @@ fn menu_id_to_action(id: &str) -> Option<TrayAction> {
         MI_CHAR_PIG => Some(TrayAction::SelectBreed("pig".into())),
         MI_CHAR_BLACK => Some(TrayAction::SelectBreed("black".into())),
         MI_CHAR_SIAMESE => Some(TrayAction::SelectBreed("siamese".into())),
+        MI_CHAR_NAIWA => Some(TrayAction::SelectBreed("naiwa".into())),
+        MI_CHAR_NAIWA_MATCHA => Some(TrayAction::SelectBreed("naiwa-matcha".into())),
+        MI_CHAR_NAIWA_PINK => Some(TrayAction::SelectBreed("naiwa-pink".into())),
         MI_TOGGLE_PAUSE => Some(TrayAction::TogglePause),
         MI_TOGGLE_PRIVACY => Some(TrayAction::TogglePrivacy),
         MI_TOGGLE_CLICKTHROUGH => Some(TrayAction::ToggleClickThrough),
@@ -1298,6 +1307,19 @@ mod tests {
             menu_id_to_action(MI_CHAR_SIAMESE),
             Some(TrayAction::SelectBreed("siamese".into()))
         );
+        assert_eq!(
+            menu_id_to_action(MI_CHAR_NAIWA),
+            Some(TrayAction::SelectBreed("naiwa".into()))
+        );
+        assert_eq!(
+            menu_id_to_action(MI_CHAR_NAIWA_MATCHA),
+            Some(TrayAction::SelectBreed("naiwa-matcha".into()))
+        );
+        assert_eq!(
+            menu_id_to_action(MI_CHAR_NAIWA_PINK),
+            Some(TrayAction::SelectBreed("naiwa-pink".into()))
+        );
+        assert_eq!(menu_id_to_action("mi-char-pack:naiwa"), None);
         assert_eq!(
             menu_id_to_action("mi-char-pack:custom-shiba_1"),
             Some(TrayAction::SelectBreed("custom-shiba_1".into()))

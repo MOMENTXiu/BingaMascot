@@ -10,7 +10,7 @@
 |---|---|---|---|
 | **路径 A：从零制作 2D 骨骼网格桌宠** | `mesh-rig` | 原创立绘、PSD/SVG/PNG 分层角色、需要连续张嘴/弹性形变 | `pet.manifest.json` + `rig.json` + `atlas.json` + `atlas.png` + `animations.json` |
 | **路径 B：转换 Live2D Cubism v3 模型** | `mesh-rig` | 已有 Live2D `.rig.json` / `.physics3.json` / `.motion3.json` / `.exp3.json` 与纹理图集 | 通过转换脚本生成标准 `mesh-rig` 资产包（含可选 `walking/` 行走帧） |
-| **路径 C：制作轻量调色板猫咪** | `procedural-cat` | 零图片快速定制毛色/重点色/虎斑猫，体积极小（< 2 KB） | `pet.manifest.json` + `palette.json`（可选 `avatar.svg`） |
+| **路径 C：制作轻量调色板角色** | `procedural-cat` / `procedural-naiwa` | 零图片快速定制猫咪或奶蛙换色包（体积极小，< 2 KB），奶蛙自带点击大笑与挥手换岗 | `pet.manifest.json` + `palette.json`（可选 `avatar.svg`） |
 
 ---
 
@@ -166,7 +166,8 @@ REA-Clack 的世界画布固定为 `564 × 480`，虚拟键盘后方的角色标
   - 坐标默认处于资产空间（`"space": "asset"`），引擎会随骨骼实时变形并转换到窗口命中区（同时驱动透明窗口 macOS/Windows 鼠标穿透识别）。
 - **交接演出 `handover`**：
   - `"cat-duel"`（配合 `"duelGroup": "cat"`）：仅在两只同属 `"cat"` 阵营的程序化猫咪间触发原版“对峙抢座”演出与语音。
-  - `"push-squish"` / `"hop-slide"`：任意两个角色（如 `Bingo ↔ Pig`、`Pig ↔ 黑猫`、自定义 `.reapet` ↔ 内置角色）切换时自动使用通用推挤/滑入交接演出，无需为新角色单独编写交接代码。
+  - `"naiwa-greet"`（配合 `"duelGroup": "naiwa"`）：两只奶蛙切换时触发 6.25s 摇摆走入与面对面挥手招呼演出。
+  - `"push-squish"` / `"hop-slide"`：任意两个跨物种角色（如 `Bingo ↔ 奶蛙`、`Pig ↔ 黑猫`、自定义 `.reapet` ↔ 内置角色）切换时自动使用通用推挤/滑入交接演出，无需为新角色单独编写交接代码。
 
 ---
 

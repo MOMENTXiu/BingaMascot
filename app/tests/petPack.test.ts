@@ -290,7 +290,7 @@ afterEach(() => {
 });
 
 describe("内置宠物包清单与资源校验", () => {
-  it("4 个内置宠物包（bingo, pig, black, siamese）通过静态清单、bundle 校验并可在 PetRegistry 中加载", async () => {
+  it("7 个内置宠物包（bingo, pig, black, siamese, naiwa, naiwa-matcha, naiwa-pink）通过静态清单、bundle 校验并可在 PetRegistry 中加载", async () => {
     const index = JSON.parse(fs.readFileSync(path.join(PETS_ROOT, "index.json"), "utf8")) as string[];
     expect(index).toEqual([...BUILTIN_PET_IDS]);
 
@@ -308,7 +308,7 @@ describe("内置宠物包清单与资源校验", () => {
       const registry = new PetRegistry();
       await registry.loadBuiltins();
       const summaries = registry.listSummaries();
-      expect(summaries.map((s) => s.id)).toEqual(["bingo", "pig", "black", "siamese"]);
+      expect(summaries.map((s) => s.id)).toEqual([...BUILTIN_PET_IDS]);
       for (const id of BUILTIN_PET_IDS) {
         const s = registry.getSummary(id);
         expect(s?.builtin).toBe(true);

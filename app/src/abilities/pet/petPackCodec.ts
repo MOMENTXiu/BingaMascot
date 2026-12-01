@@ -7,6 +7,7 @@ import {
   type PetManifestV1,
   type ReapetBundleV1,
 } from "../../types/petManifest";
+import { NAIWA_REQUIRED_COLOR_KEYS } from "../character/naiwa/palette";
 import type { AssetResolver } from "./meshRigActor";
 
 export type BundleValidationResult =
@@ -18,7 +19,7 @@ const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
 // 10 MiB raw binary -> max ~13.98 MiB base64 (with whitespace slack)
 const MAX_BASE64_STRING_LENGTH = Math.ceil(MAX_BUNDLE_FILE_BYTES / 3) * 4 + 1024 * 64;
-const VALID_HANDOVER_STYLES = new Set(["cat-duel", "push-squish", "hop-slide"]);
+const VALID_HANDOVER_STYLES = new Set(["cat-duel", "naiwa-greet", "push-squish", "hop-slide"]);
 const VALID_MOUTH_MODES = new Set(["continuous", "discrete", "none"]);
 
 export function decodeBase64ToBytes(b64: string): Uint8Array {
@@ -398,6 +399,22 @@ function validateAssetJsonStructures(
     } catch (err) {
       return `mesh-rig 资源 JSON 解析失败: ${err instanceof Error ? err.message : String(err)}`;
     }
+  } else if (manifest.rendererKind === "procedural-naiwa") {
+    const a = manifest.assets as { palette: string };
+    try {
+      const palette = parseDecodedJson(decodedFiles, a.palette);
+      if (!isPlainRecord(palette)) {
+        return `${a.palette} 必须为 JSON 对象`;
+      }
+      for (const key of NAIWA_REQUIRED_COLOR_KEYS) {
+        const v = palette[key];
+        if (typeof v !== "string" || v.trim().length === 0) {
+          return `${a.palette} 缺少必需奶蛙色板字段 "${key}"`;
+        }
+      }
+    } catch (err) {
+      return `procedural-naiwa 色板 JSON 解析失败: ${err instanceof Error ? err.message : String(err)}`;
+    }
   } else {
     const a = manifest.assets as { palette: string };
     try {
@@ -441,7 +458,11 @@ export function validateReapetBundle(raw: unknown): BundleValidationResult {
   if (typeof manifest.name !== "string" || manifest.name.trim().length === 0) {
     return { ok: false, error: "manifest.name 不能为空" };
   }
-  if (manifest.rendererKind !== "mesh-rig" && manifest.rendererKind !== "procedural-cat") {
+  if (
+    manifest.rendererKind !== "mesh-rig" &&
+    manifest.rendererKind !== "procedural-cat" &&
+    manifest.rendererKind !== "procedural-naiwa"
+  ) {
     return { ok: false, error: `不支持的 rendererKind: ${String(manifest.rendererKind)}` };
   }
 
@@ -550,12 +571,24 @@ export function validateReapetBundle(raw: unknown): BundleValidationResult {
     requiredPaths.push(a.rig, a.atlas, a.atlasImage, a.animations);
     if (a.walkingMeta) requiredPaths.push(a.walkingMeta);
     if (Array.isArray(a.walkingFrames)) requiredPaths.push(...a.walkingFrames);
+  } else if (manifest.rendererKind === "procedural-naiwa") {
+    const a = manifest.assets as { palette?: string; laughVoice?: string };
+    if (!a.palette) {
+      return { ok: false, error: "procedural-naiwa 缺少 palette 资源路径" };
+    }
+    requiredPaths.push(a.palette);
+    if (a.laughVoice && typeof a.laughVoice === "string" && !a.laughVoice.startsWith("/assets/")) {
+      requiredPaths.push(a.laughVoice);
+    }
   } else {
-    const a = manifest.assets as { palette?: string };
+    const a = manifest.assets as { palette?: string; duelVoice?: string };
     if (!a.palette) {
       return { ok: false, error: "procedural-cat 缺少 palette 资源路径" };
     }
     requiredPaths.push(a.palette);
+    if (a.duelVoice && typeof a.duelVoice === "string" && !a.duelVoice.startsWith("/assets/")) {
+      requiredPaths.push(a.duelVoice);
+    }
   }
   if (manifest.avatar) requiredPaths.push(manifest.avatar);
 

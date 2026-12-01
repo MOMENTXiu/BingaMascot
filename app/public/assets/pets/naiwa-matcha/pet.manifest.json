@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "id": "naiwa-matcha",
+  "name": "抹茶奶蛙",
+  "subtitle": "程序化手绘 · 魔性大笑",
+  "author": "bbbingo-cloud (ported)",
+  "version": "1.0.0",
+  "rendererKind": "procedural-naiwa",
+  "avatar": "avatar.svg",
+  "assets": {
+    "palette": "palette.json",
+    "laughVoice": "/assets/laugh.wav"
+  },
+  "stageAlignment": {
+    "sourceSize": { "w": 564, "h": 480 },
+    "groundAnchor": { "x": 230, "y": 330 },
+    "assetToWorld": 1,
+    "worldAnchor": { "x": 230, "y": 330 },
+    "providesOwnShadow": false
+  },
+  "capabilities": {
+    "pawIK": false,
+    "gazeTracking": true,
+    "mouthMode": "discrete",
+    "lipSync": false,
+    "dragPhysics": false,
+    "clickReactions": true,
+    "wireframeDebug": false,
+    "walkingSprite": true,
+    "states": ["idle", "typing", "mouse", "sleeping", "laugh", "privacy", "paused"],
+    "expressions": ["neutral", "happy", "laugh"],
+    "motions": ["laugh"]
+  },
+  "interactions": {
+    "hitZones": [
+      {
+        "id": "body",
+        "rx": 84,
+        "ry": 94,
+        "space": "world",
+        "action": "laugh",
+        "onClickMotion": "laugh",
+        "label": "大笑"
+      }
+    ],
+    "typingFallback": "none"
+  },
+  "handover": {
+    "style": "naiwa-greet",
+    "duelGroup": "naiwa"
+  }
+}

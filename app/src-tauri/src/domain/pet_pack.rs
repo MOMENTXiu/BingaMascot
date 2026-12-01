@@ -18,6 +18,9 @@ pub(crate) const BUILTIN_BREEDS: &[(&str, &str)] = &[
     ("pig", "粉色小猪"),
     ("black", "黑猫"),
     ("siamese", "暹罗猫"),
+    ("naiwa", "经典黄奶蛙"),
+    ("naiwa-matcha", "抹茶奶蛙"),
+    ("naiwa-pink", "草莓奶蛙"),
 ];
 
 /// 按 ECMA-262 `Number::toString` 规则格式化有限 `f64`，与 JS `JSON.stringify` 逐字节一致（含 `0.000001`、`1e-7`、`1e20`、`1e+21` 等）。
@@ -540,9 +543,12 @@ pub(crate) fn validate_reapet_bundle(
     if manifest.name.trim().is_empty() {
         return Err(AppError::Validation("角色名称 manifest.name 不能为空".into()));
     }
-    if manifest.renderer_kind != "mesh-rig" && manifest.renderer_kind != "procedural-cat" {
+    if !matches!(
+        manifest.renderer_kind.as_str(),
+        "mesh-rig" | "procedural-cat" | "procedural-naiwa"
+    ) {
         return Err(AppError::Validation(format!(
-            "不支持的 rendererKind=\"{}\"（仅支持 mesh-rig 或 procedural-cat）",
+            "不支持的 rendererKind=\"{}\"（仅支持 mesh-rig、procedural-cat 或 procedural-naiwa）",
             manifest.renderer_kind
         )));
     }
@@ -724,7 +730,7 @@ fn validate_manifest_interactions_and_handover(
         .get("style")
         .and_then(|v| v.as_str())
         .ok_or_else(|| AppError::Validation("manifest.handover.style 缺失或非字符串".into()))?;
-    if !matches!(style, "cat-duel" | "push-squish" | "hop-slide") {
+    if !matches!(style, "cat-duel" | "naiwa-greet" | "push-squish" | "hop-slide") {
         return Err(AppError::Validation(format!(
             "不支持的 manifest.handover.style=\"{style}\""
         )));
@@ -988,6 +994,47 @@ fn validate_manifest_asset_refs_and_json(
                     if !is_safe_relative_path(rel) || !files.contains_key(rel) {
                         return Err(AppError::Validation(format!(
                             "缺少或非法 duelVoice 资源文件: \"{rel}\""
+                        )));
+                    }
+                }
+            }
+        }
+    } else if manifest.renderer_kind == "procedural-naiwa" {
+        let (palette_rel, palette_bytes) = require_asset_bytes("palette")?;
+        let palette_json = parse_json_object(palette_rel, palette_bytes)?;
+        for color_key in [
+            "bodyTop",
+            "bodyMid",
+            "bodyLow",
+            "edge",
+            "bellyInner",
+            "bellyOuter",
+            "limbTip",
+            "limbDark",
+            "iris",
+            "irisRim",
+            "pupil",
+            "blush",
+            "mouthDark",
+            "tongue",
+        ] {
+            let valid = palette_json
+                .get(color_key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if !valid {
+                return Err(AppError::Validation(format!(
+                    "{palette_rel} 缺少或非法奶蛙颜色字段 \"{color_key}\""
+                )));
+            }
+        }
+
+        if let Some(voice_val) = assets_obj.get("laughVoice") {
+            if let Some(rel) = voice_val.as_str() {
+                if !rel.is_empty() && !rel.starts_with("/assets/") {
+                    if !is_safe_relative_path(rel) || !files.contains_key(rel) {
+                        return Err(AppError::Validation(format!(
+                            "缺少或非法 laughVoice 资源文件: \"{rel}\""
                         )));
                     }
                 }
@@ -1852,5 +1899,61 @@ mod tests {
             ),
         );
         assert!(validate_reapet_bundle(&valid_rig_ext).is_ok());
+    }
+
+    #[test]
+    fn validate_bundle_supports_procedural_naiwa_and_protects_builtin_ids() {
+        for builtin in ["naiwa", "naiwa-matcha", "naiwa-pink"] {
+            assert!(is_builtin_pet_id(builtin));
+            let mut override_bundle = sample_mesh_bundle(builtin);
+            override_bundle.manifest.renderer_kind = "procedural-naiwa".into();
+            assert!(validate_reapet_bundle(&override_bundle).is_err());
+        }
+
+        let valid_palette = r##"{
+            "bodyTop":"#ffe36e","bodyMid":"#ffd147","bodyLow":"#e8a423","edge":"#bd8015",
+            "bellyInner":"#fff3dc","bellyOuter":"#ecd3ae","limbTip":"#787059","limbDark":"#554e3c",
+            "iris":"#82db7e","irisRim":"#5bb557","pupil":"#0e1013","blush":"#ff8c7a",
+            "mouthDark":"#24080d","tongue":"#b53f4e"
+        }"##;
+        let mut files = BTreeMap::new();
+        files.insert(
+            "palette.json".into(),
+            utf8_entry(valid_palette, "application/json"),
+        );
+        files.insert(
+            "avatar.svg".into(),
+            utf8_entry("<svg></svg>", "image/svg+xml"),
+        );
+
+        let mut valid_manifest = sample_manifest("custom-froggie", "procedural-naiwa");
+        valid_manifest.assets = serde_json::json!({
+            "palette": "palette.json",
+            "laughVoice": "/assets/laugh.wav"
+        });
+        valid_manifest.handover = serde_json::json!({
+            "style": "naiwa-greet",
+            "duelGroup": "naiwa"
+        });
+        let valid_bundle = ReapetBundleV1 {
+            format: REAPET_BUNDLE_FORMAT.into(),
+            exported_at: "2026-12-01T00:00:00Z".into(),
+            manifest: valid_manifest.clone(),
+            files: files.clone(),
+        };
+        assert!(validate_reapet_bundle(&valid_bundle).is_ok());
+
+        let mut missing_key_files = files;
+        missing_key_files.insert(
+            "palette.json".into(),
+            utf8_entry(r##"{"bodyTop":"#ffe36e"}"##, "application/json"),
+        );
+        let invalid_bundle = ReapetBundleV1 {
+            format: REAPET_BUNDLE_FORMAT.into(),
+            exported_at: "2026-12-01T00:00:00Z".into(),
+            manifest: valid_manifest,
+            files: missing_key_files,
+        };
+        assert!(validate_reapet_bundle(&invalid_bundle).is_err());
     }
 }

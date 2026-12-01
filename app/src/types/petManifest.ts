@@ -8,7 +8,15 @@ export const MAX_BUNDLE_FILES = 64;
 export const MAX_BUNDLE_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB per file
 export const MAX_BUNDLE_TOTAL_BYTES = 25 * 1024 * 1024; // 25 MiB decoded total
 
-export const BUILTIN_PET_IDS = ["bingo", "pig", "black", "siamese"] as const;
+export const BUILTIN_PET_IDS = [
+  "bingo",
+  "pig",
+  "black",
+  "siamese",
+  "naiwa",
+  "naiwa-matcha",
+  "naiwa-pink",
+] as const;
 export type BuiltinPetId = (typeof BUILTIN_PET_IDS)[number];
 
 /** 校验宠物 ID（2..48 字符，小写字母/数字开头，仅允许小写字母、数字、下划线与连字符） */
@@ -36,10 +44,10 @@ export function isSafeRelativePath(rel: unknown): rel is string {
   return !segments.some((seg) => seg === "" || seg === "." || seg === "..");
 }
 
-export type PetRendererKind = "mesh-rig" | "procedural-cat";
+export type PetRendererKind = "mesh-rig" | "procedural-cat" | "procedural-naiwa";
 export type MouthMode = "continuous" | "discrete" | "none";
 export type TypingFallbackMode = "bounce" | "nod" | "ear-twitch" | "none";
-export type HandoverStyle = "cat-duel" | "push-squish" | "hop-slide";
+export type HandoverStyle = "cat-duel" | "naiwa-greet" | "push-squish" | "hop-slide";
 
 export interface MeshRigAssetsSpec {
   rig: string;
@@ -53,6 +61,11 @@ export interface MeshRigAssetsSpec {
 export interface ProceduralCatAssetsSpec {
   palette: string;
   duelVoice?: string;
+}
+
+export interface ProceduralNaiwaAssetsSpec {
+  palette: string;
+  laughVoice?: string;
 }
 
 export interface StageAlignmentSpec {
@@ -118,7 +131,7 @@ export interface PetManifestV1 {
   version?: string;
   rendererKind: PetRendererKind;
   avatar?: string;
-  assets: MeshRigAssetsSpec | ProceduralCatAssetsSpec;
+  assets: MeshRigAssetsSpec | ProceduralCatAssetsSpec | ProceduralNaiwaAssetsSpec;
   stageAlignment: StageAlignmentSpec;
   capabilities: PetCapabilities;
   interactions: PetInteractionsSpec;
@@ -150,14 +163,21 @@ export interface ReapetBundleV1 {
 
 /** 类型守卫:判断资源清单是否为 mesh-rig 资源描述 */
 export function isMeshRigAssets(
-  assets: MeshRigAssetsSpec | ProceduralCatAssetsSpec,
+  assets: MeshRigAssetsSpec | ProceduralCatAssetsSpec | ProceduralNaiwaAssetsSpec,
 ): assets is MeshRigAssetsSpec {
   return "rig" in assets && "atlas" in assets && "animations" in assets;
 }
 
-/** 类型守卫:判断资源清单是否为 procedural-cat 资源描述 */
+/** 类型守卫:判断资源清单是否为 procedural-cat / procedural-naiwa 资源描述 */
 export function isProceduralCatAssets(
-  assets: MeshRigAssetsSpec | ProceduralCatAssetsSpec,
+  assets: MeshRigAssetsSpec | ProceduralCatAssetsSpec | ProceduralNaiwaAssetsSpec,
 ): assets is ProceduralCatAssetsSpec {
+  return "palette" in assets && !("laughVoice" in assets);
+}
+
+/** 类型守卫:判断资源清单是否为 procedural-naiwa 资源描述 */
+export function isProceduralNaiwaAssets(
+  assets: MeshRigAssetsSpec | ProceduralCatAssetsSpec | ProceduralNaiwaAssetsSpec,
+): assets is ProceduralNaiwaAssetsSpec {
   return "palette" in assets;
 }

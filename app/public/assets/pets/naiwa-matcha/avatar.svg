@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="44" height="44" aria-hidden="true">
+  <defs>
+    <linearGradient id="nwmBody" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#b3e68e"/>
+      <stop offset="60%" stop-color="#8fd164"/>
+      <stop offset="100%" stop-color="#65ab40"/>
+    </linearGradient>
+    <radialGradient id="nwmBelly" cx="50%" cy="40%" r="55%">
+      <stop offset="0%" stop-color="#f5fae6"/>
+      <stop offset="100%" stop-color="#dce8bf"/>
+    </radialGradient>
+  </defs>
+  <path d="M19,27 C16,17 22,9 32,9 C42,9 48,17 45,27 C52,32 54,44 49,51 C44,56 38,57 32,57 C26,57 20,56 15,51 C10,44 12,32 19,27 Z" fill="url(#nwmBody)" stroke="#47802b" stroke-width="1.5"/>
+  <ellipse cx="32" cy="45" rx="14.5" ry="11" fill="url(#nwmBelly)"/>
+  <circle cx="24" cy="21" r="5.5" fill="#ffe169" stroke="#d9a926" stroke-width="1"/>
+  <circle cx="40" cy="21" r="5.5" fill="#ffe169" stroke="#d9a926" stroke-width="1"/>
+  <circle cx="24" cy="21" r="2.8" fill="#101410"/>
+  <circle cx="40" cy="21" r="2.8" fill="#101410"/>
+  <circle cx="23" cy="19.8" r="1" fill="#ffffff"/>
+  <circle cx="39" cy="19.8" r="1" fill="#ffffff"/>
+  <ellipse cx="18.5" cy="27.5" rx="3.2" ry="1.8" fill="#ff9b8a" opacity="0.65"/>
+  <ellipse cx="45.5" cy="27.5" rx="3.2" ry="1.8" fill="#ff9b8a" opacity="0.65"/>
+  <path d="M25.5,29.5 Q32,33.2 38.5,29.5" fill="none" stroke="#101410" stroke-width="1.8" stroke-linecap="round"/>
+</svg>

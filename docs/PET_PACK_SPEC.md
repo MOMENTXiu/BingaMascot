@@ -74,6 +74,14 @@
   └── avatar.svg              # 可选（缺失时 UI 按 palette.json 自动回退渲染猫咪头像）
   ```
 
+- **`procedural-naiwa`（零贴图程序化奶蛙调色板角色，移植自 `bbbingo-cloud/desktoppet-naiwa`）**：
+  ```text
+  <pet-id>/
+  ├── pet.manifest.json
+  ├── palette.json
+  └── avatar.svg              # 可选（缺失时 UI 自动回退渲染奶蛙头像）
+  ```
+
 ---
 
 ## 2. 安全校验与体量限制
@@ -85,7 +93,7 @@
 - 正则表达式：`^[a-z0-9][a-z0-9_-]{1,47}$`
 - 长度限制：**2 ~ 48 个字符**
 - 字符集：仅允许小写 ASCII 字母 `a-z`、数字 `0-9`、连字符 `-` 和下划线 `_`，且必须以小写字母或数字开头。
-- 内置保护 ID：`bingo`、`pig`、`black`、`siamese`（以及历史兼容别名 `huangzongzi`）。
+- 内置保护 ID：`bingo`、`pig`、`black`、`siamese`、`naiwa`、`naiwa-matcha`、`naiwa-pink`（以及历史兼容别名 `huangzongzi`）。
   - 导入自定义 `.reapet` 包时**禁止覆盖内置 ID**；若需基于内置角色二创改版，请在 `pet.manifest.json` 中修改为自定义 `id`（例如 `my-bingo-pink`）。
 
 ### 2.2 相对路径安全规范（`isSafeRelativePath`）
@@ -105,7 +113,7 @@
 | 单包文件总数 | **64 个文件** | 含 `pet.manifest.json` 在内的总文件数上限（若 `files` 中未显式包含 `pet.manifest.json`，最多允许 63 个资产文件；若已包含则总键数不得超过 64，且不再重复计数） |
 | 单文件解码后体积 | **10 MiB**（`10 * 1024 * 1024` 字节） | 针对解码后的原始字节计算（含序列化后的 `pet.manifest.json`） |
 | 全包解码后总体积 | **25 MiB**（`25 * 1024 * 1024` 字节） | 所有资产文件解码后字节数与规范化 `pet.manifest.json` 序列化字节之和上限（无重复计数；CLI 读取 `.reapet` 原始 JSON 上限为 `40 MiB`，网页端导入文件上限为 `36 MiB`） |
-| 必需文件与元素级结构完整性 | 强校验 | `manifest.interactions`、`manifest.handover` 与 `manifest.assets` 声明的所有必需文件必须齐全；且 `rig.json`（`bones` 每项须为含非空 `name` 字符串与有限 `x`/`y` 数值的对象、`slots` 每项须为含 `name`/`frame`/`bone` 字符串及 `mesh` 四数组的对象）、`atlas.json`（`frames` 每项须为对象）、`animations.json`（`parameters`/`states` 每项须为对象）、`palette.json`（须含非空 `fur`/`edge`/`iris`/`whisker` 字符串）均会执行元素级结构校验 |
+| 必需文件与元素级结构完整性 | 强校验 | `manifest.interactions`、`manifest.handover` 与 `manifest.assets` 声明的所有必需文件必须齐全；且 `rig.json`、`atlas.json`、`animations.json`、程序化猫咪 `palette.json`（`fur`/`edge`/`iris`/`whisker`）与程序化奶蛙 `palette.json`（14 项必填配色键）均会执行元素级结构校验 |
 
 ---
 
@@ -176,7 +184,7 @@
 | `subtitle` | `string` | 否 | 副标题，如 `"2D 骨骼网格"` / `"Live2D 骨骼网格"` / `"经典程序化猫咪"` |
 | `author` | `string` | 否 | 作者名 |
 | `version` | `string` | 否 | 语义化版本号 |
-| `rendererKind` | `"mesh-rig" \| "procedural-cat"` | 是 | 渲染器引擎类型 |
+| `rendererKind` | `"mesh-rig" \| "procedural-cat" \| "procedural-naiwa"` | 是 | 渲染器引擎类型 |
 | `avatar` | `string` | 否 | 头像文件相对路径（支持 `.svg` / `.png`） |
 | `assets` | `object` | 是 | 资产路径映射，结构随 `rendererKind` 变化（见 3.2） |
 | `stageAlignment` | `StageAlignment` | 是 | 资产画布与舞台世界坐标系对齐参数（见 3.3） |
@@ -197,6 +205,10 @@
 - 当 `rendererKind === "procedural-cat"`：
   - `palette`: 调色板配置文件（通常 `"palette.json"`）
   - `duelVoice?`: 可选，双猫对峙语音路径（默认内置为 `"/assets/duel.wav"`）
+
+- 当 `rendererKind === "procedural-naiwa"`：
+  - `palette`: 奶蛙调色板配置文件（通常 `"palette.json"`，需包含 14 个必填颜色键）
+  - `laughVoice?`: 可选，8.25 秒大笑原声音轨路径（默认内置为 `"/assets/laugh.wav"`）
 
 ### 3.3 `stageAlignment`（舞台坐标对齐）
 
@@ -248,8 +260,8 @@ REA-Clack 的标准世界画布为 `564 × 480`，虚拟键盘与桌面的角色
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `style` | `"cat-duel" \| "push-squish" \| "hop-slide"` | 交接演出风格：`cat-duel` 为双猫对峙；`push-squish` 为推走抢座；`hop-slide` 为轻跳滑入滑出 |
-| `duelGroup?` | `string` | 组标识。当切换前后两个角色均设置 `duelGroup === "cat"` 时，触发原版双猫对峙交接与 `DuelVoice`；否则使用通用 `HandoverDirector`（`PushHandover` / `drawWithTransform`） |
+| `style` | `"cat-duel" \| "naiwa-greet" \| "push-squish" \| "hop-slide"` | 交接演出风格：`cat-duel` 为双猫对峙；`naiwa-greet` 为双奶蛙摇摆走入挥手招呼；`push-squish` 为推走抢座；`hop-slide` 为轻跳滑入滑出 |
+| `duelGroup?` | `string` | 组标识。双猫均设 `duelGroup === "cat"` 时触发双猫对峙与 `DuelVoice`；双奶蛙均设 `duelGroup === "naiwa"` 时触发 6.25s `NaiwaHandover`；跨品种切换自动走通用推走交接 |
 | `voiceAudio?` | `string` | 可选交接音效路径 |
 
 ---
@@ -503,6 +515,11 @@ interface SignalMapRule {
 | `point` | `string` | 否 | 重点色（如暹罗猫面罩、耳尖、爪端深色 `#3d2c22`） |
 | `tabby` | `boolean` | 否 | 是否绘制虎斑条纹 |
 | `stripe` | `string` | 否 | 可选自定义虎斑条纹颜色（启用 `tabby: true` 时生效） |
+
+### 6.1 `procedural-naiwa` 调色板字段（14 项必填）
+
+当 `rendererKind === "procedural-naiwa"` 时，`palette.json` 必须包含以下 14 个非空颜色字符串字段：
+`bodyTop`、`bodyMid`、`bodyLow`、`edge`、`bellyInner`、`bellyOuter`、`limbTip`、`limbDark`、`iris`、`irisRim`、`pupil`、`blush`、`mouthDark`、`tongue`。
 
 ---
 

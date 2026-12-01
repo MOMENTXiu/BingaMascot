@@ -1,0 +1,16 @@
+{
+  "bodyTop": "#ffe36e",
+  "bodyMid": "#ffd147",
+  "bodyLow": "#e8a423",
+  "edge": "#bd8015",
+  "bellyInner": "#fff3dc",
+  "bellyOuter": "#ecd3ae",
+  "limbTip": "#787059",
+  "limbDark": "#554e3c",
+  "iris": "#82db7e",
+  "irisRim": "#5bb557",
+  "pupil": "#0e1013",
+  "blush": "#ff8c7a",
+  "mouthDark": "#24080d",
+  "tongue": "#b53f4e"
+}

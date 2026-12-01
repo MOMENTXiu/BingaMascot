@@ -29,6 +29,7 @@ export class CharacterStage implements CharacterRenderLayer {
 
   private activeBreed: Breed = "bingo";
   private scale = 1;
+  private voiceEnabled = true;
   private reducedMotion = false;
   private animationEnabled = true;
   private debugWireframe = false;
@@ -53,6 +54,7 @@ export class CharacterStage implements CharacterRenderLayer {
 
   private applyActorSettings(actor: PetActor | null): void {
     if (!actor || this.disposed) return;
+    actor.setVoiceEnabled?.(this.voiceEnabled);
     actor.setReducedMotion?.(this.reducedMotion);
     actor.setAnimationEnabled?.(this.animationEnabled);
     actor.setDebugWireframe?.(this.debugWireframe);
@@ -211,6 +213,7 @@ export class CharacterStage implements CharacterRenderLayer {
   providesOwnShadow(): boolean {
     const actor = this.activeActor();
     if (!actor) return false;
+    if (actor.providesOwnShadow) return actor.providesOwnShadow();
     return Boolean(actor.manifest.stageAlignment.providesOwnShadow && actor.isReady());
   }
 
@@ -231,10 +234,14 @@ export class CharacterStage implements CharacterRenderLayer {
     this.scale = scale;
   }
 
-  /** 角色切换（双猫走对峙交接，其余任意宠物组合走通用推走/跃入交接） */
+  /** 角色切换（双猫走对峙交接，双奶蛙走挥手交接，其余任意宠物组合走通用推走/跃入交接） */
   selectBreed(breed: Breed, animate: boolean, now = performance.now()): void {
     if (this.disposed) return;
     const prev = this.activeBreed;
+    if (prev !== breed) {
+      const prevActor = this.activeActor();
+      prevActor?.stopTransientEffects?.();
+    }
     this.activeBreed = breed;
     this.registry.setActiveBreed(breed);
     const epoch = ++this.initEpoch;
@@ -255,6 +262,7 @@ export class CharacterStage implements CharacterRenderLayer {
 
   configure(opts: CharacterConfigureOptions): void {
     if (typeof opts.duelVoice === "boolean") {
+      this.voiceEnabled = opts.duelVoice;
       this.handover.setDuelVoiceEnabled(opts.duelVoice, performance.now());
     }
     if (typeof opts.reducedMotion === "boolean") {
@@ -265,6 +273,7 @@ export class CharacterStage implements CharacterRenderLayer {
     }
     const actor = this.activeActor();
     if (actor) {
+      actor.setVoiceEnabled?.(this.voiceEnabled);
       actor.setReducedMotion?.(this.reducedMotion);
       actor.setAnimationEnabled?.(this.animationEnabled);
     }

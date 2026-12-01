@@ -17,11 +17,20 @@ import {
   type HandoverFrame,
 } from "../character/cat/handover";
 import { paletteOf, type CatPalette } from "../character/cat/palette";
+import {
+  NaiwaHandover,
+  drawNaiwaHandoverBack,
+  drawNaiwaHandoverFront,
+  naiwaHandoverHitRegions,
+  type NaiwaHandoverFrame,
+} from "../character/naiwa/handover";
+import { naiwaPaletteOf, type NaiwaPalette } from "../character/naiwa/palette";
 import { lerp, norm, smooth } from "../character/cat/shared";
 import type { Pose } from "../pose/pose";
 import type { PetActor, PetTransform } from "./petActor";
 import type { PetRegistry } from "./petRegistry";
 import { ProceduralCatActor } from "./proceduralCatActor";
+import { ProceduralNaiwaActor } from "./proceduralNaiwaActor";
 
 export interface GenericHandoverActorSlot {
   actor: PetActor;
@@ -65,8 +74,18 @@ function isCatDuelActor(actor: PetActor): boolean {
   return actor.manifest.handover.duelGroup === "cat";
 }
 
+function isNaiwaGreetActor(actor: PetActor): boolean {
+  return (
+    actor.manifest.handover.duelGroup === "naiwa" ||
+    actor.manifest.handover.style === "naiwa-greet"
+  );
+}
+
 function resolveActorWorldAnchor(actor: PetActor): { x: number; y: number } {
-  if (actor.manifest.rendererKind === "procedural-cat") {
+  if (
+    actor.manifest.rendererKind === "procedural-cat" ||
+    actor.manifest.rendererKind === "procedural-naiwa"
+  ) {
     return actor.manifest.stageAlignment.worldAnchor ?? { x: 230, y: 330 };
   }
   return actor.manifest.stageAlignment.worldAnchor ?? { x: 230, y: 335 };
@@ -325,19 +344,23 @@ export function computeGenericPushFrame(
 /**
  * 统一角色交接导演：
  * - 若双方 `handover.duelGroup === "cat"`，运行原版双猫对峙交接与 `DuelVoice`；
+ * - 若双方 `handover.duelGroup === "naiwa"`（或 `style === "naiwa-greet"`），运行双奶蛙摇摆走入挥手交接；
  * - 若一方为 `"bingo"` 另一方为内置猫，精确复刻原版推走抢座帧并经由 `drawWithTransform` 绘制；
- * - 其余任意两只宠物（如 Bingo↔Pig、Pig↔猫、自定义包↔任意角色），统一走数据驱动通用推走/跃入交接。
+ * - 其余任意两只宠物（如 Bingo↔Naiwa、Pig↔Naiwa、Naiwa↔猫等），统一走数据驱动通用推走/跃入交接。
  */
 export class HandoverDirector {
   private readonly catHandover = new CatHandover();
+  private readonly naiwaHandover = new NaiwaHandover();
   private readonly duelVoice = new DuelVoice();
 
   private activePush: { from: Breed; to: Breed; start: number } | null = null;
   private debugCatFrame: HandoverFrame | null = null;
+  private debugNaiwaFrame: NaiwaHandoverFrame | null = null;
   private debugPushFrame: PushHandoverFrame | null = null;
   private debugGenericFrame: GenericHandoverFrame | null = null;
 
   private lastCatFrame: HandoverFrame | null = null;
+  private lastNaiwaFrame: NaiwaHandoverFrame | null = null;
   private lastPushFrame: PushHandoverFrame | null = null;
   private lastGenericFrame: GenericHandoverFrame | null = null;
   private duelVoiceEnabled = true;
@@ -350,15 +373,18 @@ export class HandoverDirector {
   isActive(): boolean {
     return (
       this.debugCatFrame !== null ||
+      this.debugNaiwaFrame !== null ||
       this.debugPushFrame !== null ||
       this.debugGenericFrame !== null ||
       this.activePush !== null ||
-      this.catHandover.playing
+      this.catHandover.playing ||
+      this.naiwaHandover.playing
     );
   }
 
   clearDebug(): void {
     this.debugCatFrame = null;
+    this.debugNaiwaFrame = null;
     this.debugPushFrame = null;
     this.debugGenericFrame = null;
   }
@@ -366,8 +392,10 @@ export class HandoverDirector {
   stop(now = performance.now()): void {
     this.activePush = null;
     this.catHandover.play = undefined;
+    this.naiwaHandover.play = undefined;
     this.clearDebug();
     this.lastCatFrame = null;
+    this.lastNaiwaFrame = null;
     this.lastPushFrame = null;
     this.lastGenericFrame = null;
     this.duelVoice.sync(null, now);
@@ -382,6 +410,7 @@ export class HandoverDirector {
   ): void {
     this.clearDebug();
     this.lastCatFrame = null;
+    this.lastNaiwaFrame = null;
     this.lastPushFrame = null;
     this.lastGenericFrame = null;
 
@@ -395,19 +424,36 @@ export class HandoverDirector {
       } else {
         this.catHandover.play = undefined;
       }
+      if (isNaiwaGreetActor(toActor)) {
+        this.naiwaHandover.select(to, now, false);
+      } else {
+        this.naiwaHandover.play = undefined;
+      }
       this.duelVoice.sync(null, now);
       return;
     }
 
     if (isCatDuelActor(fromActor) && isCatDuelActor(toActor)) {
       this.activePush = null;
+      this.naiwaHandover.play = undefined;
       this.catHandover.chosen = from;
       this.catHandover.select(to, now, true);
       return;
     }
 
+    if (isNaiwaGreetActor(fromActor) && isNaiwaGreetActor(toActor)) {
+      this.activePush = null;
+      this.catHandover.play = undefined;
+      this.duelVoice.sync(null, now);
+      this.naiwaHandover.chosen = from;
+      this.naiwaHandover.select(to, now, true);
+      return;
+    }
+
     this.catHandover.play = undefined;
+    this.naiwaHandover.play = undefined;
     if (isCatDuelActor(toActor)) this.catHandover.chosen = to;
+    if (isNaiwaGreetActor(toActor)) this.naiwaHandover.chosen = to;
     this.duelVoice.sync(null, now);
     this.activePush = { from, to, start: now };
   }
@@ -425,6 +471,11 @@ export class HandoverDirector {
 
     if (isCatDuelActor(fromActor) && isCatDuelActor(toActor)) {
       this.debugCatFrame = this.catHandover.debugFrame(from, to, t, scale);
+      return;
+    }
+
+    if (isNaiwaGreetActor(fromActor) && isNaiwaGreetActor(toActor)) {
+      this.debugNaiwaFrame = this.naiwaHandover.debugFrame(from, to, t, scale);
       return;
     }
 
@@ -485,6 +536,11 @@ export class HandoverDirector {
     return frame;
   }
 
+  private resolveCurrentNaiwaFrame(now: number, scale: number): NaiwaHandoverFrame | null {
+    if (this.debugNaiwaFrame) return this.debugNaiwaFrame;
+    return this.naiwaHandover.frame(now, scale);
+  }
+
   private paletteResolver(registry: PetRegistry): (breed: Breed) => CatPalette {
     return (breed: Breed) => {
       const actor = registry.getOrCreateActor(breed);
@@ -492,6 +548,16 @@ export class HandoverDirector {
         return actor.getPalette();
       }
       return paletteOf(breed);
+    };
+  }
+
+  private naiwaPaletteResolver(registry: PetRegistry): (breed: Breed) => NaiwaPalette {
+    return (breed: Breed) => {
+      const actor = registry.getOrCreateActor(breed);
+      if (actor instanceof ProceduralNaiwaActor) {
+        return actor.getPalette();
+      }
+      return naiwaPaletteOf(breed);
     };
   }
 
@@ -507,6 +573,7 @@ export class HandoverDirector {
       this.lastPushFrame = push;
       this.lastGenericFrame = null;
       this.lastCatFrame = null;
+      this.lastNaiwaFrame = null;
       this.duelVoice.sync(null, now);
       const bingoActor = registry.getOrCreateActor("bingo");
       const drawBingo: PushBingoDrawer = (c, st, pass, p) => {
@@ -521,6 +588,7 @@ export class HandoverDirector {
     if (gen) {
       this.lastGenericFrame = gen;
       this.lastCatFrame = null;
+      this.lastNaiwaFrame = null;
       this.duelVoice.sync(null, now);
       if (gen.resident) {
         gen.resident.actor.drawWithTransform(
@@ -545,7 +613,16 @@ export class HandoverDirector {
     const catFrame = this.resolveCurrentCatFrame(now, scale);
     this.lastCatFrame = catFrame;
     if (catFrame) {
+      this.lastNaiwaFrame = null;
       drawHandoverBack(ctx, catFrame, pose, this.paletteResolver(registry));
+      return true;
+    }
+
+    const naiwaFrame = this.resolveCurrentNaiwaFrame(now, scale);
+    this.lastNaiwaFrame = naiwaFrame;
+    if (naiwaFrame) {
+      this.duelVoice.sync(null, now);
+      drawNaiwaHandoverBack(ctx, naiwaFrame, pose, this.naiwaPaletteResolver(registry));
       return true;
     }
 
@@ -587,6 +664,13 @@ export class HandoverDirector {
       return true;
     }
 
+    if (this.lastNaiwaFrame) {
+      const naiwaFrame = this.lastNaiwaFrame;
+      this.lastNaiwaFrame = null;
+      drawNaiwaHandoverFront(ctx, naiwaFrame, pose, this.naiwaPaletteResolver(registry));
+      return true;
+    }
+
     return false;
   }
 
@@ -616,6 +700,10 @@ export class HandoverDirector {
 
     const catFrame = this.lastCatFrame ?? (this.debugCatFrame ?? this.catHandover.frame(now, scale));
     if (catFrame) return handoverHitRegions(catFrame, pose);
+
+    const naiwaFrame =
+      this.lastNaiwaFrame ?? (this.debugNaiwaFrame ?? this.naiwaHandover.frame(now, scale));
+    if (naiwaFrame) return naiwaHandoverHitRegions(naiwaFrame);
 
     return null;
   }

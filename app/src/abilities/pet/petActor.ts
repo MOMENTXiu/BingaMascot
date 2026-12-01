@@ -47,7 +47,7 @@ export interface PetAgentEvent {
   text?: string;
 }
 
-/** 统一宠物角色接口 —— 屏蔽 mesh-rig 与 procedural-cat 的实现差异 */
+/** 统一宠物角色接口 —— 屏蔽 mesh-rig、procedural-cat 与 procedural-naiwa 的实现差异 */
 export interface PetActor {
   readonly id: string;
   readonly manifest: PetManifestV1;
@@ -65,6 +65,10 @@ export interface PetActor {
     pose: Pose,
   ): void;
   hitRegions(pose: Pose): EllipseRegion[];
+
+  providesOwnShadow?(): boolean;
+  setVoiceEnabled?(enabled: boolean): void;
+  stopTransientEffects?(): void;
 
   isPointInCharacter?(worldX: number, worldY: number): boolean;
   setState?(state: string): void;

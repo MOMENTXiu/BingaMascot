@@ -109,8 +109,12 @@ export function validateManifest(manifest) {
   if (typeof manifest.name !== "string" || manifest.name.trim().length === 0) {
     errors.push("manifest.name must be a non-empty string");
   }
-  if (manifest.rendererKind !== "mesh-rig" && manifest.rendererKind !== "procedural-cat") {
-    errors.push(`Invalid rendererKind ${JSON.stringify(manifest.rendererKind)}: expected "mesh-rig" or "procedural-cat"`);
+  if (
+    manifest.rendererKind !== "mesh-rig" &&
+    manifest.rendererKind !== "procedural-cat" &&
+    manifest.rendererKind !== "procedural-naiwa"
+  ) {
+    errors.push(`Invalid rendererKind ${JSON.stringify(manifest.rendererKind)}: expected "mesh-rig", "procedural-cat", or "procedural-naiwa"`);
   }
 
   // stageAlignment
@@ -207,8 +211,8 @@ export function validateManifest(manifest) {
   // handover
   if (!manifest.handover || typeof manifest.handover !== "object") {
     errors.push("manifest.handover is required");
-  } else if (!["cat-duel", "push-squish", "hop-slide"].includes(manifest.handover.style)) {
-    errors.push("handover.style must be cat-duel | push-squish | hop-slide");
+  } else if (!["cat-duel", "naiwa-greet", "push-squish", "hop-slide"].includes(manifest.handover.style)) {
+    errors.push("handover.style must be cat-duel | naiwa-greet | push-squish | hop-slide");
   }
 
   // Required asset paths
@@ -256,6 +260,11 @@ export function validateManifest(manifest) {
     if (assets.duelVoice !== undefined && typeof assets.duelVoice === "string" && !assets.duelVoice.startsWith("/")) {
       checkRelAsset("assets.duelVoice", assets.duelVoice);
     }
+  } else if (manifest.rendererKind === "procedural-naiwa") {
+    checkRelAsset("assets.palette", assets.palette);
+    if (assets.laughVoice !== undefined && typeof assets.laughVoice === "string" && !assets.laughVoice.startsWith("/")) {
+      checkRelAsset("assets.laughVoice", assets.laughVoice);
+    }
   }
 
   return { errors, requiredAssets };
@@ -299,7 +308,7 @@ function lstatOrNull(targetPath) {
   }
 }
 
-function validateAssetJsonStructure(field, relPath, parsed, errors) {
+function validateAssetJsonStructure(field, relPath, parsed, errors, rendererKind) {
   if (!isPlainObject(parsed)) {
     errors.push(`${field} (${relPath}) must be a JSON object`);
     return;
@@ -557,7 +566,26 @@ function validateAssetJsonStructure(field, relPath, parsed, errors) {
       errors.push(`walkingMeta (${relPath}) must contain a frames string array`);
     }
   } else if (field === "assets.palette") {
-    for (const key of ["fur", "edge", "iris", "whisker"]) {
+    const keys =
+      rendererKind === "procedural-naiwa"
+        ? [
+            "bodyTop",
+            "bodyMid",
+            "bodyLow",
+            "edge",
+            "bellyInner",
+            "bellyOuter",
+            "limbTip",
+            "limbDark",
+            "iris",
+            "irisRim",
+            "pupil",
+            "blush",
+            "mouthDark",
+            "tongue",
+          ]
+        : ["fur", "edge", "iris", "whisker"];
+    for (const key of keys) {
       if (typeof parsed[key] !== "string" || parsed[key].trim().length === 0) {
         errors.push(`palette (${relPath}) must contain non-empty string field "${key}"`);
       }
@@ -624,7 +652,7 @@ export function validatePetDirectory(dirPath) {
     if (JSON_ASSET_FIELDS.has(req.field) || req.path.endsWith(".json")) {
       try {
         const parsed = JSON.parse(fs.readFileSync(full, "utf8"));
-        validateAssetJsonStructure(req.field, req.path, parsed, errors);
+        validateAssetJsonStructure(req.field, req.path, parsed, errors, manifest.rendererKind);
       } catch (err) {
         errors.push(`Invalid JSON in ${req.path}: ${err.message}`);
       }
@@ -761,7 +789,7 @@ export function validateReapetBundle(bundle, sourceLabel = "<bundle>") {
       if (JSON_ASSET_FIELDS.has(req.field) || req.path.endsWith(".json")) {
         try {
           const parsed = JSON.parse(buf.toString("utf8"));
-          validateAssetJsonStructure(req.field, req.path, parsed, errors);
+          validateAssetJsonStructure(req.field, req.path, parsed, errors, bundle.manifest?.rendererKind);
         } catch (err) {
           errors.push(`Invalid JSON in bundle asset ${req.path}: ${err.message}`);
         }

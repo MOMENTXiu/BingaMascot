@@ -450,7 +450,10 @@ fn read_manifest_file(
             manifest.id
         )));
     }
-    if manifest.renderer_kind != "mesh-rig" && manifest.renderer_kind != "procedural-cat" {
+    if !matches!(
+        manifest.renderer_kind.as_str(),
+        "mesh-rig" | "procedural-cat" | "procedural-naiwa"
+    ) {
         return Err(AppError::Validation(format!(
             "不支持的 rendererKind: {}",
             manifest.renderer_kind

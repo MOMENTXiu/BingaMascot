@@ -1,5 +1,11 @@
 import type { PetManifestV1, PetPackSummary, ReapetBundleV1 } from "../../types/petManifest";
-import { isBuiltinPetId, isProceduralCatAssets } from "../../types/petManifest";
+import {
+  BUILTIN_PET_IDS,
+  isBuiltinPetId,
+  isProceduralCatAssets,
+  isProceduralNaiwaAssets,
+} from "../../types/petManifest";
+import { parseNaiwaPaletteJson, type NaiwaPalette } from "../character/naiwa/palette";
 import { MeshRigActor, type AssetResolver } from "./meshRigActor";
 import type { PetActor } from "./petActor";
 import { bundleToObjectUrls, validateReapetBundle } from "./petPackCodec";
@@ -8,6 +14,7 @@ import {
   ProceduralCatActor,
   type ExtendedCatPalette,
 } from "./proceduralCatActor";
+import { ProceduralNaiwaActor } from "./proceduralNaiwaActor";
 
 /** 内置兜底清单（在测试或静态 manifest 加载完成前提供立即可用的角色定义） */
 export const DEFAULT_BUILTIN_MANIFESTS: Record<string, PetManifestV1> = {
@@ -223,6 +230,138 @@ export const DEFAULT_BUILTIN_MANIFESTS: Record<string, PetManifestV1> = {
       voiceAudio: "/assets/duel.wav",
     },
   },
+  naiwa: {
+    schemaVersion: 1,
+    id: "naiwa",
+    name: "经典黄奶蛙",
+    subtitle: "程序化手绘 · 魔性大笑",
+    author: "bbbingo-cloud (ported)",
+    version: "1.0.0",
+    rendererKind: "procedural-naiwa",
+    avatar: "avatar.svg",
+    assets: {
+      palette: "palette.json",
+      laughVoice: "/assets/laugh.wav",
+    },
+    stageAlignment: {
+      sourceSize: { w: 564, h: 480 },
+      groundAnchor: { x: 230, y: 330 },
+      assetToWorld: 1,
+      worldAnchor: { x: 230, y: 330 },
+      providesOwnShadow: false,
+    },
+    capabilities: {
+      pawIK: false,
+      gazeTracking: true,
+      mouthMode: "discrete",
+      lipSync: false,
+      dragPhysics: false,
+      clickReactions: true,
+      wireframeDebug: false,
+      walkingSprite: true,
+      states: ["idle", "typing", "mouse", "sleeping", "laugh", "privacy", "paused"],
+      expressions: ["neutral", "happy", "laugh"],
+      motions: ["laugh"],
+    },
+    interactions: {
+      hitZones: [
+        { id: "body", rx: 84, ry: 94, space: "world", action: "laugh", onClickMotion: "laugh", label: "大笑" },
+      ],
+      typingFallback: "none",
+    },
+    handover: {
+      style: "naiwa-greet",
+      duelGroup: "naiwa",
+    },
+  },
+  "naiwa-matcha": {
+    schemaVersion: 1,
+    id: "naiwa-matcha",
+    name: "抹茶奶蛙",
+    subtitle: "程序化手绘 · 魔性大笑",
+    author: "bbbingo-cloud (ported)",
+    version: "1.0.0",
+    rendererKind: "procedural-naiwa",
+    avatar: "avatar.svg",
+    assets: {
+      palette: "palette.json",
+      laughVoice: "/assets/laugh.wav",
+    },
+    stageAlignment: {
+      sourceSize: { w: 564, h: 480 },
+      groundAnchor: { x: 230, y: 330 },
+      assetToWorld: 1,
+      worldAnchor: { x: 230, y: 330 },
+      providesOwnShadow: false,
+    },
+    capabilities: {
+      pawIK: false,
+      gazeTracking: true,
+      mouthMode: "discrete",
+      lipSync: false,
+      dragPhysics: false,
+      clickReactions: true,
+      wireframeDebug: false,
+      walkingSprite: true,
+      states: ["idle", "typing", "mouse", "sleeping", "laugh", "privacy", "paused"],
+      expressions: ["neutral", "happy", "laugh"],
+      motions: ["laugh"],
+    },
+    interactions: {
+      hitZones: [
+        { id: "body", rx: 84, ry: 94, space: "world", action: "laugh", onClickMotion: "laugh", label: "大笑" },
+      ],
+      typingFallback: "none",
+    },
+    handover: {
+      style: "naiwa-greet",
+      duelGroup: "naiwa",
+    },
+  },
+  "naiwa-pink": {
+    schemaVersion: 1,
+    id: "naiwa-pink",
+    name: "草莓奶蛙",
+    subtitle: "程序化手绘 · 魔性大笑",
+    author: "bbbingo-cloud (ported)",
+    version: "1.0.0",
+    rendererKind: "procedural-naiwa",
+    avatar: "avatar.svg",
+    assets: {
+      palette: "palette.json",
+      laughVoice: "/assets/laugh.wav",
+    },
+    stageAlignment: {
+      sourceSize: { w: 564, h: 480 },
+      groundAnchor: { x: 230, y: 330 },
+      assetToWorld: 1,
+      worldAnchor: { x: 230, y: 330 },
+      providesOwnShadow: false,
+    },
+    capabilities: {
+      pawIK: false,
+      gazeTracking: true,
+      mouthMode: "discrete",
+      lipSync: false,
+      dragPhysics: false,
+      clickReactions: true,
+      wireframeDebug: false,
+      walkingSprite: true,
+      states: ["idle", "typing", "mouse", "sleeping", "laugh", "privacy", "paused"],
+      expressions: ["neutral", "happy", "laugh"],
+      motions: ["laugh"],
+    },
+    interactions: {
+      hitZones: [
+        { id: "body", rx: 84, ry: 94, space: "world", action: "laugh", onClickMotion: "laugh", label: "大笑" },
+      ],
+      typingFallback: "none",
+    },
+    handover: {
+      style: "naiwa-greet",
+      duelGroup: "naiwa",
+    },
+  },
 };
 
 const LEGACY_HUANGZONGZI_MANIFEST: PetManifestV1 = {
@@ -238,6 +377,7 @@ interface RegisteredPackEntry {
   revoke?: () => void;
   bundleLoader?: () => Promise<ReapetBundleV1>;
   initialPalette?: ExtendedCatPalette;
+  initialNaiwaPalette?: NaiwaPalette;
 }
 
 const MAX_CACHED_MESH_ACTORS = 3;
@@ -330,7 +470,7 @@ export class PetRegistry {
       resolveUrl: bingoLegacyResolve,
     });
 
-    for (const id of ["pig", "black", "siamese"] as const) {
+    for (const id of ["pig", "black", "siamese", "naiwa", "naiwa-matcha", "naiwa-pink"] as const) {
       const m = DEFAULT_BUILTIN_MANIFESTS[id]!;
       this.packs.set(id, {
         summary: {
@@ -355,7 +495,7 @@ export class PetRegistry {
       return;
     }
 
-    let ids: string[] = ["bingo", "pig", "black", "siamese"];
+    let ids: string[] = [...BUILTIN_PET_IDS];
     try {
       const idxRes = await fetch(`${this.basePetsUrl}/index.json`);
       if (this.disposed) return;
@@ -460,6 +600,19 @@ export class PetRegistry {
       }
     }
 
+    let initialNaiwaPalette: NaiwaPalette | undefined;
+    if (manifest.rendererKind === "procedural-naiwa" && isProceduralNaiwaAssets(manifest.assets)) {
+      const bytes = check.decodedFiles.get(manifest.assets.palette);
+      if (bytes) {
+        try {
+          const parsed = JSON.parse(new TextDecoder("utf-8").decode(bytes)) as unknown;
+          initialNaiwaPalette = parseNaiwaPaletteJson(parsed) ?? undefined;
+        } catch {
+          // ignore
+        }
+      }
+    }
+
     const urlSet = bundleToObjectUrls(bundle);
     const summary: PetPackSummary = {
       id: manifest.id,
@@ -476,6 +629,7 @@ export class PetRegistry {
       resolveUrl: urlSet.resolveUrl,
       revoke: urlSet.revoke,
       ...(initialPalette ? { initialPalette } : {}),
+      ...(initialNaiwaPalette ? { initialNaiwaPalette } : {}),
     });
     return summary;
   }
@@ -593,6 +747,16 @@ export class PetRegistry {
       });
       if (!this.disposed) this.actors.set(id, cat);
       return cat;
+    }
+
+    if (summary.manifest.rendererKind === "procedural-naiwa") {
+      const naiwa = new ProceduralNaiwaActor({
+        manifest: summary.manifest,
+        resolveAssetUrl: entry.resolveUrl,
+        ...(entry.initialNaiwaPalette ? { initialPalette: entry.initialNaiwaPalette } : {}),
+      });
+      if (!this.disposed) this.actors.set(id, naiwa);
+      return naiwa;
     }
 
     const mesh = new MeshRigActor({

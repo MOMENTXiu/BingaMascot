@@ -99,11 +99,33 @@ function isSafeAvatarUrl(url: string | undefined): url is string {
   return typeof url === "string" && SAFE_AVATAR_URL_RE.test(url);
 }
 
+function fallbackNaiwaAvatarSvg(id: string): string {
+  const palette =
+    id === "naiwa-matcha"
+      ? { top: "#b3e68e", mid: "#8fd164", low: "#65ab40", edge: "#47802b", iris: "#ffe169", rim: "#d9a926", blush: "#ff9b8a" }
+      : id === "naiwa-pink"
+        ? { top: "#ffc7d6", mid: "#ff9fb8", low: "#e27290", edge: "#b54f6c", iris: "#82db7e", rim: "#5bb557", blush: "#ff6b8b" }
+        : { top: "#ffe36e", mid: "#ffd147", low: "#e8a423", edge: "#bd8015", iris: "#82db7e", rim: "#5bb557", blush: "#ff8c7a" };
+  return `
+<svg viewBox="0 0 64 64" width="44" height="44" aria-hidden="true">
+  <path d="M19,27 C16,17 22,9 32,9 C42,9 48,17 45,27 C52,32 54,44 49,51 C44,56 38,57 32,57 C26,57 20,56 15,51 C10,44 12,32 19,27 Z" fill="${palette.mid}" stroke="${palette.edge}" stroke-width="1.5"/>
+  <ellipse cx="32" cy="45" rx="14.5" ry="11" fill="#fff3dc"/>
+  <circle cx="24" cy="21" r="5.5" fill="${palette.iris}" stroke="${palette.rim}" stroke-width="1"/>
+  <circle cx="40" cy="21" r="5.5" fill="${palette.iris}" stroke="${palette.rim}" stroke-width="1"/>
+  <circle cx="24" cy="21" r="2.8" fill="#0e1013"/>
+  <circle cx="40" cy="21" r="2.8" fill="#0e1013"/>
+  <ellipse cx="18.5" cy="27.5" rx="3.2" ry="1.8" fill="${palette.blush}" opacity="0.65"/>
+  <ellipse cx="45.5" cy="27.5" rx="3.2" ry="1.8" fill="${palette.blush}" opacity="0.65"/>
+  <path d="M25.5,29.5 Q32,33.2 38.5,29.5" fill="none" stroke="#0e1013" stroke-width="1.8" stroke-linecap="round"/>
+</svg>`;
+}
+
 function fallbackAvatarSvgForId(id: string): string {
   if (id === "bingo") return bingoAvatarSvg("card", 44);
   if (id === "pig") return PIG_AVATAR_SVG;
   if (id === "black") return BLACK_CAT_AVATAR_SVG;
   if (id === "siamese" || id === "huangzongzi") return SIAMESE_CAT_AVATAR_SVG;
+  if (id === "naiwa" || id === "naiwa-matcha" || id === "naiwa-pink") return fallbackNaiwaAvatarSvg(id);
   return GENERIC_PET_AVATAR_SVG;
 }
 
@@ -113,6 +135,7 @@ function capabilityBadgesFor(pet: PetPackSummary): string[] {
   if (pet.manifest.capabilities.pawIK) badges.push("IK 敲击");
   if (pet.manifest.capabilities.lipSync) badges.push("口型");
   if (pet.manifest.capabilities.dragPhysics) badges.push("拖拽物理");
+  if (pet.manifest.capabilities.motions.includes("laugh")) badges.push("点击大笑");
   return badges;
 }
 
@@ -626,7 +649,12 @@ export class SettingsView {
       titleEl.textContent = pet.name;
       const subEl = document.createElement("span");
       subEl.textContent =
-        pet.subtitle ?? (pet.rendererKind === "mesh-rig" ? "2D 骨骼网格" : "程序化猫咪");
+        pet.subtitle ??
+        (pet.rendererKind === "mesh-rig"
+          ? "2D 骨骼网格"
+          : pet.rendererKind === "procedural-naiwa"
+            ? "程序化奶蛙"
+            : "程序化猫咪");
       info.appendChild(titleEl);
       info.appendChild(subEl);
 
